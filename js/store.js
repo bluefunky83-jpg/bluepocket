@@ -82,9 +82,9 @@ export function createStore(options = {}) {
     get() {
       try {
         const raw = storage.getItem(SETTINGS_KEY);
-        return Object.assign({ theme: 'dark', scale: 'auto', driveApiKey: '', appsScriptUrl: '', driveFolderId: '1KpLorvLLL8Fot901JD7uTEuhFxxCmebB' }, raw ? JSON.parse(raw) : {});
+        return Object.assign({ theme: 'dark', scale: 'auto', driveApiKey: '', appsScriptUrl: '', driveFolderId: '1yWdSBtbzhBEOx7MIdiwNtbceC_wYL2Ry' }, raw ? JSON.parse(raw) : {});
       } catch (e) {
-        return { theme: 'dark', scale: 'auto', driveApiKey: '', appsScriptUrl: '', driveFolderId: '1KpLorvLLL8Fot901JD7uTEuhFxxCmebB' };
+        return { theme: 'dark', scale: 'auto', driveApiKey: '', appsScriptUrl: '', driveFolderId: '1yWdSBtbzhBEOx7MIdiwNtbceC_wYL2Ry' };
       }
     },
     set(patch) {

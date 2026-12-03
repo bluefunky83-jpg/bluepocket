@@ -1020,7 +1020,8 @@ function openDriveSheet() {
     </div>
     <div class="field">
       <label>폴더 ID</label>
-      <input type="text" name="driveFolderId" value="${esc(s.driveFolderId)}" placeholder="1KpLorv...">
+      <input type="text" name="driveFolderId" value="${esc(s.driveFolderId)}" placeholder="1yWdSBtb...">
+      <span class="hint">기본값은 검수용 더미 폴더입니다. 실제 밴드 폴더 ID는 <code>1KpLorvLLL8Fot901JD7uTEuhFxxCmebB</code>(악보 &gt; 청바지밴드)이며, 배포 후 이 칸에 넣으면 됩니다.</span>
     </div>
     <div class="btn-row">
       <button type="button" class="btn btn-primary" data-action="save-drive">저장</button>
