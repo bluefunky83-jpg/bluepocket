@@ -68,3 +68,12 @@ python3 tools/qa-local.py         # 화면 캡처 + 가로 넘침 측정
 2. Apps Script 배포 + 시트/폴더 ID 연결 → 실데이터 연결
 3. 악보함 실시간 목록(Drive API 키 또는 Apps Script)
 4. 2차 검수 반영 → 2027년 1월 출시
+
+## 배포 확인
+
+Pages가 켜진 뒤 한 번:
+
+```bash
+python3 tools/verify-live.py            # https://bluefunky83-jpg.github.io/bluepocket/ 확인
+python3 tools/verify-live.py <base-url>
+```
