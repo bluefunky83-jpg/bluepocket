@@ -1,5 +1,5 @@
 /* 블루포켓 서비스 워커 — 앱 셸 캐시. 새 버전은 CACHE 이름을 올리면 갱신된다. */
-const CACHE = 'bluepocket-v0.1.0-b4';
+const CACHE = 'bluepocket-v0.1.0-b5';
 const ASSETS = [
   './',
   './index.html',
@@ -45,13 +45,14 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
+  // 앱 파일은 네트워크 우선(배포 직후에도 새 버전이 바로 보이도록), 실패하면 캐시.
   event.respondWith(
-    caches.match(req).then((hit) => hit || fetch(req).then((res) => {
+    fetch(req).then((res) => {
       if (res.ok) {
         const copy = res.clone();
         caches.open(CACHE).then((c) => c.put(req, copy));
       }
       return res;
-    }).catch(() => hit))
+    }).catch(() => caches.match(req).then((hit) => hit || caches.match('./index.html')))
   );
 });
