@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="블루포켓">
+  <rect x="0" y="0" width="64" height="64" rx="15" fill="#0b1220"/>
+  <g fill="none" stroke="#9dc0ff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M17 27h30v14.5a7 7 0 0 1-7 7H24a7 7 0 0 1-7-7V27Z"/>
+    <path d="M17 27l5.5-8h19l5.5 8"/>
+    <path d="M28 35.5h8"/>
+  </g>
+</svg>

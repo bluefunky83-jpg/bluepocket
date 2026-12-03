@@ -1,0 +1,10 @@
+{
+  "name": "bluepocket",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "블루포켓 — 청바지밴드 회비·악보 PWA (1차 검수 빌드)",
+  "scripts": {
+    "test": "node tools/test-suite.mjs"
+  }
+}

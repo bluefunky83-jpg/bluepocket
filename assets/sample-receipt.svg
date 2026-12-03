@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="500" height="620" viewBox="0 0 500 620">
+  <rect width="500" height="620" fill="#f7f7f2"/>
+  <rect x="0" y="0" width="500" height="64" fill="#e8eef8"/>
+  <text x="250" y="40" font-family="Malgun Gothic, Apple SD Gothic Neo, sans-serif" font-size="22" font-weight="700" text-anchor="middle" fill="#1b2438">샘플 영수증 (검수용 이미지)</text>
+  <text x="40" y="110" font-family="Malgun Gothic, sans-serif" font-size="16" fill="#333">상호: 샘플치킨 완도점</text>
+  <text x="40" y="140" font-family="Malgun Gothic, sans-serif" font-size="16" fill="#333">일시: 2026-11-04 20:12</text>
+  <text x="40" y="170" font-family="Malgun Gothic, sans-serif" font-size="16" fill="#333">사업자: 000-00-00000</text>
+  <line x1="40" y1="196" x2="460" y2="196" stroke="#999" stroke-dasharray="6 5"/>
+  <text x="40" y="232" font-family="Malgun Gothic, sans-serif" font-size="16" fill="#333">순살세트</text><text x="360" y="232" font-family="Malgun Gothic, sans-serif" font-size="16" fill="#333">27,000</text>
+  <text x="40" y="262" font-family="Malgun Gothic, sans-serif" font-size="16" fill="#333">ㄴ 땡초치킨</text><text x="360" y="262" font-family="Malgun Gothic, sans-serif" font-size="16" fill="#333">3,000</text>
+  <text x="40" y="292" font-family="Malgun Gothic, sans-serif" font-size="16" fill="#333">ㄴ 마늘간장치킨</text><text x="360" y="292" font-family="Malgun Gothic, sans-serif" font-size="16" fill="#333">2,000</text>
+  <text x="40" y="322" font-family="Malgun Gothic, sans-serif" font-size="16" fill="#333">멕시감자</text><text x="360" y="322" font-family="Malgun Gothic, sans-serif" font-size="16" fill="#333">3,500</text>
+  <text x="40" y="352" font-family="Malgun Gothic, sans-serif" font-size="16" fill="#333">프차할인</text><text x="360" y="352" font-family="Malgun Gothic, sans-serif" font-size="16" fill="#333">-3,500</text>
+  <line x1="40" y1="378" x2="460" y2="378" stroke="#999" stroke-dasharray="6 5"/>
+  <text x="40" y="414" font-family="Malgun Gothic, sans-serif" font-size="20" font-weight="700" fill="#111">합계</text>
+  <text x="340" y="414" font-family="Malgun Gothic, sans-serif" font-size="20" font-weight="700" fill="#111">32,000원</text>
+  <text x="40" y="452" font-family="Malgun Gothic, sans-serif" font-size="16" fill="#333">결제: 카드 (샘플)</text>
+  <line x1="40" y1="490" x2="460" y2="490" stroke="#999"/>
+  <text x="250" y="528" font-family="Malgun Gothic, sans-serif" font-size="14" text-anchor="middle" fill="#666">이 이미지는 화면 확인용으로 만든 가상 영수증입니다.</text>
+  <text x="250" y="552" font-family="Malgun Gothic, sans-serif" font-size="14" text-anchor="middle" fill="#666">실제 금액·상호와 관계 없습니다.</text>
+</svg>
