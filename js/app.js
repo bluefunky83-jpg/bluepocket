@@ -614,7 +614,7 @@ function renderMusic() {
         ${ic(I.chevR)}
       </button>`;
     }
-    return `<button type="button" class="tree-item" data-action="music-file" data-id="${esc(n.id)}" data-name="${esc(n.name)}" data-url="${esc(n.downloadUrl || '')}">
+    return `<button type="button" class="tree-item" data-action="music-file" data-id="${esc(n.id)}" data-name="${esc(n.name)}" data-url="${esc(n.downloadUrl || '')}" data-real="${n.real ? '1' : '0'}">
       <span class="tree-ic">${ic(I.file)}</span>
       <span class="tree-main"><span class="tree-name">${esc(n.name)}</span><span class="tree-sub">${esc(shortMime(n.mime))}${n.size ? ' · ' + Math.round(n.size / 1024) + 'KB' : ''} · ${esc(n.modified || '')}</span></span>
       ${ic(I.download)}
@@ -638,7 +638,8 @@ function renderMusic() {
       </div>
       <div class="btn-row" style="margin-top:10px">
         <button type="button" class="btn btn-ghost btn-sm" data-action="music-refresh">${ic(I.refresh)}새로고침</button>
-        ${store.isTreasurer() ? `<button type="button" class="btn btn-ghost btn-sm" data-action="open-sheet" data-sheet="drive">${ic(I.folder)}드라이브 연결</button>` : ''}
+        <button type="button" class="btn btn-ghost btn-sm" data-action="music-open-drive">${ic(I.folder)}드라이브에서 열기</button>
+        ${store.isTreasurer() ? `<button type="button" class="btn btn-ghost btn-sm" data-action="open-sheet" data-sheet="drive">${ic(I.folder)}연결 설정</button>` : ''}
       </div>
       <div class="callout" style="margin-top:10px">${ic(I.info)}<div>앱 안에 미리보기 뷰어를 두지 않습니다. 파일을 누르면 브라우저 기본 다운로드로 저장됩니다. 총무가 드라이브에 새 곡 폴더를 올리면 목록에 그대로 나타납니다.</div></div>
     </section>
@@ -667,7 +668,7 @@ async function loadMusic() {
       ui.music = {
         nodes,
         mode,
-        notice: ui.music && ui.music.notice ? ui.music.notice : '실제 드라이브에 연결되기 전의 샘플 목록입니다. 총무 화면에서 Drive API 키 또는 Apps Script 주소를 넣으면 실제 폴더가 보입니다.',
+        notice: ui.music && ui.music.notice ? ui.music.notice : '검수용 더미 드라이브 폴더입니다(실제 곡 아님). 파일을 누르면 실제로 내려받습니다. 실제 밴드 폴더는 관리 > 악보함 연결에서 Drive API 키 또는 Apps Script 주소를 넣으면 실시간으로 나옵니다.',
       };
     } else {
       const res = await listFolder(folderId, settings, store.state.driveTree);
@@ -1271,9 +1272,8 @@ document.addEventListener('click', async (e) => {
       case 'music-file': {
         const url = el.dataset.url;
         if (!url) return;
-        const sample = ui.music && ui.music.mode === 'mock';
-        if (sample) {
-          toast('샘플 목록입니다. 실제 드라이브 연결 후 내려받을 수 있습니다.', true);
+        if (el.dataset.real !== '1') {
+          toast('샘플 항목입니다. 실제 드라이브 폴더를 연결하면 내려받을 수 있습니다.', true);
           return;
         }
         const aEl = document.createElement('a');
@@ -1284,6 +1284,15 @@ document.addEventListener('click', async (e) => {
         aEl.click();
         aEl.remove();
         toast('브라우저 기본 다운로드로 저장합니다');
+        return;
+      }
+      case 'music-open-drive': {
+        const node = ui.musicPath.length ? ui.musicPath[ui.musicPath.length - 1] : null;
+        const folderId = node ? node.id : (store.settings.get().driveFolderId || DEFAULT_FOLDER_ID);
+        const url = ui.music && ui.music.mode === 'mock' && !node
+          ? `https://drive.google.com/drive/folders/${store.state.driveTree.id}`
+          : `https://drive.google.com/drive/folders/${folderId}`;
+        window.open(url, '_blank', 'noopener');
         return;
       }
       case 'music-refresh-manage':

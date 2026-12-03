@@ -25,7 +25,7 @@ export function driveMode(settings) {
 
 export function modeLabel(mode) {
   return {
-    mock: '샘플 트리',
+    mock: '검수용 더미',
     apiKey: '실시간 (Drive API 키)',
     appsScript: '실시간 (Apps Script)',
   }[mode] || mode;
@@ -40,6 +40,7 @@ function toNode(f) {
     mime: f.mimeType,
     size: f.size ? Number(f.size) : null,
     modified: (f.modifiedTime || '').slice(0, 10),
+    real: true,
     downloadUrl: isFolder ? null : `https://drive.google.com/uc?export=download&id=${encodeURIComponent(f.id)}`,
     viewUrl: isFolder
       ? `https://drive.google.com/drive/folders/${encodeURIComponent(f.id)}`
@@ -118,7 +119,7 @@ export async function listFolder(folderId, settings, fallbackTree) {
   const fid = folderId || settings.driveFolderId || DEFAULT_FOLDER_ID;
 
   if (mode === 'mock') {
-    return { mode, source: '샘플 트리', notice: '실제 드라이브에 연결되기 전의 샘플 목록입니다. 설정에서 Drive API 키 또는 Apps Script 주소를 넣으면 실제 폴더가 보입니다.', nodes: fallbackChildren(fallbackTree) };
+    return { mode, source: '샘플 트리', notice: '검수용 더미 드라이브 폴더입니다(실제 곡 아님). 파일을 누르면 실제로 내려받습니다. 실제 밴드 폴더는 관리 > 악보함 연결에서 Drive API 키 또는 Apps Script 주소를 넣으면 실시간으로 나옵니다.', nodes: fallbackChildren(fallbackTree) };
   }
 
   const cacheKey = `${mode}:${fid}`;
@@ -155,7 +156,8 @@ function fallbackChildren(tree) {
     downloadUrl: c.type === 'folder' ? null : `https://drive.google.com/uc?export=download&id=${encodeURIComponent(c.id)}`,
     viewUrl: '#',
     children: c.children || null,
-    sample: true,
+    real: !!c.real,
+    sample: !c.real,
   })));
 }
 
@@ -175,7 +177,8 @@ export function sampleChildren(tree, pathIds) {
     size: c.size || null,
     modified: c.modified || '',
     downloadUrl: c.type === 'folder' ? null : `https://drive.google.com/uc?export=download&id=${encodeURIComponent(c.id)}`,
-    viewUrl: '#',
-    sample: true,
+    viewUrl: `https://drive.google.com/drive/folders/${encodeURIComponent(c.id)}`,
+    real: !!c.real,
+    sample: !c.real,
   })));
 }

@@ -135,37 +135,22 @@ export const SAMPLE_DATA = {
    * (공개 미리보기에는 실제 곡명을 넣지 않는다.)
    */
   driveTree: {
-    id: 'sample-root',
-    name: '악보 > 청바지밴드 (샘플)',
+    // 검수용 더미 폴더(실제 곡 아님). 총무가 만든 공개 폴더이며 파일을 누르면 실제로 내려받습니다.
+    id: '1yWdSBtbzhBEOx7MIdiwNtbceC_wYL2Ry',
+    name: '블루포켓_검수용_악보_더미',
     type: 'folder',
+    real: true,
+    modified: '2026-12-03',
     children: [
-      { id: 'sample-f1', name: '샘플곡 하나_A_샘플가수', type: 'folder', modified: '2026-11-12', children: [
-        { id: 'sample-f1a', name: '샘플곡 하나_악보_A4.pdf', type: 'file', mime: 'application/pdf', size: 284000, modified: '2026-11-12' },
-        { id: 'sample-f1b', name: '샘플곡 하나_가사.txt', type: 'file', mime: 'text/plain', size: 2100, modified: '2026-11-12' },
+      { id: '1jyBR3P_0CwJMW4eCJIzIsgYF46cD6YQi', name: '샘플곡1_C_밴드', type: 'folder', real: true, modified: '2026-12-03', children: [
+        { id: '1N2KHd3wch_rzu25StCMhZbyLX1MTOZu0', name: '샘플곡1_악보.pdf', type: 'file', real: true, mime: 'application/pdf', size: 42000, modified: '2026-12-03' },
       ] },
-      { id: 'sample-f2', name: '샘플곡 둘_Db_샘플가수', type: 'folder', modified: '2026-11-12', children: [
-        { id: 'sample-f2a', name: '샘플곡 둘_건반.pdf', type: 'file', mime: 'application/pdf', size: 310000, modified: '2026-11-12' },
+      { id: '180LQAXMoX6bNFcHbUsAuCyxAB0kY1lUi', name: '샘플곡2_Am_밴드', type: 'folder', real: true, modified: '2026-12-03', children: [
+        { id: '15KLKeYTyAm5rr_3M1Gkb_BUKPTYI71vw', name: '샘플곡2_악보.pdf', type: 'file', real: true, mime: 'application/pdf', size: 41000, modified: '2026-12-03' },
       ] },
-      { id: 'sample-f3', name: '샘플곡 셋_Em_샘플가수', type: 'folder', modified: '2026-11-03', children: [
-        { id: 'sample-f3a', name: '샘플곡 셋_악보.pdf', type: 'file', mime: 'application/pdf', size: 198000, modified: '2026-11-03' },
+      { id: '1qQlh4giViIxnegVb9cPF49XIHNdDXZoi', name: '샘플곡3_G_밴드', type: 'folder', real: true, modified: '2026-12-03', children: [
+        { id: '1boIBUFzW9FLPmFoN-42pw3HvlciuyzWs', name: '샘플곡3_악보.pdf', type: 'file', real: true, mime: 'application/pdf', size: 43000, modified: '2026-12-03' },
       ] },
-      { id: 'sample-f4', name: '샘플곡 넷_C_샘플가수', type: 'folder', modified: '2026-09-08', children: [
-        { id: 'sample-f4a', name: '샘플곡 넷_악보.pdf', type: 'file', mime: 'application/pdf', size: 240000, modified: '2026-09-08' },
-      ] },
-      { id: 'sample-f5', name: '샘플곡 다섯_G_샘플가수', type: 'folder', modified: '2026-09-08', children: [
-        { id: 'sample-f5a', name: '샘플곡 다섯_악보.pdf', type: 'file', mime: 'application/pdf', size: 260000, modified: '2026-09-08' },
-      ] },
-      { id: 'sample-f6', name: '샘플곡 여섯_Am_샘플가수', type: 'folder', modified: '2026-09-20', children: [
-        { id: 'sample-f6a', name: '샘플곡 여섯_악보.pdf', type: 'file', mime: 'application/pdf', size: 220000, modified: '2026-09-20' },
-      ] },
-      { id: 'sample-f7', name: '샘플곡 일곱_F_샘플가수', type: 'folder', modified: '2026-09-20', children: [
-        { id: 'sample-f7a', name: '샘플곡 일곱_악보.pdf', type: 'file', mime: 'application/pdf', size: 233000, modified: '2026-09-20' },
-      ] },
-      { id: 'sample-f8', name: '샘플곡 여덟_A_샘플가수', type: 'folder', modified: '2026-10-31', children: [
-        { id: 'sample-f8a', name: '샘플곡 여덟_악보.pdf', type: 'file', mime: 'application/pdf', size: 205000, modified: '2026-10-31' },
-      ] },
-      { id: 'sample-x1', name: '코드표_샘플.pdf', type: 'file', mime: 'application/pdf', size: 1271095, modified: '2026-09-07' },
-      { id: 'sample-x2', name: '합주용어_가이드_샘플.png', type: 'file', mime: 'image/png', size: 197116, modified: '2026-09-08' },
     ],
   },
 };
