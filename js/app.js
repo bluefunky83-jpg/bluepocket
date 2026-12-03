@@ -1276,9 +1276,10 @@ document.addEventListener('click', async (e) => {
           toast('샘플 항목입니다. 실제 드라이브 폴더를 연결하면 내려받을 수 있습니다.', true);
           return;
         }
+        // 같은 탭에서 내려받기: uc?export=download 는 첨부로 응답하므로 화면은 그대로 남는다.
         const aEl = document.createElement('a');
         aEl.href = url;
-        aEl.target = '_blank';
+        aEl.setAttribute('download', el.dataset.name || '');
         aEl.rel = 'noopener';
         document.body.appendChild(aEl);
         aEl.click();
