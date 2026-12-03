@@ -143,13 +143,13 @@ export const SAMPLE_DATA = {
     modified: '2026-12-03',
     children: [
       { id: '1jyBR3P_0CwJMW4eCJIzIsgYF46cD6YQi', name: '샘플곡1_C_밴드', type: 'folder', real: true, modified: '2026-12-03', children: [
-        { id: '1N2KHd3wch_rzu25StCMhZbyLX1MTOZu0', name: '샘플곡1_악보.pdf', type: 'file', real: true, mime: 'application/pdf', size: 42000, modified: '2026-12-03' },
+        { id: '1N2KHd3wch_rzu25StCMhZbyLX1MTOZu0', name: '샘플곡1_악보.pdf', type: 'file', real: true, mime: 'application/pdf', size: 165866, modified: '2026-12-03' },
       ] },
       { id: '180LQAXMoX6bNFcHbUsAuCyxAB0kY1lUi', name: '샘플곡2_Am_밴드', type: 'folder', real: true, modified: '2026-12-03', children: [
-        { id: '15KLKeYTyAm5rr_3M1Gkb_BUKPTYI71vw', name: '샘플곡2_악보.pdf', type: 'file', real: true, mime: 'application/pdf', size: 41000, modified: '2026-12-03' },
+        { id: '15KLKeYTyAm5rr_3M1Gkb_BUKPTYI71vw', name: '샘플곡2_악보.pdf', type: 'file', real: true, mime: 'application/pdf', size: 166226, modified: '2026-12-03' },
       ] },
       { id: '1qQlh4giViIxnegVb9cPF49XIHNdDXZoi', name: '샘플곡3_G_밴드', type: 'folder', real: true, modified: '2026-12-03', children: [
-        { id: '1boIBUFzW9FLPmFoN-42pw3HvlciuyzWs', name: '샘플곡3_악보.pdf', type: 'file', real: true, mime: 'application/pdf', size: 43000, modified: '2026-12-03' },
+        { id: '1boIBUFzW9FLPmFoN-42pw3HvlciuyzWs', name: '샘플곡3_악보.pdf', type: 'file', real: true, mime: 'application/pdf', size: 165830, modified: '2026-12-03' },
       ] },
     ],
   },
