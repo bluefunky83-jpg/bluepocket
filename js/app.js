@@ -22,9 +22,15 @@ const toastEl = document.getElementById('toast');
 const Y = store.state.meta.year;
 const NOW_PERIOD = `${Y}-12`;
 
+/** 지출 탭은 최근 지출이 있는 달을 기본으로 연다(검수 시 빈 달이 먼저 보이지 않도록). */
+function latestExpensePeriod() {
+  const dates = store.expenses().map((e) => e.date).sort();
+  return dates.length ? dates[dates.length - 1].slice(0, 7) : NOW_PERIOD;
+}
+
 const ui = {
   tab: 'home',
-  period: { dues: NOW_PERIOD, expense: NOW_PERIOD },
+  period: { dues: NOW_PERIOD, expense: latestExpensePeriod() },
   musicPath: [],
   music: null,
   musicLoading: false,
@@ -44,7 +50,7 @@ function esc(s) {
 function money(n) { return fmtWon(n) + '원'; }
 function signed(n) { return (n > 0 ? '+' : n < 0 ? '−' : '') + fmtWon(Math.abs(n)) + '원'; }
 function ic(path, cls = '') {
-  return `<svg class="${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${path}</svg>`;
+  return `<svg class="ic ${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${path}</svg>`;
 }
 const I = {
   chevL: '<path d="M15 5l-7 7 7 7"/>',
@@ -906,7 +912,7 @@ function openPaymentSheet({ payment, memberId, period }) {
 }
 
 function itemRowHtml(it, i) {
-  return `<div class="exp-item" data-row="${i}" style="display:grid;grid-template-columns:1fr 58px 92px 32px;gap:6px;margin-bottom:6px;align-items:center">
+  return `<div class="exp-item" data-row="${i}" style="display:grid;grid-template-columns:minmax(0,1fr) 46px 84px 30px;gap:5px;margin-bottom:6px;align-items:center">
     <input type="text" name="item-name" value="${esc(it.name || '')}" placeholder="항목 (하위는 ㄴ )" style="font-size:13px;padding:9px 10px">
     <input type="number" name="item-qty" value="${it.qty ?? ''}" inputmode="numeric" min="0" step="1" placeholder="수량" style="font-size:13px;padding:9px 8px;text-align:right">
     <input type="number" name="item-price" value="${it.unitPrice ?? ''}" inputmode="numeric" step="1" placeholder="단가" style="font-size:13px;padding:9px 8px;text-align:right">
