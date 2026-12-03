@@ -120,7 +120,7 @@ export const SAMPLE_DATA = {
         { name: '멕시감자', qty: 1, unitPrice: 3500 },
         { name: 'ㄴ 프차할인', qty: 1, unitPrice: -3500 },
       ],
-      receipt: { id: 'R-E04', width: 500, bytes: 48210, capturedAt: '2026-11-04T20:12:00+09:00', readable: true },
+      receipt: { id: 'R-E04', width: 500, bytes: 48210, capturedAt: '2026-11-04T20:12:00+09:00', readable: true, sample: true },
     },
     {
       id: 'E05', date: '2026-11-08', vendor: '샘플수협중매인', memo: '',
