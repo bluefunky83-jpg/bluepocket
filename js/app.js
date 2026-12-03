@@ -631,6 +631,9 @@ function renderMusic() {
   const notice = ui.music.notice
     ? `<div class="callout warn" style="margin-bottom:10px">${ic(I.alert)}<div>${esc(ui.music.notice)}</div></div>`
     : '';
+  // 현재 폴더를 드라이브 웹에서 바로 연다(팝업 차단을 피해 실제 링크로 둔다).
+  const currentFolderId = path.length ? path[path.length - 1].id : (mode === 'mock' ? store.state.driveTree.id : (settings.driveFolderId || DEFAULT_FOLDER_ID));
+  const driveUrl = `https://drive.google.com/drive/folders/${encodeURIComponent(currentFolderId)}`;
 
   return `
     <section class="section">
@@ -645,7 +648,7 @@ function renderMusic() {
       </div>
       <div class="btn-row" style="margin-top:10px">
         <button type="button" class="btn btn-ghost btn-sm" data-action="music-refresh">${ic(I.refresh)}새로고침</button>
-        <button type="button" class="btn btn-ghost btn-sm" data-action="music-open-drive">${ic(I.folder)}드라이브에서 열기</button>
+        <a class="btn btn-ghost btn-sm" href="${driveUrl}" target="_blank" rel="noopener">${ic(I.folder)}드라이브에서 열기</a>
         ${store.isTreasurer() ? `<button type="button" class="btn btn-ghost btn-sm" data-action="open-sheet" data-sheet="drive">${ic(I.folder)}연결 설정</button>` : ''}
       </div>
       <div class="callout" style="margin-top:10px">${ic(I.info)}<div>앱 안에 미리보기 뷰어를 두지 않습니다. 파일을 누르면 브라우저 기본 다운로드로 저장됩니다. 총무가 드라이브에 새 곡 폴더를 올리면 목록에 그대로 나타납니다.</div></div>

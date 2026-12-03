@@ -366,6 +366,7 @@ svg { display: block; }
 .btn-sm svg { width: 13px; height: 13px; }
 .btn:disabled { opacity: .45; cursor: not-allowed; }
 .btn-row { display: flex; gap: 8px; flex-wrap: wrap; }
+a.btn { text-decoration: none; }
 .btn-row > .btn { flex: 1 1 0; min-width: 120px; }
 
 .fab-row { margin-top: 12px; }
