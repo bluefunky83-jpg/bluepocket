@@ -111,11 +111,16 @@ function applyScale(setting) {
 }
 
 function stepScale(dir) {
+  // '자동'은 화면 폭에 따라 100/120%가 되므로, 지금 보이는 배율에서 가장 가까운 다음 단계로 간다.
   const cur = store.settings.get().scale;
-  const idx = Math.max(0, SCALES.findIndex((x) => x.k === cur));
-  const next = SCALES[Math.min(SCALES.length - 1, Math.max(0, idx + dir))];
-  applyScale(next.k);
-  toast(`화면 배율 ${next.label}`);
+  const resolved = resolveScale(cur) * 100;
+  const steps = [100, 110, 120, 130];
+  const target = dir > 0
+    ? steps.find((v) => v > resolved + 0.5)
+    : [...steps].reverse().find((v) => v < resolved - 0.5);
+  if (!target) { toast('더 조절할 수 없습니다'); return; }
+  applyScale((target / 100).toFixed(1));
+  toast(`화면 배율 ${target}%`);
 }
 
 function applyTheme(theme) {
