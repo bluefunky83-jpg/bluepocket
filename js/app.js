@@ -825,7 +825,7 @@ function renderManage() {
         <div class="kv"><dt>데이터</dt><dd>${store.state.meta.dataMode === 'sample' ? '샘플(가상) 데이터' : '실데이터'}</dd></div>
         <div class="kv"><dt>검수용</dt><dd>1차 검수 빌드 · 운영 배포 전</dd></div>
         <div class="btn-row" style="margin-top:10px">
-          <button type="button" class="btn btn-ghost btn-sm" data-action="open-sheet" data-sheet="checks">검수 체크리스트</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-action="open-sheet" data-sheet="checklist">검수 체크리스트</button>
           ${treas ? `<button type="button" class="btn btn-danger btn-sm" data-action="reset-data">샘플 데이터 초기화</button>` : ''}
         </div>
       </div>
@@ -1056,6 +1056,37 @@ function openChecksSheet() {
   openSheet('데이터 점검', html + `<div class="callout" style="margin-top:6px">${ic(I.info)}<div>원본에서 '-'·'불참'·공란이 섞여 있던 자리는 앱이 임의로 해석하지 않고 그대로 표시합니다.</div></div>`, { kind: 'checks' });
 }
 
+const CHECKLIST = [
+  ['가상 데이터만 사용(실명·실금액 없음)', true],
+  ['총무 화면: 개인 누계 표시', true],
+  ['멤버 화면: 개인 누계·멤버 관리 비표시', true],
+  ['귀속 월과 실제 입금일 분리', true],
+  ['같은 달 여러 건 입금', true],
+  ['-, 불참, 공란 구분 보존', true],
+  ['탈퇴 · 이력 유지(대상 제외·권한 회수)', true],
+  ['지출 하위 항목(ㄴ)·단가·수량·할인·소계', true],
+  ['영수증 가로 500px 리사이즈 + 판독 확인', true],
+  ['XLSX 내보내기(원본 워크북 구조)', true],
+  ['화면 배율 100~130% 가로 넘침 없음', true],
+  ['멤버 역할 직접 쓰기 차단(FORBIDDEN)', true],
+  ['승인 대기·차단 접근 차단 화면', true],
+  ['실기기 PWA 설치', false],
+  ['Apps Script 백엔드 배포·실데이터 연결', false],
+  ['악보함 실시간 목록(키/웹앱)', false],
+  ['영수증 실제 업로드(비공개 드라이브)', false],
+  ['iOS Safari·삼성 인터넷 확인', false],
+];
+
+function openChecklistSheet() {
+  const html = CHECKLIST.map(([label, done]) => `
+    <div class="row">
+      <span class="row-main"><span class="row-title">${esc(label)}</span></span>
+      <span class="badge ${done ? 'badge-pos' : 'badge-warn'}">${done ? '확인' : '미확인'}</span>
+    </div>`).join('');
+  openSheet('검수 체크리스트', `<div class="card" style="margin-bottom:10px">${html}</div>
+    <div class="callout">${ic(I.info)}<div>'미확인'은 1차 빌드에서 시험하지 못한 항목입니다. 다음 단계에서 확인합니다.</div></div>`, { kind: 'checklist' });
+}
+
 function openAddMemberSheet() {
   const html = `
     <form data-form="member">
@@ -1146,6 +1177,7 @@ document.addEventListener('click', async (e) => {
         else if (which === 'checks') openChecksSheet();
         else if (which === 'drive') openDriveSheet();
         else if (which === 'add-member') openAddMemberSheet();
+        else if (which === 'checklist') openChecklistSheet();
         return;
       }
       case 'close-sheet':
