@@ -614,11 +614,13 @@ function renderMusic() {
         ${ic(I.chevR)}
       </button>`;
     }
-    return `<button type="button" class="tree-item" data-action="music-file" data-id="${esc(n.id)}" data-name="${esc(n.name)}" data-url="${esc(n.downloadUrl || '')}" data-real="${n.real ? '1' : '0'}">
-      <span class="tree-ic">${ic(I.file)}</span>
+    const body = `<span class="tree-ic">${ic(I.file)}</span>
       <span class="tree-main"><span class="tree-name">${esc(n.name)}</span><span class="tree-sub">${esc(shortMime(n.mime))}${n.size ? ' · ' + Math.round(n.size / 1024) + 'KB' : ''} · ${esc(n.modified || '')}</span></span>
-      ${ic(I.download)}
-    </button>`;
+      ${ic(I.download)}`;
+    // 실제 파일은 앵커로 두어 브라우저 기본 다운로드를 그대로 쓴다(JS 우회 없음).
+    return n.real && n.downloadUrl
+      ? `<a class="tree-item" href="${esc(n.downloadUrl)}" rel="noopener" download>${body}</a>`
+      : `<button type="button" class="tree-item" data-action="music-file" data-id="${esc(n.id)}" data-name="${esc(n.name)}" data-url="" data-real="0">${body}</button>`;
   }).join('');
 
   const notice = ui.music.notice
