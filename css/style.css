@@ -152,7 +152,7 @@ svg { display: block; }
 .topbar {
   position: sticky; top: 0; z-index: 30;
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
-  padding: calc(var(--safe-t) + 10px) 14px 10px;
+  padding: calc(var(--safe-t) + 8px) 14px 8px;
   background: color-mix(in srgb, var(--bg) 88%, transparent);
   backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
   border-bottom: 1px solid var(--border);

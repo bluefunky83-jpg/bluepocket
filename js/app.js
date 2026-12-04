@@ -284,6 +284,7 @@ function enterRole(role) {
   } else {
     render();
     window.scrollTo(0, 0);
+    setTimeout(() => { try { maybeNotifyNewNotice(); } catch (e) {} }, 1200);
   }
 }
 
