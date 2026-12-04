@@ -15,9 +15,8 @@
 const CACHE_KEY = 'bluepocket.driveCache.v1';
 const CACHE_TTL_MS = 5 * 60 * 1000;
 
-// 기본은 검수용 더미 폴더. 실제 밴드 폴더는 ID를 직접 넣는다.
+// 기본은 검수용 더미 폴더. 실제 밴드 폴더 ID는 저장소·문서에 두지 않는다.
 export const DEFAULT_FOLDER_ID = '1yWdSBtbzhBEOx7MIdiwNtbceC_wYL2Ry';
-export const REAL_BAND_FOLDER_ID = '1KpLorvLLL8Fot901JD7uTEuhFxxCmebB';
 
 export function driveMode(settings) {
   if (settings.appsScriptUrl) return 'appsScript';

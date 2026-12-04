@@ -177,7 +177,7 @@ try {
 check('XLSX 멤버 시트에 생일 열 없음', xlsxHasBirthday === false);
 
 check('기본은 샘플 모드', driveMode({ driveApiKey: '', appsScriptUrl: '' }) === 'mock');
-check('공유 링크에서 폴더 ID 추출', parseFolderId('https://drive.google.com/drive/folders/1KpLorvLLL8Fot901JD7uTEuhFxxCmebB?usp=sharing') === '1KpLorvLLL8Fot901JD7uTEuhFxxCmebB');
+check('공유 링크에서 폴더 ID 추출', parseFolderId('https://drive.google.com/drive/folders/1DummyBandFolderIdForParseTest?usp=sharing') === '1DummyBandFolderIdForParseTest');
 
 /* ================================================================== */
 /* 6. 전체 JSON + 영수증 ZIP 백업 / 빈 저장소 독립 복원                   */
