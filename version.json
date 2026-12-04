@@ -1,6 +1,6 @@
 {
-  "version": "v0.1.0",
-  "build": "2026-12-03",
-  "stage": "1st-pass review (synthetic data)",
+  "version": "v0.2.0",
+  "build": "2026-12-04",
+  "stage": "1st revision review (synthetic data)",
   "targetLaunch": "2027-01"
 }

@@ -1,41 +1,33 @@
 /**
- * 블루포켓 store — 상태, 계산, 권한 가드, 저장.
+ * 블루포켓 store — 상태, 계산, 권한 가드, 저장. (2차: 정기/특별 회비 분리)
  *
- * 이 계층은 화면과 분리되어 있어 node에서도 그대로 검증할 수 있다(storage 주입).
- * 실제 배포에서는 같은 계산을 Apps Script가 서버에서 수행하고, 이 모듈은
- * 서버가 내려준 payload를 그리는 역할만 한다(문서 docs/ARCHITECTURE.md).
- *
- * 중요: 쓰기 함수는 모두 assertTreasurer()를 통과해야 한다. 화면에서 버튼을
- * 숨기는 것과 별개로, 데이터 계층에서도 비총무 쓰기를 거부한다.
+ * 핵심 규칙
+ *  - 정기회비는 월 20,000원. 입금 1건은 여러 달에 배분(allocation)된다.
+ *  - 현금 수입은 실제 입금일(paidAt)에 한 번만 잡고, 회비 충족은 배분 월로 판단한다.
+ *  - 특별회비는 모임별 참석자에게만 청구하며, 정기회비를 대신하지 않는다.
+ *  - 정기회비 면제는 멤버별 독립 설정이다(모수에서 제외, 특별회비 대상에는 포함).
+ *  - 쓰기 함수는 모두 assertTreasurer()를 통과해야 한다.
+ *  - 저장 실패는 조용히 넘기지 않고 PERSIST 오류로 올려 화면에 보이게 한다.
  */
 
-import { SAMPLE_DATA, YEAR } from './data.sample.js';
+import { SAMPLE_DATA, YEAR, REGULAR_DUES } from './data.sample.js';
 
-const STORAGE_KEY = 'bluepocket.state.v1';
+const STORAGE_KEY = 'bluepocket.state.v2';
 const SETTINGS_KEY = 'bluepocket.settings';
 
 export const ROLES = {
-  treasurer: { key: 'treasurer', label: '총무', sub: '입력·수정·승인·백업', memberId: 'M04' },
-  member: { key: 'member', label: '승인 멤버', sub: '조회 전용', memberId: 'M01' },
-  pending: { key: 'pending', label: '승인 대기', sub: '가입 신청만 된 상태', memberId: 'M08' },
-  blocked: { key: 'blocked', label: '차단·탈퇴', sub: '접근 차단', memberId: 'M06' },
+  treasurer: { key: 'treasurer', label: '총무', memberId: 'M01' },
+  member: { key: 'member', label: '멤버', memberId: 'M03' },
+  pending: { key: 'pending', label: '승인 대기', memberId: 'M08' },
+  blocked: { key: 'blocked', label: '이용 제한', memberId: 'M06' },
 };
 
-export const PAYMENT_STATES = {
-  paid: '입금',
-  exempt: '해당없음(-)',
-  absent: '불참',
-  blank: '미기록(공란)',
-};
+export const ROLE_OPTIONS = ['단장', '고문', '보컬', '드럼', '일렉', '건반', '베이스'];
 
-export const STATE_MARK = { paid: 'paid', exempt: '-', absent: '불참', blank: '' };
-
-function clone(v) { return JSON.parse(JSON.stringify(v)); }
-
-export function ym(dateStr) { return String(dateStr || '').slice(0, 7); }
-export function monthIndex(period) { return Number(String(period).slice(5, 7)); }
+export function clone(v) { return JSON.parse(JSON.stringify(v)); }
 export function won(n) { return Math.round(Number(n) || 0); }
 export function fmtWon(n) { return won(n).toLocaleString('ko-KR'); }
+export function ym(dateStr) { return String(dateStr || '').slice(0, 7); }
 export function fmtDate(d) {
   if (!d) return '';
   const [y, m, day] = String(d).slice(0, 10).split('-');
@@ -46,15 +38,49 @@ export function fmtPeriod(p) {
   const [y, m] = String(p).split('-');
   return `${y}년 ${Number(m)}월`;
 }
+export function monthLabel(p) { return `${Number(String(p).slice(5, 7))}월`; }
+export function pad2(n) { return String(n).padStart(2, '0'); }
 
-export function emptyState() {
-  const s = clone(SAMPLE_DATA);
-  return s;
+/** 한국 시간 기준 오늘 */
+export function kstToday(now = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Seoul', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).formatToParts(now);
+  const get = (t) => parts.find((p) => p.type === t)?.value;
+  return { y: Number(get('year')), m: Number(get('month')), d: Number(get('day')) };
 }
+export function kstPeriod(now = new Date()) {
+  const t = kstToday(now);
+  return `${t.y}-${pad2(t.m)}`;
+}
+export function kstDateStr(now = new Date()) {
+  const t = kstToday(now);
+  return `${t.y}-${pad2(t.m)}-${pad2(t.d)}`;
+}
+
+/** 음력 오늘(중국력) 월·일 — 윤달은 null로 둔다. */
+export function kstLunarToday(now = new Date()) {
+  try {
+    const parts = new Intl.DateTimeFormat('en-u-ca-chinese', {
+      timeZone: 'Asia/Seoul', month: 'numeric', day: 'numeric',
+    }).formatToParts(now);
+    const get = (t) => parts.find((p) => p.type === t)?.value;
+    const monthRaw = String(get('month') || '');
+    const dayRaw = String(get('day') || '');
+    if (!monthRaw || !dayRaw) return null;
+    if (/bis|leap|윤/i.test(monthRaw)) return { leap: true, m: Number(monthRaw.replace(/\D/g, '')), d: Number(dayRaw.replace(/\D/g, '')) };
+    return { leap: false, m: Number(monthRaw.replace(/\D/g, '')), d: Number(dayRaw.replace(/\D/g, '')) };
+  } catch (e) {
+    return null;
+  }
+}
+
+export function emptyState() { return clone(SAMPLE_DATA); }
 
 export function createStore(options = {}) {
   const storage = options.storage || (typeof localStorage !== 'undefined' ? localStorage : memoryStorage());
   const seed = options.seed || emptyState;
+  let lastError = null;
   let state = loadState();
 
   function loadState() {
@@ -62,41 +88,63 @@ export function createStore(options = {}) {
       const raw = storage.getItem(STORAGE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
-        if (parsed && Array.isArray(parsed.members) && Array.isArray(parsed.payments)) return parsed;
+        if (parsed && Array.isArray(parsed.members) && Array.isArray(parsed.payments) && Array.isArray(parsed.expenses)) return parsed;
       }
     } catch (e) { /* 손상된 저장값은 샘플로 되돌린다 */ }
     return seed();
   }
 
+  /** 저장. 실패하면 PERSIST 오류를 던져 화면이 반드시 알 수 있게 한다. */
   function persist() {
     try {
       storage.setItem(STORAGE_KEY, JSON.stringify(state));
+      lastError = null;
+      return true;
     } catch (e) {
-      // 저장 공간 부족 등 — 화면에는 메모리 상태가 유지된다.
-      if (typeof console !== 'undefined') console.warn('저장 실패', e);
+      lastError = e;
+      const err = new Error('기기에 저장하지 못했습니다. 저장 공간을 확인한 뒤 다시 시도해 주세요.');
+      err.code = 'PERSIST';
+      err.cause = e;
+      throw err;
     }
   }
 
+  function getLastError() { return lastError; }
+
   /* ---------------- settings (기기 저장) ---------------- */
+  const DEFAULT_SETTINGS = () => ({
+    theme: 'dark',
+    scale: 'auto',
+    driveFolderId: '1yWdSBtbzhBEOx7MIdiwNtbceC_wYL2Ry',
+    /** 멤버별 악보함 마지막 새로고침 시각 (악보 공지 배너 닫기) */
+    musicRefreshAt: {},
+    /** 멤버별 알림 권한 안내를 본 시각 */
+    pushAskedAt: {},
+  });
   const settings = {
     get() {
       try {
         const raw = storage.getItem(SETTINGS_KEY);
-        return Object.assign({ theme: 'dark', scale: 'auto', driveApiKey: '', appsScriptUrl: '', driveFolderId: '1yWdSBtbzhBEOx7MIdiwNtbceC_wYL2Ry' }, raw ? JSON.parse(raw) : {});
+        return Object.assign(DEFAULT_SETTINGS(), raw ? JSON.parse(raw) : {});
       } catch (e) {
-        return { theme: 'dark', scale: 'auto', driveApiKey: '', appsScriptUrl: '', driveFolderId: '1yWdSBtbzhBEOx7MIdiwNtbceC_wYL2Ry' };
+        return DEFAULT_SETTINGS();
       }
     },
     set(patch) {
       const next = Object.assign(this.get(), patch);
-      try { storage.setItem(SETTINGS_KEY, JSON.stringify(next)); } catch (e) {}
+      try {
+        storage.setItem(SETTINGS_KEY, JSON.stringify(next));
+      } catch (e) {
+        const err = new Error('화면 설정을 저장하지 못했습니다.');
+        err.code = 'PERSIST';
+        throw err;
+      }
       return next;
     },
   };
 
   /* ---------------- session ---------------- */
   let session = { role: 'treasurer' };
-
   function setRole(role) {
     if (!ROLES[role]) role = 'member';
     session = { role };
@@ -105,46 +153,107 @@ export function createStore(options = {}) {
   function currentMember() {
     const cfg = ROLES[session.role];
     const m = state.members.find((x) => x.id === cfg.memberId);
-    return m || { id: cfg.memberId, name: cfg.label };
+    return m || { id: cfg.memberId, name: cfg.label, role: '' };
   }
   function isTreasurer() { return session.role === 'treasurer'; }
-  function isViewer() { return session.role === 'member'; }
   function canAccess() { return session.role === 'treasurer' || session.role === 'member'; }
 
   function assertTreasurer(action) {
     if (!isTreasurer()) {
-      const err = new Error('FORBIDDEN: 총무만 할 수 있는 작업입니다' + (action ? ` (${action})` : ''));
+      const err = new Error('총무만 할 수 있는 작업입니다' + (action ? ` (${action})` : ''));
       err.code = 'FORBIDDEN';
       throw err;
     }
     return true;
   }
 
+  /* ---------------- 기본값 ---------------- */
+  function regularDues() {
+    return won(state.settings?.regularDues || REGULAR_DUES);
+  }
+  function year() { return state.meta?.year || YEAR; }
+
   /* ---------------- members ---------------- */
   function members() { return state.members.slice(); }
   function memberById(id) { return state.members.find((m) => m.id === id) || null; }
+  function events() { return (state.events || []).slice(); }
+  function eventById(id) { return (state.events || []).find((e) => e.id === id) || null; }
 
-  /** 해당 월에 회비 대상인 멤버: 가입월 <= 월, 탈퇴월 >= 월 */
+  function joinedYm(m) { return m.joined ? ym(m.joined) : '0000-00'; }
+  function leftYm(m) { return m.left ? ym(m.left) : null; }
+
+  /** 정기회비 대상 여부: 활동/탈퇴, 가입월 이후, 탈퇴월까지, 면제 아님 */
+  function isRegularTarget(m, period) {
+    if (!m || m.exemptRegular) return false;
+    if (m.status !== 'active' && m.status !== 'left') return false;
+    if (joinedYm(m) > period) return false;
+    if (m.status === 'left') {
+      const lm = leftYm(m);
+      if (!lm || lm < period) return false; // 탈퇴 다음 달부터 제외
+    }
+    return true;
+  }
+
   function membersForPeriod(period) {
     return state.members
-      .filter((m) => m.status === 'active' || m.status === 'left')
-      .filter((m) => {
-        const joined = m.joined ? ym(m.joined) : '0000-00';
-        if (joined > period) return false;
-        if (m.status === 'left') {
-          const leftYm = m.left ? ym(m.left) : '9999-99';
-          if (leftYm < period) return false; // 탈퇴 다음 달부터 대상 제외
-        }
-        return true;
-      })
+      .filter((m) => isRegularTarget(m, period))
       .sort((a, b) => a.id.localeCompare(b.id));
   }
 
-  function addMember({ name, email, status = 'active', joined, note = '' }) {
+  /* ---------------- 특별모임(events) ---------------- */
+  function normalizeEvent(input) {
+    const name = String(input.name || '').trim();
+    if (!name) throw new Error('모임 이름을 입력하세요');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(input.date || '')) throw new Error('모임 날짜를 입력하세요');
+    const amount = won(input.amount);
+    if (amount <= 0) throw new Error('1인당 금액은 1원 이상이어야 합니다');
+    const attendees = Array.from(new Set(input.attendees || [])).filter((id) => memberById(id));
+    if (!attendees.length) throw new Error('참석자를 1명 이상 고르세요');
+    return { name, date: input.date, amount, attendees, memo: String(input.memo || '') };
+  }
+
+  function addEvent(input) {
+    assertTreasurer('특별모임 추가');
+    const e = Object.assign({ id: nextId('EV', state.events || []) }, normalizeEvent(input));
+    state.events = state.events || [];
+    state.events.push(e);
+    persist();
+    return e;
+  }
+
+  function updateEvent(id, input) {
+    assertTreasurer('특별모임 수정');
+    const idx = (state.events || []).findIndex((e) => e.id === id);
+    if (idx < 0) throw new Error('모임을 찾을 수 없습니다');
+    const next = normalizeEvent(input);
+    const removedWithPayments = (state.events[idx].attendees || []).filter((mid) => !next.attendees.includes(mid)
+      && state.payments.some((p) => p.kind === 'special' && p.eventId === id && p.memberId === mid));
+    if (removedWithPayments.length) throw new Error('납부 기록이 있는 참석자는 제외할 수 없습니다. 먼저 납부 기록을 정리하세요.');
+    state.events[idx] = Object.assign({ id }, next);
+    persist();
+    return state.events[idx];
+  }
+
+  function removeEvent(id) {
+    assertTreasurer('특별모임 삭제');
+    if (state.payments.some((p) => p.kind === 'special' && p.eventId === id)) throw new Error('납부 기록이 있는 모임은 삭제할 수 없습니다');
+    const idx = (state.events || []).findIndex((e) => e.id === id);
+    if (idx < 0) throw new Error('모임을 찾을 수 없습니다');
+    state.events.splice(idx, 1);
+    persist();
+  }
+
+  function addMember({ name, email, status = 'active', joined, role = '보컬', note = '', birthday = null, exemptRegular = false }) {
     assertTreasurer('멤버 추가');
     if (!name || !String(name).trim()) throw new Error('이름을 입력하세요');
     const id = 'M' + String(state.members.length + 1).padStart(2, '0') + '-' + Math.random().toString(36).slice(2, 5);
-    const m = { id, name: String(name).trim(), email: String(email || '').trim(), status, joined: joined || new Date().toISOString().slice(0, 10), left: null, role: 'member', note };
+    const m = {
+      id, name: String(name).trim(), email: String(email || '').trim(), status,
+      joined: joined || kstDateStr(), left: null,
+      role: ROLE_OPTIONS.includes(role) ? role : '보컬',
+      treasurer: false, exemptRegular: !!exemptRegular,
+      birthday: birthday || null, note,
+    };
     state.members.push(m);
     persist();
     return m;
@@ -154,18 +263,23 @@ export function createStore(options = {}) {
     assertTreasurer('멤버 정보 변경');
     const m = memberById(id);
     if (!m) throw new Error('멤버를 찾을 수 없습니다');
-    Object.assign(m, patch);
+    const next = Object.assign({}, patch);
+    delete next.id;
+    delete next.treasurer; // 총무 권한은 인수인계로만 바뀐다
+    if (next.role && !ROLE_OPTIONS.includes(next.role)) throw new Error('직책·파트를 확인하세요');
+    if (next.name != null && !String(next.name).trim()) throw new Error('이름을 입력하세요');
+    Object.assign(m, next);
     persist();
     return m;
   }
 
-  /** 탈퇴 처리: 이력 유지, 이후 월 대상 제외, 접근 권한 회수 */
+  /** 탈퇴: 접근 회수, 이력 보존, 다음 달부터 정기회비 대상 제외 */
   function leaveMember(id, dateStr) {
     assertTreasurer('탈퇴 처리');
     const m = memberById(id);
     if (!m) throw new Error('멤버를 찾을 수 없습니다');
     m.status = 'left';
-    m.left = dateStr || new Date().toISOString().slice(0, 10);
+    m.left = dateStr || kstDateStr();
     persist();
     return m;
   }
@@ -176,17 +290,7 @@ export function createStore(options = {}) {
     if (!m) throw new Error('멤버를 찾을 수 없습니다');
     m.status = 'active';
     m.left = null;
-    if (!m.joined) m.joined = new Date().toISOString().slice(0, 10);
-    persist();
-    return m;
-  }
-
-  function blockMember(id, note = '차단') {
-    assertTreasurer('멤버 차단');
-    const m = memberById(id);
-    if (!m) throw new Error('멤버를 찾을 수 없습니다');
-    m.status = 'blocked';
-    m.note = note;
+    if (!m.joined) m.joined = kstDateStr();
     persist();
     return m;
   }
@@ -195,24 +299,101 @@ export function createStore(options = {}) {
   function payments() { return state.payments.slice(); }
 
   function nextId(prefix, list) {
-    return prefix + String(list.length + 1).padStart(3, '0') + '-' + Math.random().toString(36).slice(2, 5);
+    let n = list.length + 1;
+    let id;
+    do { id = prefix + String(n).padStart(3, '0') + '-' + Math.random().toString(36).slice(2, 5); n++; } while (list.some((x) => x.id === id));
+    return id;
+  }
+
+  function allocatedFor(memberId, period) {
+    return state.payments
+      .filter((p) => p.kind === 'regular' && p.memberId === memberId)
+      .reduce((s, p) => s + (p.allocations || []).filter((a) => a.period === period).reduce((x, a) => x + won(a.amount), 0), 0);
+  }
+
+  function allocationDates(memberId, period) {
+    return state.payments
+      .filter((p) => p.kind === 'regular' && p.memberId === memberId && (p.allocations || []).some((a) => a.period === period))
+      .map((p) => p.paidAt)
+      .sort();
+  }
+
+  /**
+   * 정기회비 자동 배분 미리보기: 가장 오래된 미납 월 → 미래 월.
+   * 반환: [{period, amount}]
+   */
+  function previewAllocation(memberId, amount, paidAt) {
+    const m = memberById(memberId);
+    const total = won(amount);
+    if (!m || total <= 0) return [];
+    const dues = regularDues();
+    const start = joinedYm(m);
+    const lastYm = m.status === 'left' && m.left ? ym(m.left) : null;
+    const baseYear = paidAt ? Number(String(paidAt).slice(0, 4)) : year();
+    const endYear = baseYear + 2;
+    const out = [];
+    let remaining = total;
+    for (let y = Number(start.slice(0, 4)); y <= endYear && remaining > 0; y++) {
+      for (let mm = 1; mm <= 12 && remaining > 0; mm++) {
+        const period = `${y}-${pad2(mm)}`;
+        if (period < start) continue;
+        if (lastYm && period > lastYm) continue;
+        if (m.exemptRegular) continue;
+        const shortfall = Math.max(0, dues - allocatedFor(memberId, period));
+        if (!shortfall) continue;
+        const take = Math.min(shortfall, remaining);
+        out.push({ period, amount: take });
+        remaining -= take;
+      }
+    }
+    // 모든 달이 채워졌는데 금액이 남으면 마지막 다음 달부터 새 달로 적립한다.
+    let y = endYear;
+    let mm = 12;
+    while (remaining > 0 && y < endYear + 5) {
+      mm += 1;
+      if (mm > 12) { mm = 1; y += 1; }
+      const take = Math.min(dues, remaining);
+      out.push({ period: `${y}-${pad2(mm)}`, amount: take });
+      remaining -= take;
+    }
+    return out;
+  }
+
+  function normalizeRegularAllocations(memberId, amount, paidAt, allocations) {
+    const list = (allocations || []).map((a) => ({ period: String(a.period || ''), amount: won(a.amount) })).filter((a) => a.amount > 0);
+    if (!list.length) throw new Error('배분할 월을 1개 이상 정하세요');
+    let sum = 0;
+    const seen = new Set();
+    list.forEach((a) => {
+      if (!/^\d{4}-\d{2}$/.test(a.period)) throw new Error('배분 월 형식이 올바르지 않습니다');
+      if (seen.has(a.period)) throw new Error(`${a.period} 월이 두 번 들어 있습니다`);
+      seen.add(a.period);
+      sum += a.amount;
+    });
+    if (sum !== won(amount)) {
+      throw new Error(`배분 합계(${fmtWon(sum)}원)가 입금액(${fmtWon(amount)}원)과 다릅니다`);
+    }
+    return list;
   }
 
   function normalizePayment(input) {
-    const stateKey = input.state || 'paid';
-    if (!PAYMENT_STATES[stateKey]) throw new Error('알 수 없는 상태입니다');
+    const kind = input.kind === 'special' ? 'special' : 'regular';
     if (!input.memberId || !memberById(input.memberId)) throw new Error('멤버를 선택하세요');
-    if (!/^\d{4}-\d{2}$/.test(input.period || '')) throw new Error('귀속 월을 선택하세요');
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(input.paidAt || '')) throw new Error('입금일을 입력하세요');
-    let amount = won(input.amount);
-    if (stateKey !== 'paid') amount = 0;
-    if (stateKey === 'paid' && amount <= 0) throw new Error('입금 상태는 금액이 1원 이상이어야 합니다');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(input.paidAt || '')) throw new Error('실제 입금일을 입력하세요');
+    const amount = won(input.amount);
+    if (amount <= 0) throw new Error('금액은 1원 이상이어야 합니다');
+    if (kind === 'special') {
+      const ev = eventById(input.eventId);
+      if (!ev) throw new Error('특별회비 모임을 선택하세요');
+      if (!(ev.attendees || []).includes(input.memberId)) throw new Error('참석자만 특별회비를 청구할 수 있습니다');
+      return {
+        memberId: input.memberId, kind, eventId: ev.id, paidAt: input.paidAt,
+        amount, allocations: [], memo: String(input.memo || ''),
+      };
+    }
     return {
-      memberId: input.memberId,
-      period: input.period,
-      paidAt: input.paidAt,
-      amount,
-      state: stateKey,
+      memberId: input.memberId, kind, paidAt: input.paidAt, amount,
+      allocations: normalizeRegularAllocations(input.memberId, amount, input.paidAt, input.allocations),
       memo: String(input.memo || ''),
     };
   }
@@ -242,29 +423,131 @@ export function createStore(options = {}) {
     persist();
   }
 
-  /* ---------------- expenses ---------------- */
+  /* ---------------- 회비 계산 ---------------- */
+  function duesForMember(period, memberId) {
+    const m = memberById(memberId);
+    const dues = regularDues();
+    const allocated = allocatedFor(memberId, period);
+    const dates = allocationDates(memberId, period);
+    const eligible = isRegularTarget(m, period);
+    let status;
+    if (!m) status = 'none';
+    else if (m.exemptRegular) status = 'exempt';
+    else if (!eligible) status = period < joinedYm(m) ? 'before' : 'after';
+    else if (allocated >= dues) status = 'full';
+    else if (allocated > 0) status = 'partial';
+    else status = 'unpaid';
+    return { member: m, period, allocated, dates, eligible, status, dues, shortfall: Math.max(0, dues - allocated) };
+  }
+
+  function duesSummary(period) {
+    const rows = membersForPeriod(period).map((m) => duesForMember(period, m.id));
+    return {
+      period,
+      rows,
+      target: rows.length,
+      paid: rows.filter((r) => r.status === 'full').length,
+      partial: rows.filter((r) => r.status === 'partial').length,
+      unpaid: rows.filter((r) => r.status === 'unpaid').length,
+      amount: rows.reduce((s, r) => s + r.allocated, 0),
+      duesTotal: rows.length * regularDues(),
+    };
+  }
+
+  /** 1~12월 본인 정기회비 상태 */
+  function memberDuesMonths(memberId) {
+    const y = year();
+    return Array.from({ length: 12 }, (_, i) => duesForMember(`${y}-${pad2(i + 1)}`, memberId));
+  }
+
+  /** 특별회비 상태 */
+  function specialStatus(eventId, memberId) {
+    const ev = eventById(eventId);
+    if (!ev) return null;
+    const paidList = state.payments.filter((p) => p.kind === 'special' && p.eventId === eventId && p.memberId === memberId);
+    const paid = paidList.reduce((s, p) => s + won(p.amount), 0);
+    const charge = won(ev.amount);
+    return {
+      event: ev,
+      attendee: (ev.attendees || []).includes(memberId),
+      charge,
+      paid,
+      status: paid >= charge ? 'full' : paid > 0 ? 'partial' : 'unpaid',
+      dates: paidList.map((p) => p.paidAt).sort(),
+    };
+  }
+
+  function memberSpecialStatuses(memberId) {
+    return events()
+      .filter((ev) => (ev.attendees || []).includes(memberId))
+      .map((ev) => specialStatus(ev.id, memberId))
+      .sort((a, b) => String(a.event.date).localeCompare(String(b.event.date)));
+  }
+
+  /** 본인 회비 요약: 올해 1월~이번 달 기준 납부 개월/대상 개월 + 미납 월 */
+  function memberDuesSummary(memberId, asOf = kstPeriod()) {
+    const y = year();
+    const endMonth = asOf.slice(0, 4) === String(y) ? Number(asOf.slice(5, 7)) : 12;
+    const months = memberDuesMonths(memberId);
+    const upto = months.slice(0, endMonth);
+    const targets = upto.filter((r) => r.eligible);
+    const paidMonths = targets.filter((r) => r.status === 'full').length;
+    const unpaidMonths = targets.filter((r) => r.status === 'unpaid' || r.status === 'partial');
+    return {
+      months,
+      asOf,
+      targetMonths: targets.length,
+      paidMonths,
+      unpaidMonths,
+      specials: memberSpecialStatuses(memberId),
+    };
+  }
+
+  /* ---------------- 지출 ---------------- */
   function expenses() { return state.expenses.slice(); }
 
+  function menuTotal(menu) {
+    const own = won(menu.unitPrice) * (Number(menu.qty) || 0);
+    const opts = (menu.options || []).reduce((s, o) => s + won(o.unitPrice) * (Number(o.qty) || 0), 0);
+    return own + opts;
+  }
   function expenseTotal(e) {
-    return e.items.reduce((sum, it) => sum + won(it.unitPrice) * (Number(it.qty) || 0), 0);
+    return (e.menus || []).reduce((s, m) => s + menuTotal(m), 0) + won(e.deliveryFee) - won(e.discount);
   }
 
   function normalizeExpense(input) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(input.date || '')) throw new Error('날짜를 입력하세요');
-    const items = (input.items || [])
-      .map((it) => ({ name: String(it.name || '').trim(), qty: Number(it.qty), unitPrice: won(it.unitPrice) }))
-      .filter((it) => it.name);
-    if (!items.length) throw new Error('지출 항목을 1개 이상 입력하세요');
-    items.forEach((it) => {
-      if (!(it.qty > 0)) throw new Error(`'${it.name}' 수량을 1 이상으로 입력하세요`);
+    const menus = (input.menus || [])
+      .map((menu, i) => ({
+        id: menu.id || `M${i + 1}`,
+        name: String(menu.name || '').trim(),
+        qty: Number(menu.qty),
+        unitPrice: won(menu.unitPrice),
+        options: (menu.options || [])
+          .map((o, j) => ({ id: o.id || `O${i + 1}-${j + 1}`, name: String(o.name || '').trim(), qty: Number(o.qty), unitPrice: won(o.unitPrice) }))
+          .filter((o) => o.name),
+      }))
+      .filter((menu) => menu.name);
+    if (!menus.length) throw new Error('메뉴를 1개 이상 입력하세요');
+    menus.forEach((menu) => {
+      if (!(menu.qty > 0)) throw new Error(`'${menu.name}' 수량을 1 이상으로 입력하세요`);
+      if (menu.unitPrice < 0) throw new Error(`'${menu.name}' 단가는 0원 이상이어야 합니다`);
+      menu.options.forEach((o) => {
+        if (!(o.qty > 0)) throw new Error(`'${o.name}' 옵션 수량을 1 이상으로 입력하세요`);
+        if (o.unitPrice < 0) throw new Error(`'${o.name}' 옵션 단가는 0원 이상이어야 합니다`);
+      });
     });
-    const total = items.reduce((s, it) => s + it.unitPrice * it.qty, 0);
+    const deliveryFee = won(input.deliveryFee);
+    const discount = won(input.discount);
+    if (deliveryFee < 0) throw new Error('배달비는 0원 이상이어야 합니다');
+    if (discount < 0) throw new Error('할인 금액은 0원 이상이어야 합니다');
+    const total = menus.reduce((s, m) => s + menuTotal(m), 0) + deliveryFee - discount;
     if (total <= 0) throw new Error('합계가 0원 이하입니다. 금액을 확인하세요');
     return {
       date: input.date,
       vendor: String(input.vendor || '').trim() || '미기재',
       memo: String(input.memo || ''),
-      items,
+      menus, deliveryFee, discount,
       receipt: input.receipt || null,
     };
   }
@@ -304,163 +587,181 @@ export function createStore(options = {}) {
     persist();
   }
 
+  /* ---------------- 공지 ---------------- */
+  function notices() {
+    return (state.notices || []).slice().sort((a, b) => {
+      if (!!b.pinned !== !!a.pinned) return b.pinned ? 1 : -1;
+      return String(b.createdAt).localeCompare(String(a.createdAt));
+    });
+  }
+  function noticeById(id) { return (state.notices || []).find((n) => n.id === id) || null; }
+
+  function addNotice({ title, body, pinned = false, music = false, account = false }) {
+    assertTreasurer('공지 작성');
+    if (!String(title || '').trim()) throw new Error('공지 제목을 입력하세요');
+    const nowIso = new Date().toISOString();
+    const n = {
+      id: nextId('N', state.notices || []), title: String(title).trim(), body: String(body || '').trim(),
+      pinned: !!pinned, music: !!music, account: !!account,
+      createdAt: nowIso, updatedAt: nowIso,
+    };
+    state.notices = state.notices || [];
+    state.notices.push(n);
+    persist();
+    return n;
+  }
+
+  function updateNotice(id, patch) {
+    assertTreasurer('공지 수정');
+    const n = noticeById(id);
+    if (!n) throw new Error('공지를 찾을 수 없습니다');
+    if (patch.title != null && !String(patch.title).trim()) throw new Error('공지 제목을 입력하세요');
+    Object.assign(n, patch, { updatedAt: new Date().toISOString() });
+    persist();
+    return n;
+  }
+
+  function toggleNoticePin(id) {
+    assertTreasurer('공지 고정');
+    const n = noticeById(id);
+    if (!n) throw new Error('공지를 찾을 수 없습니다');
+    n.pinned = !n.pinned;
+    n.updatedAt = new Date().toISOString();
+    persist();
+    return n;
+  }
+
+  function removeNotice(id) {
+    assertTreasurer('공지 삭제');
+    const idx = (state.notices || []).findIndex((n) => n.id === id);
+    if (idx < 0) throw new Error('공지를 찾을 수 없습니다');
+    state.notices.splice(idx, 1);
+    persist();
+  }
+
   /* ---------------- 계산 ---------------- */
+  function expenseTotalOf(e) { return expenseTotal(e); }
+  function incomeOn(dateStr) {
+    return state.payments.filter((p) => p.paidAt === dateStr).reduce((s, p) => s + won(p.amount), 0);
+  }
+
   function compute() {
-    const incomeTotal = state.payments.filter((p) => p.state === 'paid').reduce((s, p) => s + won(p.amount), 0);
-    const expenseTotal = state.expenses.reduce((s, e) => s + expenseTotalOf(e), 0);
+    const y = year();
+    const jan1 = `${y}-01-01`;
+    const dec31 = `${y}-12-31`;
+    const carryover = state.payments.filter((p) => p.paidAt < jan1).reduce((s, p) => s + won(p.amount), 0)
+      - state.expenses.filter((e) => e.date < jan1).reduce((s, e) => s + expenseTotalOf(e), 0);
+
     const months = [];
-    let running = 0;
-    const year = state.meta.year || YEAR;
-    for (let m = 1; m <= 12; m++) {
-      const period = `${year}-${String(m).padStart(2, '0')}`;
-      const accrued = state.payments
-        .filter((p) => p.state === 'paid' && p.period === period)
+    let running = carryover;
+    for (let mm = 1; mm <= 12; mm++) {
+      const period = `${y}-${pad2(mm)}`;
+      const income = state.payments
+        .filter((p) => ym(p.paidAt) === period)
         .reduce((s, p) => s + won(p.amount), 0);
-      const used = state.expenses
+      const expense = state.expenses
         .filter((e) => ym(e.date) === period)
         .reduce((s, e) => s + expenseTotalOf(e), 0);
-      running += accrued - used;
-      months.push({ month: m, period, accrued, used, balance: running });
+      running += income - expense;
+      months.push({ month: mm, period, income, expense, balance: running });
     }
-    const memberTotals = membersForYear().map((m) => ({
-      member: m,
-      total: state.payments.filter((p) => p.state === 'paid' && p.memberId === m.id).reduce((s, p) => s + won(p.amount), 0),
-      count: state.payments.filter((p) => p.state === 'paid' && p.memberId === m.id).length,
-    }));
+
+    const yearIncome = state.payments.filter((p) => p.paidAt >= jan1 && p.paidAt <= dec31).reduce((s, p) => s + won(p.amount), 0);
+    const yearExpense = state.expenses.filter((e) => e.date >= jan1 && e.date <= dec31).reduce((s, e) => s + expenseTotalOf(e), 0);
+
+    const memberTotals = state.members
+      .filter((m) => m.status === 'active' || m.status === 'left')
+      .map((m) => {
+        const regular = state.payments
+          .filter((p) => p.kind === 'regular' && p.memberId === m.id)
+          .reduce((s, p) => s + (p.allocations || []).filter((a) => a.period.slice(0, 4) === String(y)).reduce((x, a) => x + won(a.amount), 0), 0);
+        const special = state.payments
+          .filter((p) => p.kind === 'special' && p.memberId === m.id)
+          .filter((p) => (eventById(p.eventId)?.date || '').slice(0, 4) === String(y))
+          .reduce((s, p) => s + won(p.amount), 0);
+        return { member: m, total: regular + special, regular, special };
+      })
+      .sort((a, b) => a.member.id.localeCompare(b.member.id));
+
     return {
-      year,
-      incomeTotal,
-      expenseTotal,
-      balance: incomeTotal - expenseTotal,
+      year: y,
+      carryover,
+      incomeTotal: yearIncome,
+      expenseTotal: yearExpense,
+      balance: carryover + yearIncome - yearExpense,
       months,
       memberTotals,
       activeCount: state.members.filter((m) => m.status === 'active').length,
-      paymentCount: state.payments.filter((p) => p.state === 'paid').length,
-      expenseCount: state.expenses.length,
-      receiptMissing: state.expenses.filter((e) => !e.receipt).length,
+      pendingCount: state.members.filter((m) => m.status === 'pending').length,
     };
   }
 
-  function expenseTotalOf(e) {
-    return e.items.reduce((sum, it) => sum + won(it.unitPrice) * (Number(it.qty) || 0), 0);
+  /** 개인 납부 이력: 배분 월 기준 정기 + 모임별 특별 */
+  function memberHistory(memberId, y = year()) {
+    const rows = [];
+    state.payments.filter((p) => p.kind === 'regular' && p.memberId === memberId).forEach((p) => {
+      (p.allocations || []).forEach((a) => {
+        if (a.period.slice(0, 4) !== String(y)) return;
+        rows.push({
+          kind: 'regular', period: a.period, date: p.paidAt, amount: won(a.amount), paymentId: p.id,
+          label: `${monthLabel(a.period)} 정기 회비${won(a.amount) < regularDues() ? ' (부분)' : ''}`,
+        });
+      });
+    });
+    state.payments.filter((p) => p.kind === 'special' && p.memberId === memberId).forEach((p) => {
+      const ev = eventById(p.eventId);
+      if (!ev || String(ev.date).slice(0, 4) !== String(y)) return;
+      rows.push({
+        kind: 'special', period: ym(ev.date), date: p.paidAt, amount: won(p.amount), paymentId: p.id,
+        label: ev.name || `${monthLabel(ev.date)} 모임`,
+      });
+    });
+    return rows.sort((a, b) => (b.date + b.label).localeCompare(a.date + a.label));
   }
 
-  function membersForYear() {
-    return state.members
-      .filter((m) => m.status === 'active' || m.status === 'left')
-      .sort((a, b) => a.id.localeCompare(b.id));
-  }
-
-  /** 월별 현황: 대상 멤버별 입금 상태 */
-  function duesFor(period) {
-    return membersForPeriod(period).map((m) => {
-      const entries = state.payments.filter((p) => p.memberId === m.id && p.period === period);
-      const paidEntries = entries.filter((p) => p.state === 'paid');
-      const amount = paidEntries.reduce((s, p) => s + won(p.amount), 0);
-      let status = 'blank';
-      if (paidEntries.length) status = 'paid';
-      else if (entries.some((p) => p.state === 'absent')) status = 'absent';
-      else if (entries.some((p) => p.state === 'exempt')) status = 'exempt';
-      return {
-        member: m,
-        entries,
-        paidEntries,
-        amount,
-        status,
-        dates: paidEntries.map((p) => p.paidAt).sort(),
-      };
+  /** 생일 배너 대상 */
+  function birthdayToday(now = new Date()) {
+    const t = kstToday(now);
+    const lunar = kstLunarToday(now);
+    return state.members.filter((m) => {
+      if (m.status !== 'active') return false;
+      const b = m.birthday;
+      if (!b || !b.month || !b.day || !b.public) return false;
+      if (b.calendar === 'lunar') {
+        if (!lunar || lunar.leap) return false; // 윤달 정책 미확정 → 표시하지 않음
+        return Number(b.month) === lunar.m && Number(b.day) === lunar.d;
+      }
+      return Number(b.month) === t.m && Number(b.day) === t.d;
     });
   }
 
-  function duesSummary(period) {
-    const rows = duesFor(period);
-    return {
-      rows,
-      target: rows.filter((r) => r.member.status === 'active').length + rows.filter((r) => r.member.status === 'left').length,
-      paid: rows.filter((r) => r.status === 'paid').length,
-      unpaid: rows.filter((r) => r.status === 'blank').length,
-      absent: rows.filter((r) => r.status === 'absent').length,
-      exempt: rows.filter((r) => r.status === 'exempt').length,
-      amount: rows.reduce((s, r) => s + r.amount, 0),
-    };
+  /** 악보 공지 배너: 마지막 새로고침 이후 올라온 [악보 관련 공지]가 있으면 */
+  function musicNoticeFor(memberId) {
+    const list = (state.notices || []).filter((n) => n.music);
+    if (!list.length) return null;
+    const seen = settings.get().musicRefreshAt?.[memberId] || '';
+    const latest = list.slice().sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))[0];
+    if (seen && String(latest.createdAt) <= seen) return null;
+    return latest;
   }
 
-  /** 데이터 점검: 원본 엑셀에서 모호했던 값들을 그대로 드러낸다 */
-  function checks(period) {
+  /** 저장 무결성 점검(화면 미표시, 테스트·내보내기용) */
+  function checks() {
     const out = [];
-    const monthsWithData = Array.from(new Set(state.payments.map((p) => p.period))).sort();
-    const blankRows = [];
-    monthsWithData.forEach((p) => {
-      duesFor(p).forEach((r) => {
-        if (r.status === 'blank' && r.member.status === 'active') blankRows.push({ period: p, member: r.member });
-      });
+    state.payments.forEach((p) => {
+      if (p.kind === 'regular') {
+        const sum = (p.allocations || []).reduce((s, a) => s + won(a.amount), 0);
+        if (sum !== won(p.amount)) out.push({ level: 'danger', title: '배분 합계 불일치', body: `${p.id}: 배분 ${fmtWon(sum)} / 입금 ${fmtWon(p.amount)}` });
+      }
+      if (p.kind === 'special') {
+        const ev = eventById(p.eventId);
+        if (!ev || !(ev.attendees || []).includes(p.memberId)) out.push({ level: 'warn', title: '참석자 아닌 특별회비', body: p.id });
+      }
     });
-    if (blankRows.length) {
-      out.push({
-        level: 'warn',
-        title: `공란(미기록) ${blankRows.length}건`,
-        body: '원본에서 빈 칸이던 자리입니다. 미납인지 해당 없음인지 앱이 임의로 정하지 않습니다. 총무가 확인해 상태를 지정해 주세요.',
-        items: blankRows.slice(0, 6).map((b) => `${b.period} · ${b.member.name}`),
-      });
-    }
-
-    const exemptCount = state.payments.filter((p) => p.state === 'exempt').length;
-    const absentCount = state.payments.filter((p) => p.state === 'absent').length;
-    if (exemptCount && absentCount) {
-      out.push({
-        level: 'info',
-        title: "'-' 와 '불참'이 함께 쓰였습니다",
-        body: `원본에서 '-' ${exemptCount}건, '불참' ${absentCount}건이 서로 다른 표기로 쓰였습니다. 둘 다 청구 대상이 아니라는 뜻으로 보고 구분해서 보존합니다.`,
-      });
-    }
-
-    const mismatch = state.payments.filter((p) => p.state === 'paid' && ym(p.paidAt) !== p.period);
-    if (mismatch.length) {
-      out.push({
-        level: 'info',
-        title: `귀속 월과 입금 월이 다른 기록 ${mismatch.length}건`,
-        body: '귀속 월 기준으로 합계에 반영하고, 실제 입금일도 함께 보관합니다.',
-        items: mismatch.slice(0, 6).map((p) => `${memberById(p.memberId)?.name || p.memberId} · ${p.period} 귀속 / ${p.paidAt} 입금`),
-      });
-    }
-
-    const zeroPaid = state.payments.filter((p) => p.state === 'paid' && won(p.amount) <= 0);
-    if (zeroPaid.length) {
-      out.push({ level: 'danger', title: `0원 입금 기록 ${zeroPaid.length}건`, body: '금액을 확인해 주세요.' });
-    }
-
-    const orphanSub = state.expenses.filter((e) => (e.items[0]?.name || '').startsWith('ㄴ'));
-    if (orphanSub.length) {
-      out.push({
-        level: 'warn',
-        title: '상위 항목 없이 시작하는 하위 항목',
-        body: `'ㄴ'로 시작하는 항목이 첫 줄인 지출이 ${orphanSub.length}건 있습니다.`,
-        items: orphanSub.map((e) => `${fmtDate(e.date)} ${e.vendor}`),
-      });
-    }
-
-    const leftAfter = state.payments.filter((p) => {
-      const m = memberById(p.memberId);
-      return m && m.status === 'left' && m.left && p.period > ym(m.left) && p.state === 'paid';
-    });
-    if (leftAfter.length) {
-      out.push({ level: 'warn', title: '탈퇴 이후 월 납부 기록', body: `${leftAfter.length}건이 있습니다. 이력에는 보존하되 월별 대상에서는 제외했습니다.` });
-    }
-
-    if (expenseTotalOf(state.expenses.find((e) => e.items.some((it) => it.unitPrice < 0)) || { items: [] }) !== 0) {
-      out.push({
-        level: 'info',
-        title: '할인(음수 단가) 항목이 있습니다',
-        body: "할인은 음수 금액 한 줄로 기록하고, 소계는 그 줄까지 더해 계산합니다. 원본 엑셀에서 할인 줄이 소계 범위에서 빠진 사례가 있어 자동 합계로 검증했습니다.",
-      });
-    }
-
     return out;
   }
 
-  function snapshot() {
-    return clone(state);
-  }
+  function snapshot() { return clone(state); }
 
   function reset() {
     state = seed();
@@ -472,11 +773,17 @@ export function createStore(options = {}) {
     get state() { return state; },
     settings,
     get session() { return session; },
-    setRole, currentMember, isTreasurer, isViewer, canAccess, assertTreasurer,
-    members, memberById, membersForPeriod, addMember, updateMember, leaveMember, approveMember, blockMember,
-    payments, addPayment, updatePayment, removePayment,
-    expenses, addExpense, updateExpense, removeExpense, attachReceipt, expenseTotal: expenseTotalOf,
-    compute, duesFor, duesSummary, checks, snapshot, reset, persist,
+    get lastError() { return lastError; },
+    setRole, currentMember, isTreasurer, canAccess, assertTreasurer,
+    regularDues, year,
+    members, memberById, membersForPeriod, isRegularTarget, addMember, updateMember, leaveMember, approveMember,
+    events, eventById, addEvent, updateEvent, removeEvent,
+    payments, addPayment, updatePayment, removePayment, allocatedFor, allocationDates,
+    previewAllocation, duesForMember, duesSummary, memberDuesMonths, memberDuesSummary,
+    specialStatus, memberSpecialStatuses, memberHistory,
+    expenses, addExpense, updateExpense, removeExpense, attachReceipt, expenseTotal: expenseTotalOf, menuTotal,
+    notices, noticeById, addNotice, updateNotice, toggleNoticePin, removeNotice,
+    compute, birthdayToday, musicNoticeFor, checks, snapshot, reset, persist, getLastError,
   };
 }
 

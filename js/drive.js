@@ -27,10 +27,34 @@ export function driveMode(settings) {
 
 export function modeLabel(mode) {
   return {
-    mock: '검수용 더미',
-    apiKey: '실시간 (Drive API 키)',
-    appsScript: '실시간 (Apps Script)',
+    mock: '검수용 폴더',
+    apiKey: '연결됨',
+    appsScript: '연결됨',
   }[mode] || mode;
+}
+
+/**
+ * 공유 폴더 링크/ID에서 폴더 ID만 뽑는다.
+ *  - https://drive.google.com/drive/folders/<ID>?usp=sharing
+ *  - https://drive.google.com/drive/u/0/folders/<ID>
+ *  - https://drive.google.com/open?id=<ID>
+ *  - 그냥 ID
+ */
+export function parseFolderId(input) {
+  const raw = String(input || '').trim();
+  if (!raw) return null;
+  if (/^[A-Za-z0-9_-]{10,}$/.test(raw)) return raw;
+  try {
+    const url = new URL(raw);
+    if (!/(^|\.)drive\.google\.com$/.test(url.hostname) && !/(^|\.)docs\.google\.com$/.test(url.hostname)) return null;
+    const m = url.pathname.match(/\/folders\/([A-Za-z0-9_-]{10,})/);
+    if (m) return m[1];
+    const id = url.searchParams.get('id');
+    if (id && /^[A-Za-z0-9_-]{10,}$/.test(id)) return id;
+  } catch (e) {
+    return null;
+  }
+  return null;
 }
 
 function toNode(f) {

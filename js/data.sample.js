@@ -1,16 +1,20 @@
 /**
- * 1차 검수용 샘플 데이터.
+ * 1차 수정 검수용 샘플 데이터.
  *
- * 이 파일의 이름·금액·집행처는 전부 가상이다(멤버A~G, 샘플수산 등).
- * 실제 장부(downloads/2026_청바지밴드_회비내역02_v2.xlsx)의 값은 공개 저장소와
- * 공개 미리보기에 넣지 않는다. 실제 데이터는 배포 후 Apps Script 백엔드로만 연결한다.
+ * 이 파일의 이름·금액·집행처는 전부 가상이다(멤버A~H, 샘플수산 등).
+ * 실제 장부 값은 공개 저장소와 공개 미리보기에 넣지 않는다.
  *
- * 스키마는 실제 워크북과 1:1로 맞춰 두었다.
- *  - 회비입금내역: 날짜(행) x 멤버(열) x 상태(금액 / '-' / '불참' / 공란)
- *  - 사용내역: 날짜, 내역('ㄴ' 하위 항목), 단가, 수량, 최종금액(=단가x수량), 집행처
+ * 2차 데이터 모델(2026-12-04)
+ *  - 정기회비: 월 20,000원. 입금 1건이 여러 달에 배분(allocation)된다.
+ *      payments[kind='regular'].allocations = [{period:'2026-08', amount:20000}, ...]
+ *      → 현금 수입은 실제 입금일(paidAt)에 한 번만 잡히고, 회비 충족은 배분 월로 판단한다.
+ *  - 특별회비: 모임(events)별로 참석자에게만 amount를 청구한다.
+ *      payments[kind='special'].eventId
+ *  - 지출: 메뉴(menus)와 메뉴별 옵션(options), 주문 단위 배달비·할인.
  */
 
 export const YEAR = 2026;
+export const REGULAR_DUES = 20000;
 
 export const SAMPLE_DATA = {
   meta: {
@@ -18,124 +22,218 @@ export const SAMPLE_DATA = {
     band: '청바지밴드',
     year: YEAR,
     dataMode: 'sample',
-    buildVersion: 'v0.1.0',
-    buildDate: '2026-12-03',
+    buildVersion: 'v0.2.0',
+    buildDate: '2026-12-04',
   },
 
-  /** 멤버. status: active | left | pending | blocked */
+  settings: {
+    regularDues: REGULAR_DUES,
+    /** 고정 계좌 공지에 쓰는 계좌 (가상) */
+    account: { bank: '신한은행', number: '110-123-456789', holder: '청바지밴드' },
+  },
+
+  /** 멤버. status: active | left | pending */
   members: [
-    { id: 'M01', name: '멤버A', status: 'active', joined: '2026-08-01', left: null, role: 'member', email: 'member.a@example.com' },
-    { id: 'M02', name: '멤버B', status: 'active', joined: '2026-08-01', left: null, role: 'member', email: 'member.b@example.com' },
-    { id: 'M03', name: '멤버C', status: 'active', joined: '2026-08-01', left: null, role: 'member', email: 'member.c@example.com' },
-    { id: 'M04', name: '멤버D', status: 'active', joined: '2026-08-01', left: null, role: 'member', email: 'member.d@example.com' },
-    { id: 'M05', name: '멤버E', status: 'active', joined: '2026-08-01', left: null, role: 'member', email: 'member.e@example.com' },
-    { id: 'M06', name: '멤버F', status: 'left', joined: '2026-08-01', left: '2026-10-31', role: 'member', email: 'member.f@example.com', note: '탈퇴 · 이력 유지' },
-    { id: 'M07', name: '멤버G', status: 'active', joined: '2026-08-01', left: null, role: 'member', email: 'member.g@example.com' },
-    { id: 'M08', name: '멤버H', status: 'pending', joined: '2026-12-02', left: null, role: 'member', email: 'member.h@example.com', note: '가입 신청 · 승인 대기' },
-    { id: 'M09', name: '멤버I', status: 'blocked', joined: '2026-09-01', left: '2026-10-20', role: 'member', email: 'member.i@example.com', note: '차단' },
+    {
+      id: 'M01', name: '멤버A', status: 'active', joined: '2026-01-05', left: null,
+      role: '보컬', email: 'member.a@example.com', treasurer: true,
+      exemptRegular: false, birthday: { month: 7, day: 12, calendar: 'solar', public: true },
+    },
+    {
+      id: 'M02', name: '멤버B', status: 'active', joined: '2026-01-05', left: null,
+      role: '건반', email: 'member.b@example.com', treasurer: false,
+      exemptRegular: false, birthday: { month: 3, day: 8, calendar: 'solar', public: true },
+    },
+    {
+      id: 'M03', name: '멤버C', status: 'active', joined: '2026-03-10', left: null,
+      role: '드럼', email: 'member.c@example.com', treasurer: false,
+      exemptRegular: false, birthday: { month: 12, day: 4, calendar: 'solar', public: true },
+    },
+    {
+      id: 'M04', name: '멤버D', status: 'active', joined: '2026-01-05', left: null,
+      role: '베이스', email: 'member.d@example.com', treasurer: false,
+      exemptRegular: false, birthday: { month: 9, day: 21, calendar: 'lunar', public: false },
+    },
+    {
+      id: 'M05', name: '멤버E', status: 'active', joined: '2026-01-05', left: null,
+      role: '일렉', email: 'member.e@example.com', treasurer: false,
+      exemptRegular: false, birthday: { month: 2, day: 14, calendar: 'solar', public: true },
+    },
+    {
+      id: 'M06', name: '멤버F', status: 'left', joined: '2026-01-05', left: '2026-10-31',
+      role: '단장', email: 'member.f@example.com', treasurer: false,
+      exemptRegular: false, birthday: { month: 5, day: 30, calendar: 'solar', public: true },
+    },
+    {
+      id: 'M07', name: '멤버G', status: 'active', joined: '2026-05-01', left: null,
+      role: '고문', email: 'member.g@example.com', treasurer: false,
+      exemptRegular: true, birthday: { month: 11, day: 2, calendar: 'solar', public: true },
+    },
+    {
+      id: 'M08', name: '멤버H', status: 'pending', joined: '2026-12-02', left: null,
+      role: '보컬', email: 'member.h@example.com', treasurer: false,
+      exemptRegular: false, birthday: null,
+    },
+  ],
+
+  /** 특별회비(비정기 모임). 참석자만 청구한다. */
+  events: [
+    { id: 'EV01', name: '8월 비정기 모임', date: '2026-08-22', amount: 15000, attendees: ['M01', 'M02', 'M03', 'M05', 'M07'], memo: '여름 합주 뒤 식사' },
+    { id: 'EV02', name: '12월 송년회', date: '2026-12-20', amount: 25000, attendees: ['M01', 'M02', 'M03', 'M04', 'M05', 'M07'], memo: '장소 미정' },
   ],
 
   /**
-   * 회비 입금. 귀속월(period)과 실제 입금일(paidAt)을 분리 저장한다.
-   * state: paid | exempt('-') | absent('불참') | blank(미기록)
+   * 회비 입금.
+   *  - kind 'regular' → allocations 배열(월별 배분)
+   *  - kind 'special' → eventId
    */
   payments: [
-    { id: 'P0101', memberId: 'M01', period: '2026-08', paidAt: '2026-08-24', amount: 50000, state: 'paid', memo: '' },
-    { id: 'P0102', memberId: 'M02', period: '2026-08', paidAt: '2026-08-24', amount: 50000, state: 'paid', memo: '' },
-    { id: 'P0103', memberId: 'M03', period: '2026-08', paidAt: '2026-08-24', amount: 0, state: 'exempt', memo: '이번 달 해당 없음' },
-    { id: 'P0104', memberId: 'M04', period: '2026-08', paidAt: '2026-08-24', amount: 50000, state: 'paid', memo: '' },
-    { id: 'P0105', memberId: 'M05', period: '2026-08', paidAt: '2026-08-24', amount: 50000, state: 'paid', memo: '' },
-    { id: 'P0106', memberId: 'M06', period: '2026-08', paidAt: '2026-08-24', amount: 50000, state: 'paid', memo: '' },
-    { id: 'P0107', memberId: 'M07', period: '2026-08', paidAt: '2026-08-24', amount: 0, state: 'absent', memo: '불참' },
+    /* ── 멤버A: 1~12월 정기회비 완납 ── */
+    ...['01', '02', '03', '04', '05', '06', '07', '08', '09', '10', '11', '12'].map((mm) => ({
+      id: `PA-${mm}`, memberId: 'M01', kind: 'regular',
+      paidAt: `2026-${mm}-05`, amount: 20000,
+      allocations: [{ period: `2026-${mm}`, amount: 20000 }], memo: '',
+    })),
 
-    { id: 'P0201', memberId: 'M01', period: '2026-09', paidAt: '2026-09-06', amount: 0, state: 'exempt', memo: '이번 달 해당 없음' },
-    { id: 'P0202', memberId: 'M02', period: '2026-09', paidAt: '2026-09-06', amount: 0, state: 'exempt', memo: '이번 달 해당 없음' },
-    { id: 'P0203', memberId: 'M03', period: '2026-09', paidAt: '2026-09-06', amount: 6000, state: 'paid', memo: '' },
-    { id: 'P0204', memberId: 'M04', period: '2026-09', paidAt: '2026-09-06', amount: 0, state: 'absent', memo: '불참' },
-    { id: 'P0205', memberId: 'M05', period: '2026-09', paidAt: '2026-09-06', amount: 6000, state: 'paid', memo: '' },
-    { id: 'P0206', memberId: 'M06', period: '2026-09', paidAt: '2026-09-06', amount: 6000, state: 'paid', memo: '' },
-    { id: 'P0207', memberId: 'M07', period: '2026-09', paidAt: '2026-09-06', amount: 6000, state: 'paid', memo: '' },
+    /* ── 멤버B: 1~5월 완납, 6월 10,000원 부분납부 ── */
+    ...['01', '02', '03', '04', '05'].map((mm) => ({
+      id: `PB-${mm}`, memberId: 'M02', kind: 'regular',
+      paidAt: `2026-${mm}-06`, amount: 20000,
+      allocations: [{ period: `2026-${mm}`, amount: 20000 }], memo: '',
+    })),
+    { id: 'PB-06', memberId: 'M02', kind: 'regular', paidAt: '2026-06-14', amount: 10000, allocations: [{ period: '2026-06', amount: 10000 }], memo: '6월 일부' },
 
-    { id: 'P0301', memberId: 'M01', period: '2026-10', paidAt: '2026-10-06', amount: 18000, state: 'paid', memo: '' },
-    { id: 'P0302', memberId: 'M02', period: '2026-10', paidAt: '2026-10-06', amount: 18000, state: 'paid', memo: '' },
-    { id: 'P0303', memberId: 'M03', period: '2026-10', paidAt: '2026-10-06', amount: 18000, state: 'paid', memo: '' },
-    { id: 'P0304', memberId: 'M04', period: '2026-10', paidAt: '2026-10-06', amount: 18000, state: 'paid', memo: '' },
-    { id: 'P0305', memberId: 'M05', period: '2026-10', paidAt: '2026-10-06', amount: 18000, state: 'paid', memo: '' },
-    { id: 'P0306', memberId: 'M06', period: '2026-10', paidAt: '2026-10-06', amount: 18000, state: 'paid', memo: '탈퇴 전 마지막 납부' },
-    { id: 'P0307', memberId: 'M07', period: '2026-10', paidAt: '2026-10-06', amount: 18000, state: 'paid', memo: '' },
+    /* ── 멤버C: 3월 가입, 3~9월 완납, 10월 5,000원 부분납부 ── */
+    ...['03', '04', '05', '06', '07', '08', '09'].map((mm) => ({
+      id: `PC-${mm}`, memberId: 'M03', kind: 'regular',
+      paidAt: `2026-${mm}-10`, amount: 20000,
+      allocations: [{ period: `2026-${mm}`, amount: 20000 }], memo: '',
+    })),
+    { id: 'PC-10', memberId: 'M03', kind: 'regular', paidAt: '2026-10-11', amount: 5000, allocations: [{ period: '2026-10', amount: 5000 }], memo: '10월 일부' },
 
-    { id: 'P0401', memberId: 'M01', period: '2026-11', paidAt: '2026-11-05', amount: 50000, state: 'paid', memo: '11월 회비' },
-    { id: 'P0402', memberId: 'M02', period: '2026-11', paidAt: '2026-11-02', amount: 0, state: 'exempt', memo: '이번 달 해당 없음' },
-    { id: 'P0403', memberId: 'M03', period: '2026-11', paidAt: '2026-11-02', amount: 18000, state: 'paid', memo: '' },
-    { id: 'P0404', memberId: 'M04', period: '2026-11', paidAt: '2026-11-02', amount: 18000, state: 'paid', memo: '' },
-    { id: 'P0405', memberId: 'M05', period: '2026-11', paidAt: '2026-11-02', amount: 18000, state: 'paid', memo: '' },
-    { id: 'P0406', memberId: 'M07', period: '2026-11', paidAt: '2026-11-02', amount: 18000, state: 'paid', memo: '' },
+    /* ── 멤버D: 1~12월 완납 ── */
+    ...['01', '02', '03', '04', '05', '06', '07', '08', '09', '10', '11', '12'].map((mm) => ({
+      id: `PD-${mm}`, memberId: 'M04', kind: 'regular',
+      paidAt: `2026-${mm}-03`, amount: 20000,
+      allocations: [{ period: `2026-${mm}`, amount: 20000 }], memo: '',
+    })),
 
-    { id: 'P0501', memberId: 'M04', period: '2026-12', paidAt: '2026-12-01', amount: 18000, state: 'paid', memo: '' },
-    { id: 'P0502', memberId: 'M05', period: '2026-12', paidAt: '2026-12-03', amount: 18000, state: 'paid', memo: '' },
+    /* ── 멤버E: 1~11월 완납 ── */
+    ...['01', '02', '03', '04', '05', '06', '07', '08', '09', '10', '11'].map((mm) => ({
+      id: `PE-${mm}`, memberId: 'M05', kind: 'regular',
+      paidAt: `2026-${mm}-04`, amount: 20000,
+      allocations: [{ period: `2026-${mm}`, amount: 20000 }], memo: '',
+    })),
+
+    /* ── 멤버F(탈퇴): 1~8월 완납, 9월 미납, 10월 완납 ── */
+    ...['01', '02', '03', '04', '05', '06', '07', '08', '10'].map((mm) => ({
+      id: `PF-${mm}`, memberId: 'M06', kind: 'regular',
+      paidAt: `2026-${mm}-07`, amount: 20000,
+      allocations: [{ period: `2026-${mm}`, amount: 20000 }], memo: '',
+    })),
+
+    /* ── 멤버G(정기회비 면제): 정기 납부 없음 ── */
+
+    /* ── 특별회비: 8월 비정기 모임 (참석자 중 넷 납부, 멤버G 미납) ── */
+    { id: 'PS01', memberId: 'M01', kind: 'special', eventId: 'EV01', paidAt: '2026-08-22', amount: 15000, memo: '' },
+    { id: 'PS02', memberId: 'M02', kind: 'special', eventId: 'EV01', paidAt: '2026-08-23', amount: 15000, memo: '' },
+    { id: 'PS03', memberId: 'M03', kind: 'special', eventId: 'EV01', paidAt: '2026-08-24', amount: 15000, memo: '' },
+    { id: 'PS04', memberId: 'M05', kind: 'special', eventId: 'EV01', paidAt: '2026-08-25', amount: 15000, memo: '' },
   ],
 
   /**
-   * 사용 내역. items의 unitPrice x qty 가 최종금액이고, 할인은 음수 단가로 기록한다.
-   * 이름이 'ㄴ'으로 시작하면 상위 항목의 하위 옵션으로 표시한다.
+   * 지출. 메뉴(menus) + 메뉴별 옵션(options), 주문 단위 배달비·할인.
+   * 합계 = Σ(메뉴 단가×수량) + Σ(옵션 단가×수량) + 배달비 − 할인
    */
   expenses: [
     {
       id: 'E01', date: '2026-08-24', vendor: '샘플수산', memo: '8월 정기 합주 뒤풀이',
-      items: [
-        { name: '민어회', qty: 1, unitPrice: 95000 },
-        { name: 'ㄴ 배송비', qty: 1, unitPrice: 6000 },
-        { name: '기본김밥', qty: 5, unitPrice: 3500 },
-        { name: '반반치킨', qty: 1, unitPrice: 19000 },
-        { name: '술값(소주/맥주 각 2,500원)', qty: 22, unitPrice: 2500 },
+      menus: [
+        { id: 'M1', name: '민어회', qty: 1, unitPrice: 95000, options: [{ id: 'O1', name: '배송비', qty: 1, unitPrice: 6000 }] },
+        { id: 'M2', name: '기본김밥', qty: 5, unitPrice: 3500, options: [] },
+        { id: 'M3', name: '반반치킨', qty: 1, unitPrice: 19000, options: [] },
+        { id: 'M4', name: '술값(소주/맥주 각 2,500원)', qty: 22, unitPrice: 2500, options: [] },
       ],
+      deliveryFee: 0, discount: 0,
       receipt: null,
     },
     {
       id: 'E02', date: '2026-09-06', vendor: '샘플치킨 완도점', memo: '9월 합주',
-      items: [
-        { name: '멕시윙(치킨)', qty: 1, unitPrice: 21000 },
-        { name: '멕시듀오(치킨)', qty: 1, unitPrice: 21000 },
-        { name: 'ㄴ 고추화삭', qty: 1, unitPrice: 3000 },
-        { name: '소주(참이슬)', qty: 1, unitPrice: 4500 },
-        { name: '500cc', qty: 3, unitPrice: 4500 },
+      menus: [
+        { id: 'M1', name: '멕시윙(치킨)', qty: 1, unitPrice: 21000, options: [] },
+        { id: 'M2', name: '멕시듀오(치킨)', qty: 1, unitPrice: 21000, options: [{ id: 'O1', name: '고추화삭', qty: 1, unitPrice: 3000 }] },
+        { id: 'M3', name: '소주(참이슬)', qty: 1, unitPrice: 4500, options: [] },
+        { id: 'M4', name: '500cc', qty: 3, unitPrice: 4500, options: [] },
       ],
+      deliveryFee: 0, discount: 0,
       receipt: null,
     },
     {
       id: 'E03', date: '2026-10-18', vendor: '샘플치킨 완도점', memo: '10월 합주',
-      items: [
-        { name: '고추화삭(전화주문)', qty: 1, unitPrice: 22000 },
-        { name: 'ㄴ 순살', qty: 1, unitPrice: 2000 },
-        { name: 'ㄴ 배달비', qty: 1, unitPrice: 3000 },
+      menus: [
+        { id: 'M1', name: '고추화삭(전화주문)', qty: 1, unitPrice: 22000, options: [{ id: 'O1', name: '순살', qty: 1, unitPrice: 2000 }] },
       ],
+      deliveryFee: 3000, discount: 0,
       receipt: null,
     },
     {
       id: 'E04', date: '2026-11-04', vendor: '샘플치킨 완도점', memo: '11월 첫째 주',
-      items: [
-        { name: '순살세트', qty: 1, unitPrice: 27000 },
-        { name: 'ㄴ 땡초치킨', qty: 1, unitPrice: 3000 },
-        { name: 'ㄴ 마늘간장치킨', qty: 1, unitPrice: 2000 },
-        { name: '멕시감자', qty: 1, unitPrice: 3500 },
-        { name: 'ㄴ 프차할인', qty: 1, unitPrice: -3500 },
+      menus: [
+        { id: 'M1', name: '순살세트', qty: 1, unitPrice: 27000, options: [{ id: 'O1', name: '땡초치킨', qty: 1, unitPrice: 3000 }, { id: 'O2', name: '마늘간장치킨', qty: 1, unitPrice: 2000 }] },
+        { id: 'M2', name: '멕시감자', qty: 1, unitPrice: 3500, options: [] },
       ],
-      receipt: { id: 'R-E04', width: 500, bytes: 48210, capturedAt: '2026-11-04T20:12:00+09:00', readable: true, sample: true },
+      deliveryFee: 2000, discount: 3500,
+      receipt: { id: 'R-E04', width: 500, height: 620, bytes: 48210, capturedAt: '2026-11-04T20:12:00+09:00', readable: true, sample: true },
     },
     {
       id: 'E05', date: '2026-11-08', vendor: '샘플수협중매인', memo: '',
-      items: [{ name: '삼치(7.4kg)', qty: 1, unitPrice: 70000 }],
+      menus: [{ id: 'M1', name: '삼치(7.4kg)', qty: 1, unitPrice: 70000, options: [] }],
+      deliveryFee: 0, discount: 0,
+      receipt: null,
+    },
+    {
+      id: 'E06', date: '2026-12-02', vendor: '샘플마트', memo: '송년회 준비',
+      menus: [
+        { id: 'M1', name: '생수', qty: 2, unitPrice: 6000, options: [] },
+        { id: 'M2', name: '종이컵', qty: 1, unitPrice: 4000, options: [] },
+      ],
+      deliveryFee: 3000, discount: 0,
+      receipt: null,
+    },
+    {
+      id: 'E07', date: '2026-12-03', vendor: '샘플치킨 완도점', memo: '12월 첫 합주',
+      menus: [
+        { id: 'M1', name: '후라이드', qty: 1, unitPrice: 20000, options: [{ id: 'O1', name: '양념반', qty: 1, unitPrice: 3000 }] },
+      ],
+      deliveryFee: 2500, discount: 2000,
       receipt: null,
     },
   ],
 
+  /** 공지. pinned는 상단 고정, music은 악보 관련 공지(악보함 배너). */
+  notices: [
+    {
+      id: 'N01', title: '회비 입금 계좌', body: '회비는 아래 계좌로 보내 주세요. 입금자명에 본인 이름을 적어 주세요.',
+      pinned: true, account: true, music: false,
+      createdAt: '2026-11-20T09:00:00+09:00', updatedAt: '2026-11-20T09:00:00+09:00',
+    },
+    {
+      id: 'N02', title: '12월 송년회 일정', body: '12월 20일 저녁 7시, 장소는 다음 공지에서 알려 드립니다. 참석 여부는 총무에게 알려 주세요.',
+      pinned: false, account: false, music: false,
+      createdAt: '2026-12-01T10:20:00+09:00', updatedAt: '2026-12-01T10:20:00+09:00',
+    },
+    {
+      id: 'N03', title: '겨울 합주 악보 추가', body: '새 악보 3곡이 악보함에 올라왔습니다. 악보함에서 새로고침해 확인해 주세요.',
+      pinned: false, account: false, music: true,
+      createdAt: '2026-12-02T09:00:00+09:00', updatedAt: '2026-12-02T09:00:00+09:00',
+    },
+  ],
+
   /**
-   * 악보함 샘플 트리. 실제 폴더(악보 > 청바지밴드)는 링크 공유 폴더이며,
-   * 설정에서 Drive API 키 또는 Apps Script 주소를 넣으면 실시간 목록으로 바뀐다.
-   * (공개 미리보기에는 실제 곡명을 넣지 않는다.)
+   * 악보함 검수용 더미 트리. 실제 곡명은 넣지 않는다.
+   * 폴더 ID는 총무가 만든 공개 폴더이며 파일을 누르면 실제로 내려받는다.
    */
   driveTree: {
-    // 검수용 더미 폴더(실제 곡 아님). 총무가 만든 공개 폴더이며 파일을 누르면 실제로 내려받습니다.
     id: '1yWdSBtbzhBEOx7MIdiwNtbceC_wYL2Ry',
     name: '블루포켓_검수용_악보_더미',
     type: 'folder',

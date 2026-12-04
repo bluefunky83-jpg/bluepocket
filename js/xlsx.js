@@ -199,75 +199,67 @@ function dateSerial(iso) {
 /* ---------------- workbook builders ---------------- */
 
 /**
- * @param {object} param0 { members, payments, expenses, meta }
+ * @param {object} param0 { members, payments, expenses, meta, computed, events, notices, settings }
  * @returns {Uint8Array}
  */
-export function buildLedgerWorkbook({ members, payments, expenses, meta, computed }) {
+export function buildLedgerWorkbook({ members, payments, expenses, meta, computed, events = [], settings = {} }) {
   const year = (meta && meta.year) || new Date().getFullYear();
   const bookMembers = members
     .filter((m) => m.status === 'active' || m.status === 'left')
     .sort((a, b) => a.id.localeCompare(b.id));
-
-  /* ---- 시트 1: 회비입금내역(전체) ---- */
-  const s1 = {};
-  const totalCol = 3 + bookMembers.length; // C부터 멤버, 그 다음이 총금액
+  const dues = Math.round((settings && settings.regularDues) || 20000);
   const set = (rows, r, c, cell) => { (rows[r] = rows[r] || {})[c] = cell; };
 
-  set(s1, 1, 2, { v: '총 누계 액', s: S.BOLD });
-  set(s1, 1, totalCol - 1, { f: `SUM(C5:${colName(totalCol - 1)}3000)`, s: S.MONEY_BOLD });
-  set(s1, 3, 2, { v: '날짜', s: S.HEAD });
-  bookMembers.forEach((m, i) => set(s1, 3, 3 + i, { v: m.name + (m.status === 'left' ? ' (탈퇴)' : ''), s: S.HEAD }));
+  /* ---- 시트 1: 회비입금내역(전체) — 입금일 기준 현금 ---- */
+  const s1 = {};
+  const totalCol = 4 + bookMembers.length;
+  set(s1, 1, 3, { v: '총 누계 액', s: S.BOLD });
+  set(s1, 1, totalCol, { f: `SUM(${colName(3)}5:${colName(totalCol - 1)}3000)`, s: S.MONEY_BOLD });
+  set(s1, 3, 3, { v: '날짜', s: S.HEAD });
+  bookMembers.forEach((m, i) => set(s1, 3, 4 + i, { v: m.name + (m.status === 'left' ? ' (탈퇴)' : ''), s: S.HEAD }));
   set(s1, 3, totalCol, { v: '총금액', s: S.HEAD });
 
-  set(s1, 4, 2, { v: '개별 총 누계', s: S.BOLD });
+  set(s1, 4, 3, { v: '개별 총 누계', s: S.BOLD });
   bookMembers.forEach((m, i) => {
-    const c = colName(3 + i);
-    set(s1, 4, 3 + i, { f: `SUM(${c}5:${c}2999)`, s: S.MONEY_BOLD });
+    const c = colName(4 + i);
+    set(s1, 4, 4 + i, { f: `SUM(${c}5:${c}2999)`, s: S.MONEY_BOLD });
   });
-  set(s1, 4, totalCol, { f: `SUM(${colName(3)}5:${colName(totalCol - 1)}2999)`, s: S.MONEY_BOLD });
+  set(s1, 4, totalCol, { f: `SUM(${colName(4)}5:${colName(totalCol - 1)}2999)`, s: S.MONEY_BOLD });
 
-  // 날짜별로 묶는다(원본과 같은 행 구조: 같은 날 입금은 한 줄).
   const byDate = new Map();
-  payments.forEach((p) => {
+  payments.filter((p) => p.paidAt).forEach((p) => {
     if (!byDate.has(p.paidAt)) byDate.set(p.paidAt, []);
     byDate.get(p.paidAt).push(p);
   });
   Array.from(byDate.keys()).sort().forEach((dateStr, idx) => {
     const r = 5 + idx;
-    set(s1, r, 2, { v: dateSerial(dateStr), s: S.DATE });
+    set(s1, r, 3, { v: dateSerial(dateStr), s: S.DATE });
     const list = byDate.get(dateStr);
     bookMembers.forEach((m, i) => {
-      const mine = list.filter((p) => p.memberId === m.id);
-      if (!mine.length) return;
-      if (mine.some((p) => p.state === 'paid')) {
-        const sum = mine.filter((p) => p.state === 'paid').reduce((s, p) => s + Math.round(p.amount), 0);
-        set(s1, r, 3 + i, { v: sum, s: S.MONEY });
-      } else if (mine.some((p) => p.state === 'absent')) {
-        set(s1, r, 3 + i, { v: '불참' });
-      } else if (mine.some((p) => p.state === 'exempt')) {
-        set(s1, r, 3 + i, { v: '-' });
-      }
+      const sum = list.filter((p) => p.memberId === m.id).reduce((s, p) => s + Math.round(p.amount), 0);
+      if (sum) set(s1, r, 4 + i, { v: sum, s: S.MONEY });
     });
-    set(s1, r, totalCol, { f: `SUM(${colName(3)}${r}:${colName(totalCol - 1)}${r})`, s: S.MONEY });
+    set(s1, r, totalCol, { f: `SUM(${colName(4)}${r}:${colName(totalCol - 1)}${r})`, s: S.MONEY });
   });
 
   /* ---- 시트 2: 사용내역 ---- */
   const s2 = {};
   set(s2, 2, 2, { v: year, s: S.BOLD });
   for (let m = 1; m <= 12; m++) set(s2, 2, 2 + m, { v: `${m}월`, s: S.HEAD });
-
-  set(s2, 3, 2, { v: '당월 적립', s: S.BOLD });
-  set(s2, 4, 2, { v: '당월 사용', s: S.BOLD });
+  set(s2, 3, 2, { v: '당월 수입', s: S.BOLD });
+  set(s2, 4, 2, { v: '당월 지출', s: S.BOLD });
   set(s2, 5, 2, { v: '누적 잔액', s: S.BOLD });
+  set(s2, 6, 2, { v: '이월금', s: S.BOLD });
+  set(s2, 6, 3, { v: computed.carryover || 0, s: S.MONEY });
 
   const months = computed.months;
   for (let m = 1; m <= 12; m++) {
     const col = 2 + m;
     const info = months[m - 1];
-    set(s2, 3, col, { v: info.accrued, s: S.MONEY });
-    set(s2, 4, col, { v: info.used, s: S.MONEY });
+    set(s2, 3, col, { v: info.income, s: S.MONEY });
+    set(s2, 4, col, { v: info.expense, s: S.MONEY });
     const ref = colName(col);
-    set(s2, 5, col, { f: m === 1 ? `${ref}3-${ref}4` : `${colName(col - 1)}5+${ref}3-${ref}4`, s: S.MONEY_BOLD });
+    set(s2, 5, col, { f: m === 1 ? `${ref}3-${ref}4+$C$6` : `${colName(col - 1)}5+${ref}3-${ref}4`, s: S.MONEY_BOLD });
   }
 
   set(s2, 7, 2, { v: '날짜', s: S.HEAD });
@@ -281,67 +273,113 @@ export function buildLedgerWorkbook({ members, payments, expenses, meta, compute
   let r = 8;
   sortedExpenses.forEach((e) => {
     const start = r;
-    e.items.forEach((it, i) => {
+    const rows = [];
+    (e.menus || []).forEach((menu) => {
+      rows.push({ name: menu.name, unitPrice: Math.round(menu.unitPrice), qty: Number(menu.qty) });
+      (menu.options || []).forEach((o) => rows.push({ name: '  ' + o.name, unitPrice: Math.round(o.unitPrice), qty: Number(o.qty) }));
+    });
+    if (e.deliveryFee) rows.push({ name: '배달비', unitPrice: Math.round(e.deliveryFee), qty: 1 });
+    if (e.discount) rows.push({ name: '할인', unitPrice: -Math.round(e.discount), qty: 1 });
+    rows.forEach((row, i) => {
       if (i === 0) {
         set(s2, r, 2, { v: dateSerial(e.date), s: S.DATE });
         set(s2, r, 12, { v: e.vendor, s: S.BOX });
       }
-      set(s2, r, 3, { v: it.name, s: S.BOX });
-      set(s2, r, 6, { v: Math.round(it.unitPrice), s: S.MONEY });
-      set(s2, r, 8, { v: Number(it.qty), s: S.MONEY });
+      set(s2, r, 3, { v: row.name, s: S.BOX });
+      set(s2, r, 6, { v: row.unitPrice, s: S.MONEY });
+      set(s2, r, 8, { v: row.qty, s: S.MONEY });
       set(s2, r, 10, { f: `F${r}*H${r}`, s: S.MONEY });
       r++;
     });
-    // 소계 행: 원본의 L열 소계를 J열 수식 + '소계' 표기로 남긴다.
     set(s2, r, 3, { v: '소계', s: S.BOLD });
     set(s2, r, 10, { f: `SUM(J${start}:J${r - 1})`, s: S.MONEY_BOLD });
     set(s2, r, 12, { v: e.vendor, s: S.BOX });
     r++;
   });
 
-  // 안내 줄
   r += 1;
-  set(s2, r, 2, { v: '※ 3~5행은 블루포켓 계산값(귀속 월 기준)입니다. 상세의 최종금액·소계는 수식입니다.', s: S.TINY });
+  set(s2, r, 2, { v: '※ 3~5행은 실제 거래일 기준 현금 흐름입니다. 상세의 최종금액·소계는 수식입니다.', s: S.TINY });
 
-  /* ---- 시트 3: 멤버 ---- */
+  /* ---- 시트 3: 회비배분 (귀속 월 기준) ---- */
   const s3 = {};
-  const head3 = ['멤버ID', '이름', '상태', '가입일', '탈퇴일', '개인 누계(총무 전용)', '메모'];
+  const head3 = ['멤버ID', '이름', '구분', '모임/월', '귀속 월', '입금일', '금액'];
   head3.forEach((h, i) => set(s3, 1, 1 + i, { v: h, s: S.HEAD }));
-  members.forEach((m, i) => {
-    const rr = 2 + i;
-    const tot = payments.filter((p) => p.memberId === m.id && p.state === 'paid').reduce((s, p) => s + Math.round(p.amount), 0);
-    set(s3, rr, 1, { v: m.id });
-    set(s3, rr, 2, { v: m.name });
-    set(s3, rr, 3, { v: ({ active: '활동', left: '탈퇴(이력 유지)', pending: '승인 대기', blocked: '차단' })[m.status] || m.status });
-    set(s3, rr, 4, m.joined ? { v: dateSerial(m.joined), s: S.DATE } : null);
-    set(s3, rr, 5, m.left ? { v: dateSerial(m.left), s: S.DATE } : null);
-    set(s3, rr, 6, { v: tot, s: S.MONEY });
-    set(s3, rr, 7, { v: m.note || '' });
+  let r3 = 2;
+  payments.forEach((p) => {
+    const m = members.find((x) => x.id === p.memberId);
+    if (!m) return;
+    if (p.kind === 'special') {
+      const ev = events.find((x) => x.id === p.eventId);
+      set(s3, r3, 1, { v: m.id });
+      set(s3, r3, 2, { v: m.name });
+      set(s3, r3, 3, { v: '특별회비' });
+      set(s3, r3, 4, { v: ev ? ev.name : p.eventId });
+      set(s3, r3, 5, { v: ev ? String(ev.date).slice(0, 7) : '' });
+      set(s3, r3, 6, { v: p.paidAt ? dateSerial(p.paidAt) : null, s: S.DATE });
+      set(s3, r3, 7, { v: Math.round(p.amount), s: S.MONEY });
+      r3++;
+      return;
+    }
+    (p.allocations || []).forEach((a) => {
+      set(s3, r3, 1, { v: m.id });
+      set(s3, r3, 2, { v: m.name });
+      set(s3, r3, 3, { v: '정기회비' });
+      set(s3, r3, 4, { v: `${Number(String(a.period).slice(5, 7))}월` });
+      set(s3, r3, 5, { v: a.period });
+      set(s3, r3, 6, { v: p.paidAt ? dateSerial(p.paidAt) : null, s: S.DATE });
+      set(s3, r3, 7, { v: Math.round(a.amount), s: S.MONEY });
+      r3++;
+    });
   });
 
-  /* ---- 시트 4: 백업정보 ---- */
+  /* ---- 시트 4: 멤버 ---- */
   const s4 = {};
-  set(s4, 1, 2, { v: '블루포켓 장부 백업', s: S.TITLE });
+  const head4 = ['멤버ID', '이름', '직책·파트', '상태', '가입일', '탈퇴일', '정기회비 면제', '생일', '개인 누계(총무 전용)'];
+  head4.forEach((h, i) => set(s4, 1, 1 + i, { v: h, s: S.HEAD }));
+  members.forEach((m, i) => {
+    const rr = 2 + i;
+    const regular = payments.filter((p) => p.kind === 'regular' && p.memberId === m.id)
+      .reduce((s, p) => s + (p.allocations || []).filter((a) => a.period.slice(0, 4) === String(year)).reduce((x, a) => x + Math.round(a.amount), 0), 0);
+    const special = payments.filter((p) => p.kind === 'special' && p.memberId === m.id)
+      .filter((p) => String((events.find((ev) => ev.id === p.eventId) || {}).date || '').slice(0, 4) === String(year))
+      .reduce((s, p) => s + Math.round(p.amount), 0);
+    const b = m.birthday;
+    set(s4, rr, 1, { v: m.id });
+    set(s4, rr, 2, { v: m.name });
+    set(s4, rr, 3, { v: m.role || '' });
+    set(s4, rr, 4, { v: ({ active: '활동', left: '탈퇴(이력 유지)', pending: '승인 대기' })[m.status] || m.status });
+    set(s4, rr, 5, m.joined ? { v: dateSerial(m.joined), s: S.DATE } : null);
+    set(s4, rr, 6, m.left ? { v: dateSerial(m.left), s: S.DATE } : null);
+    set(s4, rr, 7, { v: m.exemptRegular ? '면제' : '' });
+    set(s4, rr, 8, { v: b && b.month ? `${b.month}/${b.day} ${b.calendar === 'lunar' ? '음력' : '양력'}${b.public ? '' : ' (비공개)'}` : '' });
+    set(s4, rr, 9, { v: regular + special, s: S.MONEY });
+  });
+
+  /* ---- 시트 5: 백업정보 ---- */
+  const s5 = {};
+  set(s5, 1, 2, { v: '블루포켓 장부 백업', s: S.TITLE });
   const info = [
     ['앱 버전', (meta && meta.buildVersion) || ''],
     ['데이터 구분', (meta && meta.dataMode) === 'sample' ? '샘플 데이터(검수용)' : '실데이터'],
+    ['정기회비', dues],
     ['내보낸 시각', new Date().toLocaleString('ko-KR')],
-    ['총 수입', computed.incomeTotal],
-    ['총 지출', computed.expenseTotal],
+    ['연간 총수입', computed.incomeTotal],
+    ['연간 총지출', computed.expenseTotal],
     ['현재 잔액', computed.balance],
-    ['안내', '3~5행 요약은 앱 계산값입니다. 원본 워크북과 대조할 때 개별 소계(할인 포함)를 확인하세요.'],
+    ['안내', '회비입금내역은 입금일 기준 현금, 회비배분 시트는 귀속 월 기준입니다. 사용내역 소계는 할인·배달비를 포함합니다.'],
   ];
   info.forEach(([k, v], i) => {
     const rr = 3 + i;
-    set(s4, rr, 2, { v: k, s: S.BOLD });
-    set(s4, rr, 3, typeof v === 'number' ? { v, s: S.MONEY } : { v: String(v) });
+    set(s5, rr, 2, { v: k, s: S.BOLD });
+    set(s5, rr, 3, typeof v === 'number' ? { v, s: S.MONEY } : { v: String(v) });
   });
 
   const sheetFiles = [
-    { name: 'xl/worksheets/sheet1.xml', data: sheetXml(s1, { cols: [3, 12, 12, 12, 12, 11, 11, 11, 11, 12] }) },
-    { name: 'xl/worksheets/sheet2.xml', data: sheetXml(s2, { cols: [3, 11, 26, 9, 6, 11, 7, 7, 7, 12, 3, 18] }) },
-    { name: 'xl/worksheets/sheet3.xml', data: sheetXml(s3, { cols: [10, 12, 16, 12, 12, 18, 22] }) },
-    { name: 'xl/worksheets/sheet4.xml', data: sheetXml(s4, { cols: [3, 14, 40] }) },
+    { name: 'xl/worksheets/sheet1.xml', data: sheetXml(s1, { cols: [12, 3, 12, 12, 12, 12, 12, 12, 12, 12] }) },
+    { name: 'xl/worksheets/sheet2.xml', data: sheetXml(s2, { cols: [12, 3, 11, 26, 9, 6, 11, 7, 7, 7, 12, 3, 18] }) },
+    { name: 'xl/worksheets/sheet3.xml', data: sheetXml(s3, { cols: [10, 12, 10, 20, 10, 12, 12] }) },
+    { name: 'xl/worksheets/sheet4.xml', data: sheetXml(s4, { cols: [10, 12, 12, 16, 12, 12, 14, 18, 18] }) },
+    { name: 'xl/worksheets/sheet5.xml', data: sheetXml(s5, { cols: [3, 14, 60] }) },
   ];
 
   const workbook = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -349,8 +387,9 @@ export function buildLedgerWorkbook({ members, payments, expenses, meta, compute
 <sheets>
 <sheet name="회비입금내역(전체)" sheetId="1" r:id="rId1"/>
 <sheet name="사용내역" sheetId="2" r:id="rId2"/>
-<sheet name="멤버" sheetId="3" r:id="rId3"/>
-<sheet name="백업정보" sheetId="4" r:id="rId4"/>
+<sheet name="회비배분" sheetId="3" r:id="rId3"/>
+<sheet name="멤버" sheetId="4" r:id="rId4"/>
+<sheet name="백업정보" sheetId="5" r:id="rId5"/>
 </sheets>
 <calcPr calcId="171027" fullCalcOnLoad="1"/>
 </workbook>`;
@@ -361,7 +400,8 @@ export function buildLedgerWorkbook({ members, payments, expenses, meta, compute
 <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
 <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet3.xml"/>
 <Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet4.xml"/>
-<Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+<Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet5.xml"/>
+<Relationship Id="rId6" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
 </Relationships>`;
 
   const rootRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -378,6 +418,7 @@ export function buildLedgerWorkbook({ members, payments, expenses, meta, compute
 <Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
 <Override PartName="/xl/worksheets/sheet3.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
 <Override PartName="/xl/worksheets/sheet4.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+<Override PartName="/xl/worksheets/sheet5.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
 <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
 </Types>`;
 
@@ -397,7 +438,7 @@ export function buildJsonBackup(state, computed) {
     app: 'bluepocket',
     version: state.meta && state.meta.buildVersion,
     exportedAt: new Date().toISOString(),
-    totals: { income: computed.incomeTotal, expense: computed.expenseTotal, balance: computed.balance },
+    totals: { income: computed.incomeTotal, expense: computed.expenseTotal, balance: computed.balance, carryover: computed.carryover },
     state,
   }, null, 2);
 }
