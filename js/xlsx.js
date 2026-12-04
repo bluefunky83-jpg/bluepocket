@@ -10,91 +10,7 @@
  *   소계는 수식으로 남긴다. 수식은 열리면 다시 계산된다.
  */
 
-const CRC_TABLE = (() => {
-  const t = new Uint32Array(256);
-  for (let n = 0; n < 256; n++) {
-    let c = n;
-    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    t[n] = c >>> 0;
-  }
-  return t;
-})();
-
-function crc32(bytes) {
-  let c = 0xffffffff;
-  for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
-  return (c ^ 0xffffffff) >>> 0;
-}
-
-function utf8(str) { return new TextEncoder().encode(str); }
-
-function zipStore(files) {
-  const chunks = [];
-  const central = [];
-  let offset = 0;
-  const now = new Date();
-  const dosTime = ((now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1)) & 0xffff;
-  const dosDate = (((now.getFullYear() - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate()) & 0xffff;
-
-  files.forEach((file) => {
-    const nameBytes = utf8(file.name);
-    const data = typeof file.data === 'string' ? utf8(file.data) : file.data;
-    const crc = crc32(data);
-
-    const local = new Uint8Array(30 + nameBytes.length);
-    const lv = new DataView(local.buffer);
-    lv.setUint32(0, 0x04034b50, true);
-    lv.setUint16(4, 20, true);
-    lv.setUint16(6, 0x0800, true); // UTF-8 파일명
-    lv.setUint16(8, 0, true); // store
-    lv.setUint16(10, dosTime, true);
-    lv.setUint16(12, dosDate, true);
-    lv.setUint32(14, crc, true);
-    lv.setUint32(18, data.length, true);
-    lv.setUint32(22, data.length, true);
-    lv.setUint16(26, nameBytes.length, true);
-    lv.setUint16(28, 0, true);
-    local.set(nameBytes, 30);
-
-    chunks.push(local, data);
-
-    const cen = new Uint8Array(46 + nameBytes.length);
-    const cv = new DataView(cen.buffer);
-    cv.setUint32(0, 0x02014b50, true);
-    cv.setUint16(4, 20, true);
-    cv.setUint16(6, 20, true);
-    cv.setUint16(8, 0x0800, true);
-    cv.setUint16(10, 0, true);
-    cv.setUint16(12, dosTime, true);
-    cv.setUint16(14, dosDate, true);
-    cv.setUint32(16, crc, true);
-    cv.setUint32(20, data.length, true);
-    cv.setUint32(24, data.length, true);
-    cv.setUint16(28, nameBytes.length, true);
-    cv.setUint32(42, offset, true);
-    cen.set(nameBytes, 46);
-    central.push(cen);
-
-    offset += local.length + data.length;
-  });
-
-  const centralSize = central.reduce((s, c) => s + c.length, 0);
-  const end = new Uint8Array(22);
-  const ev = new DataView(end.buffer);
-  ev.setUint32(0, 0x06054b50, true);
-  ev.setUint16(8, files.length, true);
-  ev.setUint16(10, files.length, true);
-  ev.setUint32(12, centralSize, true);
-  ev.setUint32(16, offset, true);
-
-  const total = offset + centralSize + end.length;
-  const out = new Uint8Array(total);
-  let pos = 0;
-  chunks.forEach((c) => { out.set(c, pos); pos += c.length; });
-  central.forEach((c) => { out.set(c, pos); pos += c.length; });
-  out.set(end, pos);
-  return out;
-}
+import { zipStore } from './zip.js';
 
 /* ---------------- XML helpers ---------------- */
 
@@ -334,7 +250,7 @@ export function buildLedgerWorkbook({ members, payments, expenses, meta, compute
 
   /* ---- 시트 4: 멤버 ---- */
   const s4 = {};
-  const head4 = ['멤버ID', '이름', '직책·파트', '상태', '가입일', '탈퇴일', '정기회비 면제', '생일', '개인 누계(총무 전용)'];
+  const head4 = ['멤버ID', '이름', '직책·파트', '상태', '가입일', '탈퇴일', '정기회비 면제', '개인 누계(총무 전용)'];
   head4.forEach((h, i) => set(s4, 1, 1 + i, { v: h, s: S.HEAD }));
   members.forEach((m, i) => {
     const rr = 2 + i;
@@ -343,7 +259,6 @@ export function buildLedgerWorkbook({ members, payments, expenses, meta, compute
     const special = payments.filter((p) => p.kind === 'special' && p.memberId === m.id)
       .filter((p) => String((events.find((ev) => ev.id === p.eventId) || {}).date || '').slice(0, 4) === String(year))
       .reduce((s, p) => s + Math.round(p.amount), 0);
-    const b = m.birthday;
     set(s4, rr, 1, { v: m.id });
     set(s4, rr, 2, { v: m.name });
     set(s4, rr, 3, { v: m.role || '' });
@@ -351,8 +266,7 @@ export function buildLedgerWorkbook({ members, payments, expenses, meta, compute
     set(s4, rr, 5, m.joined ? { v: dateSerial(m.joined), s: S.DATE } : null);
     set(s4, rr, 6, m.left ? { v: dateSerial(m.left), s: S.DATE } : null);
     set(s4, rr, 7, { v: m.exemptRegular ? '면제' : '' });
-    set(s4, rr, 8, { v: b && b.month ? `${b.month}/${b.day} ${b.calendar === 'lunar' ? '음력' : '양력'}${b.public ? '' : ' (비공개)'}` : '' });
-    set(s4, rr, 9, { v: regular + special, s: S.MONEY });
+    set(s4, rr, 8, { v: regular + special, s: S.MONEY });
   });
 
   /* ---- 시트 5: 백업정보 ---- */
@@ -378,7 +292,7 @@ export function buildLedgerWorkbook({ members, payments, expenses, meta, compute
     { name: 'xl/worksheets/sheet1.xml', data: sheetXml(s1, { cols: [12, 3, 12, 12, 12, 12, 12, 12, 12, 12] }) },
     { name: 'xl/worksheets/sheet2.xml', data: sheetXml(s2, { cols: [12, 3, 11, 26, 9, 6, 11, 7, 7, 7, 12, 3, 18] }) },
     { name: 'xl/worksheets/sheet3.xml', data: sheetXml(s3, { cols: [10, 12, 10, 20, 10, 12, 12] }) },
-    { name: 'xl/worksheets/sheet4.xml', data: sheetXml(s4, { cols: [10, 12, 12, 16, 12, 12, 14, 18, 18] }) },
+    { name: 'xl/worksheets/sheet4.xml', data: sheetXml(s4, { cols: [10, 12, 12, 16, 12, 12, 14, 18] }) },
     { name: 'xl/worksheets/sheet5.xml', data: sheetXml(s5, { cols: [3, 14, 60] }) },
   ];
 

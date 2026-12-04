@@ -1,6 +1,7 @@
 /**
- * 블루포켓 UI (1차 수정 빌드 v0.2.0)
- * - 정기/특별 회비, 자동 배분 미리보기, 날짜별 지출 아코디언, 공지, 악보함, 멤버 관리.
+ * 블루포켓 UI (2차 수정 빌드 v0.3.0)
+ * - 승인/차단 문구, 생일 제거, 홈 잔액 2줄, 월 기준 회비 아코디언, 특별모임 참석자 상세,
+ *   공지 인라인 아코디언, 현 총무 탈퇴 차단, 가입 거절 이력, 인수인계·백업/복원.
  * - 쓰기 동작은 전부 store의 권한 가드를 거친다(총무가 아니면 FORBIDDEN).
  * - 저장 실패는 숨기지 않고 화면에 보여 준다(PERSIST).
  */
@@ -11,8 +12,25 @@ import {
 } from './store.js';
 import { buildLedgerWorkbook, buildJsonBackup } from './xlsx.js';
 import { listFolder, sampleChildren, driveMode, clearCache, DEFAULT_FOLDER_ID, parseFolderId } from './drive.js';
+import { buildBackupZip, validateSnapshot, restoreFromZip, applyRestored, buildSnapshot } from './backup.js';
+import { runHandover, makeMockAdapter } from './handover.js';
+import { bootConfig, isConnected, GoogleAuth, ApiClient, createServerAdapter, setConfig } from './api.js';
+import { createSync } from './sync.js';
+import { enablePush, pushState } from './push.js';
+import { blockedCopy, annualRows, showWithdrawButton } from './view-model.js';
 
 const store = createStore();
+const CONN = bootConfig();
+const CONNECTED = isConnected(CONN);
+const auth = CONNECTED ? new GoogleAuth(CONN, { onChange: () => {} }) : null;
+const api = CONNECTED ? new ApiClient(CONN, auth, {
+  onAuthRequired: () => { try { auth.signOut(); } catch (e) {} toast('로그인이 만료되었습니다. 다시 로그인해 주세요.', true); showGate(); },
+}) : null;
+const sync = CONNECTED ? createSync({
+  store, api,
+  onError: (err) => toast(err.message || '서버에 저장하지 못했습니다', true),
+  onData: () => { try { render(); } catch (e) {} },
+}) : null;
 const app = document.getElementById('app');
 const view = document.getElementById('view');
 const gate = document.getElementById('gate');
@@ -40,6 +58,8 @@ const ui = {
   expensePeriod: latestExpensePeriod(),
   duesOpen: new Set(),
   expenseDates: new Set(),
+  noticesOpen: new Set(),
+  eventsOpen: new Set(),
   expenseFocus: null,
   musicPath: [],
   music: null,
@@ -90,7 +110,6 @@ const I = {
   bell: '<path d="M6.5 9.5a5.5 5.5 0 0 1 11 0c0 5 2 6 2 6H4.5s2-1 2-6Z"/><path d="M10 19a2 2 0 0 0 4 0"/>',
   pin: '<path d="M9 4h6l-1 6 4 4H6l4-4-1-6Z"/><path d="M12 14v6"/>',
   copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/>',
-  cake: '<path d="M4 20h16v-6a3 3 0 0 0-3-3H7a3 3 0 0 0-3 3v6Z"/><path d="M4 16c2 1.4 4 1.4 6 0s4-1.4 6 0 2 1.4 2 1.4"/><path d="M12 8V5"/><path d="M12 3.5h.01"/>',
   megaphone: '<path d="M4 10v4l12 5V5L4 10Z"/><path d="M16 8a3 3 0 0 1 0 8"/><path d="M7 14v5"/>',
   back: '<path d="M9 6l-6 6 6 6"/><path d="M3 12h13a4 4 0 0 0 4-4"/>',
   zoomIn: '<circle cx="11" cy="11" r="6.5"/><path d="M16 16l4 4"/><path d="M11 8.5v5M8.5 11h5"/>',
@@ -252,6 +271,37 @@ const ROLE_SUB = {
 
 function renderGate() {
   const list = document.getElementById('role-list');
+  const head = document.querySelector('.gate-card-head h2');
+  const note = document.querySelector('.gate-note');
+  if (CONNECTED) {
+    if (head) head.textContent = 'Google 로그인';
+    if (note) {
+      note.innerHTML = '승인된 밴드 멤버만 이용할 수 있습니다. 로그인 후 승인 상태와 역할은 서버에서 확인합니다.';
+    }
+    list.innerHTML = `
+      <div id="google-signin" class="google-signin"></div>
+      <p class="gate-foot" id="signin-status">Google 계정으로 로그인해 주세요.</p>`;
+    if (auth) {
+      auth.renderButton(document.getElementById('google-signin'), {
+        onCredential: async () => {
+          try {
+            await onServerLogin();
+          } catch (err) {
+            toast(err.message || '로그인하지 못했습니다', true);
+          }
+        },
+      }).catch((err) => {
+        const box = document.getElementById('signin-status');
+        if (box) box.textContent = err.message || 'Google 로그인을 불러오지 못했습니다';
+      });
+    }
+    document.getElementById('gate-version').textContent = store.state.meta.buildVersion;
+    return;
+  }
+  if (head) head.textContent = '로그인';
+  if (note) {
+    note.innerHTML = '실제 배포에서는 Google 로그인 후 <b>단장님이 승인한 멤버</b>만 이용할 수 있습니다. 검수용 화면에서 역할을 골라 주세요.';
+  }
   list.innerHTML = Object.keys(ROLES).map((k) => {
     const r = ROLES[k];
     return `<button type="button" class="role-item ${k === 'treasurer' ? 'is-primary' : ''}" data-action="pick-role" data-role="${k}">
@@ -273,6 +323,7 @@ function showGate() {
 }
 
 function enterRole(role) {
+  if (CONNECTED) { renderGate(); return; }
   store.setRole(role);
   gate.hidden = true;
   const ok = store.canAccess();
@@ -288,13 +339,30 @@ function enterRole(role) {
   }
 }
 
+/** 연결 모드: 서버가 확인한 내 역할로만 화면을 연다. ?role= 미리보기는 쓰지 않는다. */
+async function onServerLogin() {
+  if (!sync || !auth) throw new Error('연결 설정이 없습니다');
+  sync.enable();
+  const me = await sync.login();
+  const role = me && me.allowed ? (me.isTreasurer ? 'treasurer' : 'member') : (me && me.status === '대기' ? 'pending' : 'blocked');
+  store.setRole(role, me && me.memberId ? me.memberId : undefined);
+  if (role === 'treasurer' || role === 'member') {
+    await sync.pull();
+  }
+  gate.hidden = true;
+  const ok = store.canAccess();
+  app.hidden = !ok;
+  blocked.hidden = ok;
+  document.getElementById('preview-strip').hidden = true;
+  if (!ok) { renderBlocked(); window.scrollTo(0, 0); return; }
+  render();
+  window.scrollTo(0, 0);
+}
+
 function renderBlocked() {
-  const role = store.session.role;
-  const isPending = role === 'pending';
-  document.getElementById('blocked-title').textContent = isPending ? '가입 승인 대기 중입니다' : '접근이 제한되었습니다';
-  document.getElementById('blocked-text').textContent = isPending
-    ? '총무가 가입을 승인하면 앱을 이용하실 수 있습니다.'
-    : '이용 권한이 없는 계정입니다. 자세한 사항은 총무에게 문의해 주세요.';
+  const copy = blockedCopy(store.session.role);
+  document.getElementById('blocked-title').textContent = copy.title;
+  document.getElementById('blocked-text').innerHTML = copy.lines.map(esc).join('<br>');
 }
 
 /* ------------------------------------------------------------------ */
@@ -306,9 +374,10 @@ const TABS = ['home', 'dues', 'expense', 'notices', 'music', 'manage'];
 function render() {
   if (!store.canAccess()) { renderBlocked(); return; }
   const role = store.session.role;
-  document.getElementById('topbar-role').textContent = ROLES[role].label;
+  const roleLabel = store.isTreasurer() ? '총무' : (role === 'treasurer' ? '멤버' : (ROLES[role] ? ROLES[role].label : '멤버'));
+  document.getElementById('topbar-role').textContent = roleLabel;
   const strip = document.getElementById('preview-strip-text');
-  strip.textContent = `검수용 · 샘플 데이터 · ${ROLES[role].label}`;
+  strip.textContent = `검수용 · 샘플 데이터 · ${roleLabel}`;
   document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.tab === ui.tab));
   const fn = {
     home: renderHome, dues: renderDues, expense: renderExpense,
@@ -368,14 +437,9 @@ function renderHome() {
   const treas = store.isTreasurer();
   const period = ui.homePeriod;
   const monthInfo = c.months.find((m) => m.period === NOW_PERIOD) || { income: 0, expense: 0, balance: c.balance };
-  const birthdays = store.birthdayToday();
   const me = store.currentMember();
   const activeMembers = store.members().filter((m) => m.status === 'active');
   const recentExpenses = store.expenses().slice().sort((a, b) => (b.date + b.id).localeCompare(a.date + a.id)).slice(0, 3);
-
-  const banner = birthdays.length
-    ? `<div class="birthday-banner">${ic(I.cake)}<span>오늘은 ${birthdays.map((b) => esc(b.name)).join(', ')}님의 생일입니다!</span></div>`
-    : '';
 
   const duesSection = treas ? treasHomeDues(period) : memberHomeDues(period, me);
 
@@ -388,7 +452,6 @@ function renderHome() {
     </div>`).join('');
 
   return `
-    ${banner}
     <section class="section">
       <div class="hero">
         <div class="hero-top">
@@ -396,9 +459,8 @@ function renderHome() {
             <div class="hero-label">${ic(I.wallet)} 현재 잔액 <span class="hero-year">${c.year}년</span></div>
             <div class="hero-balance num">${money(c.balance)}</div>
           </div>
-          <div class="hero-annual">
-            <div class="annual-row"><span>연간 총수입</span><b class="num pos">${money(c.incomeTotal)}</b></div>
-            <div class="annual-row"><span>연간 총지출</span><b class="num neg">${money(c.expenseTotal)}</b></div>
+          <div class="hero-annual" aria-label="연간 총수입과 총지출">
+            ${annualRows(c).map((r) => `<div class="annual-row"><span>${r.label}</span><b class="num ${r.tone}">${money(r.amount)}</b></div>`).join('')}
           </div>
         </div>
       </div>
@@ -447,7 +509,7 @@ function memberHomeDues(period, me) {
   if (d.status === 'full') { statusMain = '납부완료'; statusSub = dates; }
   else if (d.status === 'partial') { statusMain = '부분납부'; statusSub = `${money(d.allocated)} / ${money(d.dues)}${dates ? ' · ' + dates : ''}`; }
   else if (d.status === 'unpaid') { statusMain = '미납'; statusSub = '입금 기록 없음'; }
-  else if (d.status === 'exempt') { statusMain = '면제'; statusSub = '정기회비 면제 대상입니다'; }
+  else if (d.status === 'exempt') { statusMain = '정기회비 면제'; statusSub = ''; }
   else if (d.status === 'before') { statusMain = '가입 전'; statusSub = `가입 ${fmtDate(me.joined)}`; }
   else { statusMain = '대상 아님'; statusSub = ''; }
 
@@ -580,45 +642,65 @@ function duesTreasurer() {
   const sum = store.duesSummary(period);
   const c = store.compute();
 
+  /* 멤버별 아코디언 — 헤더 금액은 "선택한 귀속 월"의 정기 + 특별만 */
   const accs = sum.rows.map((r) => {
     const m = r.member;
-    const hist = store.memberHistory(m.id, Y);
-    const total = hist.reduce((s, x) => s + x.amount, 0);
-    const paymentsFor = store.payments().filter((p) => p.memberId === m.id && (
-      (p.kind === 'regular' && (p.allocations || []).some((a) => a.period.slice(0, 4) === String(Y)))
-      || (p.kind === 'special' && String(store.eventById(p.eventId)?.date || '').slice(0, 4) === String(Y))
-    )).sort((a, b) => b.paidAt.localeCompare(a.paidAt));
+    const month = store.duesMonthTotal(m.id, period);
+    const rows = store.memberPaymentsForMonth(m.id, period);
     const open = ui.duesOpen.has(m.id);
-    const detail = paymentsFor.map((p) => {
-      if (p.kind === 'regular') {
-        const periods = (p.allocations || []).filter((a) => a.period.slice(0, 4) === String(Y)).map((a) => monthLabel(a.period)).join('·');
-        return `<div class="pay-row">
-          <span class="pay-main"><b>${periods} 정기 회비</b><small>${fmtDate(p.paidAt)}${p.memo ? ' · ' + esc(p.memo) : ''}</small></span>
-          <span class="num">${money(p.amount)}</span>
-          <button type="button" class="icon-btn icon-btn-sm" data-action="edit-payment" data-id="${esc(p.id)}" aria-label="수정">${ic(I.edit)}</button>
-        </div>`;
-      }
-      const ev = store.eventById(p.eventId);
-      return `<div class="pay-row">
-        <span class="pay-main"><b>${esc(ev ? ev.name : '특별회비')}</b><small>${fmtDate(p.paidAt)}${p.memo ? ' · ' + esc(p.memo) : ''}</small></span>
+    const detail = rows.map((p) => `<div class="pay-row">
+        <span class="pay-main"><b>${esc(p.label)}</b><small>${fmtDate(p.paidAt)}${p.memo ? ' · ' + esc(p.memo) : ''}${p.kind === 'regular' && p.amount < store.regularDues() ? ` · 이 달 ${fmtWon(p.amount)}원` : ''}</small></span>
         <span class="num">${money(p.amount)}</span>
-        <button type="button" class="icon-btn icon-btn-sm" data-action="edit-payment" data-id="${esc(p.id)}" aria-label="수정">${ic(I.edit)}</button>
-      </div>`;
-    }).join('') || '<div class="empty">납부 기록이 없습니다.</div>';
+        <button type="button" class="icon-btn icon-btn-sm" data-action="edit-payment" data-id="${esc(p.paymentId)}" aria-label="수정">${ic(I.edit)}</button>
+      </div>`).join('') || '<div class="empty">이 달 납부 기록이 없습니다.</div>';
 
     return `<div class="acc ${open ? 'open' : ''}">
       <button type="button" class="acc-head" data-action="toggle-dues" data-key="${esc(m.id)}">
         <span class="acc-title">${esc(m.name)} <small>${esc(m.role || '')}</small></span>
         ${statusBadge(r.status)}
-        <span class="acc-amt num">${money(total)}</span>
+        <span class="acc-amt num">${money(month.total)}</span>
         ${ic(I.chevD, 'acc-chev')}
       </button>
       <div class="acc-body">
-        <div class="acc-month">${monthLabel(period)} 정기회비 ${r.status === 'full' ? '완납' : r.status === 'partial' ? `부분납부 (${fmtWon(r.allocated)}원)` : '미납'}${r.dates.length ? ' · ' + r.dates.map(fmtDate).join(', ') : ''}</div>
+        <div class="acc-month">${monthLabel(period)} 정기 ${month.regular ? money(month.regular) : '0원'}${month.special ? ` · 특별 ${money(month.special)}` : ''}${r.status === 'partial' ? ` (${fmtWon(store.regularDues() - r.allocated)}원 부족)` : ''}</div>
         ${detail}
         <div class="btn-row" style="margin-top:8px">
           <button type="button" class="btn btn-ghost btn-sm" data-action="add-payment" data-member="${esc(m.id)}" data-period="${period}">${ic(I.plus)}입금 기록</button>
         </div>
+      </div>
+    </div>`;
+  }).join('');
+
+  /* 특별모임 — 기본 접힘, 펼치면 전체 참석자와 개별 납부 상태 */
+  const eventList = store.events().slice().sort((a, b) => String(b.date).localeCompare(String(a.date)));
+  const eventAccs = eventList.map((ev) => {
+    const attendeeRows = (ev.attendees || []).map((id) => {
+      const m = store.memberById(id);
+      const st = store.specialStatus(ev.id, id);
+      const label = st.status === 'full' ? '완납' : st.status === 'partial' ? '부분' : '미납';
+      const cls = st.status === 'full' ? 'badge-pos' : st.status === 'partial' ? 'badge-warn' : 'badge-neg';
+      return `<div class="attend-row">
+        <span class="attend-name">${esc(m ? m.name : id)} <small>${esc(m?.role || '')}${m?.status === 'left' ? ' · 탈퇴' : ''}</small></span>
+        <span class="badge ${cls}">${label}</span>
+        <span class="num attend-amt">${money(st.paid)} / ${money(st.charge)}</span>
+        <button type="button" class="icon-btn icon-btn-sm" data-action="add-event-payment" data-event="${esc(ev.id)}" data-member="${esc(id)}" aria-label="납부 기록">${ic(I.plus)}</button>
+      </div>`;
+    }).join('') || '<div class="empty">참석자가 없습니다.</div>';
+    const paidFull = (ev.attendees || []).filter((id) => store.specialStatus(ev.id, id)?.status === 'full').length;
+    const open = ui.eventsOpen.has(ev.id);
+    return `<div class="acc ${open ? 'open' : ''}">
+      <div class="acc-head acc-head-split">
+        <button type="button" class="acc-toggle" data-action="toggle-event" data-id="${esc(ev.id)}">
+          <span class="acc-title">${esc(ev.name)} <small>${fmtDate(ev.date)}</small></span>
+          <span class="acc-sub">참석 ${(ev.attendees || []).length}명 · 납부 ${paidFull}명</span>
+          <span class="acc-amt num">${money(ev.amount)}</span>
+          ${ic(I.chevD, 'acc-chev')}
+        </button>
+        <button type="button" class="icon-btn icon-btn-sm" data-action="edit-event" data-id="${esc(ev.id)}" aria-label="모임 수정">${ic(I.edit)}</button>
+      </div>
+      <div class="acc-body">
+        ${ev.memo ? `<div class="acc-month">${esc(ev.memo)}</div>` : ''}
+        ${attendeeRows}
       </div>
     </div>`;
   }).join('');
@@ -651,7 +733,7 @@ function duesTreasurer() {
     </section>
 
     <section class="section">
-      <div class="section-head"><h2>멤버별 납부</h2><span class="hint">눌러서 펼치기</span></div>
+      <div class="section-head"><h2>멤버별 납부</h2><span class="hint">${monthLabel(period)} 기준 · 눌러서 펼치기</span></div>
       <div class="card card-flat">${accs || '<div class="empty">대상 멤버가 없습니다.</div>'}</div>
     </section>
 
@@ -660,19 +742,7 @@ function duesTreasurer() {
         <h2>특별모임</h2>
         <button type="button" class="btn btn-soft btn-sm" data-action="new-event">${ic(I.plus)}모임 추가</button>
       </div>
-      <div class="card card-flat">
-        ${store.events().length ? store.events().slice().sort((a, b) => String(b.date).localeCompare(String(a.date))).map((ev) => {
-          const paid = (ev.attendees || []).filter((id) => store.specialStatus(ev.id, id)?.status === 'full').length;
-          return `<div class="row">
-            <span class="row-main">
-              <span class="row-title">${esc(ev.name)}</span>
-              <span class="row-sub"><span>${fmtDate(ev.date)}</span><span>참석 ${(ev.attendees || []).length}명</span><span>납부 ${paid}명</span></span>
-            </span>
-            <span class="row-amount num">${money(ev.amount)}</span>
-            <button type="button" class="icon-btn icon-btn-sm" data-action="edit-event" data-id="${esc(ev.id)}" aria-label="모임 수정">${ic(I.edit)}</button>
-          </div>`;
-        }).join('') : '<div class="empty">등록된 특별모임이 없습니다.</div>'}
-      </div>
+      <div class="card card-flat">${eventAccs || '<div class="empty">등록된 특별모임이 없습니다.</div>'}</div>
     </section>
 
     <section class="section">
@@ -681,7 +751,7 @@ function duesTreasurer() {
     </section>
 
     <section class="section">
-      <div class="section-head"><h2>개인 누계</h2><span class="hint">총무 화면에만 표시</span></div>
+      <div class="section-head"><h2>개인 누계</h2><span class="hint">연간 누적 이력 · 총무 화면에만 표시</span></div>
       <div class="card card-flat">
         ${c.memberTotals.map((t) => `<button type="button" class="row row-btn" data-action="open-history" data-id="${esc(t.member.id)}">
           <span class="row-main"><span class="row-title">${esc(t.member.name)} ${t.member.status === 'left' ? '<span class="badge badge-muted">탈퇴</span>' : ''}</span>
@@ -791,25 +861,47 @@ function renderNotices() {
   const list = store.notices();
   const me = store.currentMember();
   const settings = store.settings.get();
+  const push = pushState();
   const canNotify = typeof Notification !== 'undefined';
   const perm = canNotify ? Notification.permission : 'unsupported';
   const mine = settings.pushAskedAt?.[me.id] || '';
 
-  const rows = list.map((n) => `
-    <button type="button" class="notice-row ${n.pinned ? 'pinned' : ''}" data-action="open-notice" data-id="${esc(n.id)}">
-      <span class="notice-top">
-        ${n.pinned ? `<span class="badge badge-accent">${ic(I.pin)}고정</span>` : ''}
-        ${n.music ? '<span class="badge badge-muted">악보</span>' : ''}
-        <span class="notice-date">${fmtDate(n.createdAt.slice(0, 10))}</span>
-      </span>
-      <span class="notice-title">${esc(n.title)}</span>
-      <span class="notice-body">${esc(n.body)}</span>
-    </button>`).join('');
+  const rows = list.map((n) => {
+    const open = ui.noticesOpen.has(n.id);
+    const account = n.account ? store.state.settings.account : null;
+    return `<div class="notice-item ${n.pinned ? 'pinned' : ''} ${open ? 'open' : ''}">
+      <button type="button" class="notice-head" data-action="toggle-notice" data-id="${esc(n.id)}" aria-expanded="${open ? 'true' : 'false'}">
+        <span class="notice-top">
+          ${n.pinned ? `<span class="badge badge-accent">${ic(I.pin)}고정</span>` : ''}
+          ${n.music ? '<span class="badge badge-muted">악보</span>' : ''}
+          <span class="notice-date">${fmtDate(n.createdAt.slice(0, 10))}</span>
+          ${ic(I.chevD, 'acc-chev')}
+        </span>
+        <span class="notice-title">${esc(n.title)}</span>
+        ${open ? '' : `<span class="notice-body">${esc(n.body)}</span>`}
+      </button>
+      <div class="notice-detail">
+        <p class="notice-view-body">${esc(n.body).replace(/\n/g, '<br>')}</p>
+        ${account ? `<div class="account-box">
+          <div class="account-info"><b>${esc(account.bank)}</b><span class="num">${esc(account.number)}</span><small>예금주 ${esc(account.holder)}</small></div>
+          <button type="button" class="btn btn-soft btn-sm" data-action="copy-account" data-number="${esc(account.number)}">${ic(I.copy)}복사</button>
+        </div>` : ''}
+        ${treas ? `<div class="btn-row" style="margin-top:10px">
+          <button type="button" class="btn btn-ghost btn-sm" data-action="edit-notice" data-id="${esc(n.id)}">${ic(I.edit)}수정</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-action="pin-notice" data-id="${esc(n.id)}">${ic(I.pin)}${n.pinned ? '고정 해제' : '고정'}</button>
+          <button type="button" class="btn btn-danger btn-sm" data-action="delete-notice" data-id="${esc(n.id)}">${ic(I.trash)}삭제</button>
+        </div>` : ''}
+      </div>
+    </div>`;
+  }).join('');
 
-  const notifyBox = (!treas && canNotify) ? `
+  const pushBox = (!treas) ? `
     <div class="callout" style="margin-bottom:10px">${ic(I.bell)}<div style="flex:1">
-      <b>새 공지 알림</b><br>${perm === 'granted' ? '이 기기에서 알림을 받습니다.' : '알림을 허용하면 앱을 열어 둔 동안 새 공지를 알려 드립니다.'}
-      ${perm === 'default' ? `<button type="button" class="link-btn" data-action="enable-notify" style="margin-left:6px">알림 받기</button>` : ''}
+      <b>새 공지 알림</b><br>${push.configured
+        ? (perm === 'granted' ? '이 기기에서 앱이 닫혀 있어도 새 공지를 알려 드립니다.' : (push.supported ? '알림을 허용하면 앱이 닫혀 있어도 새 공지를 알려 드립니다.' : esc(push.reason)))
+        : 'Firebase 설정이 없어 검수 모드입니다. 앱을 열어 둔 동안에만 알림을 보여 줍니다.'}
+      ${push.configured && push.supported && perm === 'default' ? `<button type="button" class="link-btn" data-action="enable-notify" style="margin-left:6px">알림 받기</button>` : ''}
+      ${!push.configured && canNotify && perm === 'default' ? `<button type="button" class="link-btn" data-action="enable-notify" style="margin-left:6px">앱 안 알림 받기</button>` : ''}
     </div></div>` : '';
 
   return `
@@ -818,9 +910,9 @@ function renderNotices() {
         <h2>공지</h2>
         ${treas ? `<button type="button" class="btn btn-soft btn-sm" data-action="new-notice">${ic(I.plus)}공지 작성</button>` : `<span class="hint">${list.length}건</span>`}
       </div>
-      ${notifyBox}
-      <div class="card card-flat notice-list">${rows || '<div class="empty">등록된 공지가 없습니다.</div>'}</div>
-      ${treas ? `<div class="notice-admin-hint">공지를 눌러 내용을 확인하고, 목록의 연필로 수정합니다.</div>` : ''}
+      ${pushBox}
+      <div class="notice-list">${rows || '<div class="card"><div class="empty">등록된 공지가 없습니다.</div></div>'}</div>
+      ${treas ? `<div class="notice-admin-hint">공지를 누르면 내용이 펼쳐집니다. 목록의 연필로 수정합니다.</div>` : ''}
     </section>
   `;
 }
@@ -866,8 +958,8 @@ function renderMusic() {
   const currentFolderId = path.length ? path[path.length - 1].id : (settings.driveFolderId || DEFAULT_FOLDER_ID);
   const driveUrl = `https://drive.google.com/drive/folders/${encodeURIComponent(currentFolderId)}`;
   const banner = bannerNotice ? `<div class="music-banner">
-      ${ic(I.bell)}<span>새로운 악보가 추가되었습니다. 새로고침하여 확인해 주세요.</span>
-      <button type="button" class="link-btn" data-action="music-refresh-banner">새로고침</button>
+      ${ic(I.bell)}<span>새로운 악보가 추가되었습니다. 악보함을 새로 고쳐 확인해 주세요.</span>
+      <button type="button" class="link-btn" data-action="music-refresh-banner">악보함 바로가기</button>
     </div>` : '';
 
   return `
@@ -900,7 +992,7 @@ function shortMime(mime) {
   return mime.split('/').pop();
 }
 
-async function loadMusic() {
+async function fetchMusic() {
   const settings = store.settings.get();
   const path = ui.musicPath;
   const folderId = path.length ? path[path.length - 1].id : (settings.driveFolderId || DEFAULT_FOLDER_ID);
@@ -913,18 +1005,44 @@ async function loadMusic() {
       const nodes = atRoot && !matchesBundled
         ? []
         : (path.length ? sampleChildren(store.state.driveTree, path.map((p) => p.id)) : sampleChildren(store.state.driveTree, []));
-      ui.music = {
-        nodes,
+      return {
+        ok: true,
         mode,
+        nodes,
         notice: (atRoot && !matchesBundled) ? '이 폴더의 실시간 목록은 서버 연결 후 표시됩니다.' : null,
       };
-    } else {
-      const res = await listFolder(folderId, settings, store.state.driveTree);
-      ui.music = { nodes: res.nodes, mode: res.mode, notice: res.notice };
     }
-  } finally {
-    ui.musicLoading = false;
-    if (ui.tab === 'music') render();
+    const res = await listFolder(folderId, settings, store.state.driveTree);
+    return { ok: !res.failed, mode: res.mode, nodes: res.nodes, notice: res.notice };
+  } catch (e) {
+    return { ok: false, mode, nodes: [], notice: e.message || '악보함을 불러오지 못했습니다' };
+  }
+}
+
+async function loadMusic() {
+  const res = await fetchMusic();
+  ui.music = res;
+  ui.musicLoading = false;
+  if (ui.tab === 'music') render();
+}
+
+/** 악보 공지 [악보함 바로가기]: 새로고침이 성공한 뒤에만 이동하고, 그때만 배너를 닫는다. */
+async function refreshMusicAndGo() {
+  ui.musicLoading = true;
+  ui.music = null;
+  const res = await fetchMusic();
+  ui.music = res;
+  ui.musicLoading = false;
+  if (res.ok) {
+    const me = store.currentMember();
+    const s = store.settings.get();
+    const map = Object.assign({}, s.musicRefreshAt || {}, { [me.id]: new Date().toISOString() });
+    try { store.settings.set({ musicRefreshAt: map }); } catch (err) { toast(err.message, true); }
+    goTab('music');
+    toast('악보함을 새로 불러왔습니다');
+  } else {
+    goTab('music');
+    toast('악보함을 새로 고치지 못했습니다. 잠시 뒤 다시 시도해 주세요.', true);
   }
 }
 
@@ -936,7 +1054,9 @@ function renderManage() {
   const me = store.currentMember();
   const members = store.members();
   const pending = members.filter((m) => m.status === 'pending');
-  const active = members.filter((m) => m.status === 'active');
+  const active = members.filter((m) => m.status === 'active' || m.status === 'left');
+  const rejected = store.rejections();
+  const push = pushState();
 
   const memberRow = (m) => `<div class="row">
     <span class="row-main">
@@ -947,10 +1067,12 @@ function renderManage() {
       <span class="row-sub"><span>${esc(m.email || '')}</span><span>가입 ${fmtDate(m.joined)}</span>${m.left ? `<span>탈퇴 ${fmtDate(m.left)}</span>` : ''}</span>
     </span>
     <span class="member-actions">
-      ${m.status === 'pending' ? `<button type="button" class="btn btn-soft btn-sm" data-action="approve-member" data-id="${m.id}">승인</button>` : ''}
+      ${m.status === 'pending' ? `
+        <button type="button" class="btn btn-soft btn-sm" data-action="approve-member" data-id="${m.id}">승인</button>
+        <button type="button" class="btn btn-ghost btn-sm" data-action="reject-member" data-id="${m.id}">거절</button>` : ''}
       ${m.status === 'active' ? `
         <button type="button" class="icon-btn icon-btn-sm" data-action="edit-member" data-id="${m.id}" aria-label="수정">${ic(I.edit)}</button>
-        <button type="button" class="btn btn-ghost btn-sm" data-action="leave-member" data-id="${m.id}">탈퇴</button>` : ''}
+        ${showWithdrawButton({ isTreasurer: treas, isSelf: m.id === me.id }) ? `<button type="button" class="btn btn-ghost btn-sm" data-action="leave-member" data-id="${m.id}">탈퇴</button>` : ''}` : ''}
     </span>
   </div>`;
 
@@ -981,25 +1103,46 @@ function renderManage() {
       </div>
       <div class="card">
         ${pending.length ? `<div class="callout warn" style="margin-bottom:8px">${ic(I.alert)}<div>승인 대기 ${pending.length}명. 승인하면 바로 열람할 수 있습니다.</div></div>` : ''}
-        ${members.map(memberRow).join('')}
+        ${active.map(memberRow).join('')}
+        ${pending.map(memberRow).join('')}
+        ${!active.length && !pending.length ? '<div class="empty">멤버가 없습니다.</div>' : ''}
       </div>
+      ${rejected.length ? `<div class="card" style="margin-top:10px">
+        <div class="section-head" style="margin:0 0 4px"><h2 style="font-size:12px">가입 거절 이력</h2><span class="hint">내부 보존</span></div>
+        ${rejected.slice().reverse().map((r) => `<div class="hist-row">
+          <span class="hist-label">${esc(r.name)} <small style="color:var(--muted)">${esc(r.email || '')}${r.reason ? ' · ' + esc(r.reason) : ''}</small></span>
+          <span class="hist-date">${fmtDate(r.rejectedAt)}</span>
+          <span class="badge badge-muted">거절</span>
+        </div>`).join('')}
+      </div>` : ''}
     </section>
 
     <section class="section">
       <div class="section-head"><h2>백업</h2><span class="hint">총무 전용</span></div>
       <div class="card">
         <div class="btn-row">
-          <button type="button" class="btn btn-primary btn-sm" data-action="export-xlsx">${ic(I.backup)}엑셀 내보내기</button>
-          <button type="button" class="btn btn-ghost btn-sm" data-action="export-json">${ic(I.backup)}JSON 백업</button>
+          <button type="button" class="btn btn-primary btn-sm" data-action="export-xlsx">${ic(I.backup)}엑셀</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-action="export-json">${ic(I.backup)}전체 JSON</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-action="export-zip">${ic(I.backup)}영수증 포함 ZIP</button>
         </div>
         <div class="kv" style="margin-top:6px"><dt>현재 값</dt><dd class="num">수입 ${money(c.incomeTotal)} · 지출 ${money(c.expenseTotal)} · 잔액 ${money(c.balance)}</dd></div>
+        <div class="btn-row" style="margin-top:10px">
+          <label class="btn btn-ghost btn-sm" style="position:relative;overflow:hidden">
+            ${ic(I.refresh)}백업 복원 검증
+            <input type="file" accept=".json,.zip,application/json,application/zip" data-restore-input style="position:absolute;inset:0;opacity:0;font-size:0">
+          </label>
+        </div>
+        <p class="hint" style="margin-top:8px">복원은 먼저 검증만 하고, 확인을 누를 때만 이 기기의 샘플 데이터에 적용합니다. 실제 운영 데이터는 덮어쓰지 않습니다.</p>
+        <div id="restore-out" style="margin-top:8px"></div>
       </div>
     </section>
 
     <section class="section">
       <div class="section-head"><h2>인수인계</h2><span class="hint">총무 교체</span></div>
       <div class="card">
-        <div class="btn-row"><button type="button" class="btn btn-ghost btn-sm" data-action="open-sheet" data-sheet="handover">${ic(I.handover)}인수인계 시작</button></div>
+        <div class="kv"><dt>현재 저장 위치</dt><dd>${esc(store.state.meta.storage?.sheetId ? String(store.state.meta.storage.sheetId).slice(0, 18) : '—')}${store.state.meta.storage?.sheetId && String(store.state.meta.storage.sheetId).length > 18 ? '…' : ''}</dd></div>
+        <div class="kv"><dt>인수인계 이력</dt><dd>${(store.state.handovers || []).length}회</dd></div>
+        <div class="btn-row" style="margin-top:8px"><button type="button" class="btn btn-ghost btn-sm" data-action="open-sheet" data-sheet="handover">${ic(I.handover)}인수인계 시작</button></div>
       </div>
     </section>
 
@@ -1007,6 +1150,16 @@ function renderManage() {
       <div class="section-head"><h2>악보함 연결</h2><span class="hint">${esc(settings.driveFolderId === store.state.driveTree.id ? '검수용 폴더' : '연결됨')}</span></div>
       <div class="card">
         <div class="btn-row"><button type="button" class="btn btn-ghost btn-sm" data-action="open-sheet" data-sheet="drive">${ic(I.folder)}공유 폴더 연결</button></div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="section-head"><h2>서버 연결</h2><span class="hint">${CONNECTED ? '연결 모드' : '검수 모드'}</span></div>
+      <div class="card">
+        <div class="kv"><dt>모드</dt><dd>${CONNECTED ? 'Google 로그인 · 서버 저장' : '가상 데이터(이 기기 저장)'}</dd></div>
+        <div class="kv"><dt>웹 앱</dt><dd>${CONNECTED ? esc(String(CONN.appsScriptUrl).replace(/^https?:\/\//, '').slice(0, 34)) : '설정 없음'}</dd></div>
+        <div class="kv"><dt>공지 푸시</dt><dd>${push.configured ? (push.supported ? '사용 가능' : esc(push.reason)) : 'Firebase 설정 없음'}</dd></div>
+        <div class="btn-row" style="margin-top:8px"><button type="button" class="btn btn-ghost btn-sm" data-action="open-sheet" data-sheet="connection">${ic(I.gear)}연결 설정</button></div>
       </div>
     </section>` : `
     <section class="section">
@@ -1083,21 +1236,21 @@ function periodOptions(selected) {
   }).join('');
 }
 
-function memberOptions(selected, includeAll = false) {
+  function memberOptions(selected, includeAll = false) {
   const list = store.members().filter((m) => m.status === 'active' || m.status === 'left');
   return list.map((m) => `<option value="${m.id}" ${m.id === selected ? 'selected' : ''}>${esc(m.name)}${m.role ? ' · ' + esc(m.role) : ''}${m.status === 'left' ? ' (탈퇴)' : ''}</option>`).join('');
 }
 
 /* -------- 입금 기록 시트 -------- */
-function openPaymentSheet({ payment, memberId, period }) {
+function openPaymentSheet({ payment, memberId, period, kind, eventId }) {
   const isEdit = !!payment;
   const p = payment || {
     memberId: memberId || (store.isTreasurer() ? store.membersForPeriod(period || NOW_PERIOD)[0]?.id : store.currentMember().id),
-    kind: 'regular',
+    kind: kind === 'special' ? 'special' : 'regular',
     paidAt: kstDateStr(),
-    amount: store.regularDues(),
+    amount: kind === 'special' ? (store.eventById(eventId)?.amount || '') : store.regularDues(),
     allocations: [],
-    eventId: '',
+    eventId: eventId || '',
     memo: '',
   };
   const events = store.events();
@@ -1393,8 +1546,6 @@ function openAddMemberSheet() {
 function openMemberEditSheet(memberId) {
   const m = store.memberById(memberId);
   if (!m) return;
-  const b = m.birthday || { month: '', day: '', calendar: 'solar', public: false };
-  const days = Array.from({ length: 31 }, (_, i) => i + 1);
   const html = `
     <form data-form="member-edit" data-id="${esc(m.id)}">
       <div class="field"><label>이름</label><input type="text" name="name" value="${esc(m.name)}" required></div>
@@ -1406,16 +1557,6 @@ function openMemberEditSheet(memberId) {
         </div>
       </div>
       <label class="check" style="margin:4px 0 12px"><input type="checkbox" name="exemptRegular" ${m.exemptRegular ? 'checked' : ''}><span>정기회비 면제 (월 회비 모수에서 제외)</span></label>
-
-      <div class="field">
-        <label>생일 (연도 없이)</label>
-        <div class="birth-row">
-          <select name="birthMonth"><option value="">월</option>${Array.from({ length: 12 }, (_, i) => i + 1).map((mm) => `<option value="${mm}" ${Number(b.month) === mm ? 'selected' : ''}>${mm}월</option>`).join('')}</select>
-          <select name="birthDay"><option value="">일</option>${days.map((dd) => `<option value="${dd}" ${Number(b.day) === dd ? 'selected' : ''}>${dd}일</option>`).join('')}</select>
-          <select name="birthCalendar"><option value="solar" ${b.calendar !== 'lunar' ? 'selected' : ''}>양력</option><option value="lunar" ${b.calendar === 'lunar' ? 'selected' : ''}>음력</option></select>
-        </div>
-        <label class="check" style="margin-top:6px"><input type="checkbox" name="birthPublic" ${b.public ? 'checked' : ''}><span>생일을 다른 멤버에게 공개하는 데 동의함</span></label>
-      </div>
 
       <div class="callout" style="margin-bottom:10px">${ic(I.info)}<div>총무 권한은 인수인계에서만 바뀝니다.</div></div>
       <button type="submit" class="btn btn-primary btn-block">저장</button>
@@ -1511,9 +1652,9 @@ function openHandoverSheet() {
   const html = `
     <div class="steps">
       <div class="step"><b>1</b><span>새 총무를 고릅니다.</span></div>
-      <div class="step"><b>2</b><span>새 총무가 동의하고 Google Drive 접근을 허용합니다.</span></div>
-      <div class="step"><b>3</b><span>새 총무 드라이브에 블루포켓 폴더를 만들고 장부·영수증·백업을 복사한 뒤 검증합니다.</span></div>
-      <div class="step"><b>4</b><span>검증이 끝나면 저장 위치와 총무 권한을 넘기고, 기존 총무는 일반 멤버가 됩니다.</span></div>
+      <div class="step"><b>2</b><span>새 총무가 동의하고 자신의 Google Drive 접근을 허용합니다.</span></div>
+      <div class="step"><b>3</b><span>새 총무 드라이브에 장부·영수증을 복사하고 행·합계·영수증을 검증합니다.</span></div>
+      <div class="step"><b>4</b><span>검증이 끝나면 저장 위치와 총무 권한을 한 번에 넘기고, 이전 총무는 일반 멤버가 됩니다.</span></div>
     </div>
     <div class="field" style="margin-top:12px">
       <label>새 총무</label>
@@ -1524,6 +1665,47 @@ function openHandoverSheet() {
     <button type="button" class="btn btn-primary btn-block" data-action="start-handover">인수인계 시작</button>
     <div id="handover-out" style="margin-top:12px"></div>`;
   openSheet('총무 인수인계', html, { kind: 'handover' });
+}
+
+function handoverStepLabel(key) {
+  return {
+    begin: '인수인계 준비', target: '새 저장소 만들기', copy: '데이터·영수증 복사',
+    verify: '무결성 검증', commit: '저장 위치·역할 전환', revoke: '이전 총무 권한 회수',
+  }[key] || key;
+}
+
+function renderHandoverSteps(steps, final) {
+  const out = document.getElementById('handover-out');
+  if (!out) return;
+  const rows = steps.map((s) => `<div class="hs-row">
+    <span>${esc(handoverStepLabel(s.key))}${s.detail ? `<small class="hs-detail">${esc(s.detail)}</small>` : ''}</span>
+    <b class="badge ${s.status === 'done' ? 'badge-pos' : s.status === 'failed' ? 'badge-neg' : 'badge-warn'}">${s.status === 'done' ? '완료' : s.status === 'failed' ? '중단' : '진행'}</b>
+  </div>`).join('');
+  let tail = '';
+  if (final) {
+    tail = final.ok
+      ? `<div class="callout" style="margin-top:10px">${ic(I.check)}<div>인수인계를 마쳤습니다. 새 총무에게 저장 위치와 권한이 넘어갔고, 이전 총무는 일반 멤버가 되었습니다.</div></div>`
+      : `<div class="callout danger" style="margin-top:10px">${ic(I.alert)}<div>인수인계를 중단했습니다${final.stage ? ` (${esc(handoverStepLabel(final.stage))})` : ''}. ${esc(final.message || '')}<br>기존 데이터와 역할은 그대로입니다.${final.problems && final.problems.length ? '<br>' + final.problems.slice(0, 3).map(esc).join(' / ') : ''}</div></div>`;
+  }
+  out.innerHTML = `<div class="handover-status">${rows}</div>${tail}`;
+}
+
+function openConnectionSheet() {
+  const c = CONN;
+  const f = c.firebase || {};
+  const html = `
+    <div class="callout" style="margin-bottom:12px">${ic(I.lock)}<div>여기서 저장하는 값은 이 기기 브라우저(localStorage)에만 남습니다. 비밀키·서비스 계정은 앱에 넣지 않습니다. 실제 계정·권한·배포는 디렉터가 별도로 승인해야 합니다.</div></div>
+    <form data-form="connection">
+      <div class="field"><label>Apps Script 웹 앱 URL (/exec)</label><input type="url" name="appsScriptUrl" value="${esc(c.appsScriptUrl || '')}" placeholder="https://script.google.com/macros/s/.../exec"></div>
+      <div class="field"><label>OAuth Client ID</label><input type="text" name="clientId" value="${esc(c.clientId || '')}" placeholder="....apps.googleusercontent.com"></div>
+      <div class="field"><label>GAS 계정 이메일 (편집자 공유 대상)</label><input type="email" name="gasAccountEmail" value="${esc(c.gasAccountEmail || '')}"></div>
+      <div class="field"><label>Firebase 프로젝트 ID</label><input type="text" name="fbProjectId" value="${esc(f.projectId || '')}"></div>
+      <div class="field"><label>Firebase API 키</label><input type="text" name="fbApiKey" value="${esc(f.apiKey || '')}"></div>
+      <div class="field"><label>Firebase Sender ID</label><input type="text" name="fbSenderId" value="${esc(f.messagingSenderId || '')}"></div>
+      <div class="field"><label>FCM VAPID 공개 키</label><input type="text" name="vapidKey" value="${esc(c.vapidKey || '')}"></div>
+      <div class="btn-row"><button type="submit" class="btn btn-primary">저장 후 다시 열기</button></div>
+    </form>`;
+  openSheet('서버 연결 설정', html, { kind: 'connection' });
 }
 
 /* ------------------------------------------------------------------ */
@@ -1584,6 +1766,23 @@ document.addEventListener('click', async (e) => {
         const d = el.dataset.date;
         if (ui.expenseDates.has(d)) ui.expenseDates.delete(d); else ui.expenseDates.add(d);
         render();
+        return;
+      }
+      case 'toggle-notice': {
+        const id = el.dataset.id;
+        if (ui.noticesOpen.has(id)) ui.noticesOpen.delete(id); else ui.noticesOpen.add(id);
+        render();
+        return;
+      }
+      case 'toggle-event': {
+        const id = el.dataset.id;
+        if (ui.eventsOpen.has(id)) ui.eventsOpen.delete(id); else ui.eventsOpen.add(id);
+        render();
+        return;
+      }
+      case 'add-event-payment': {
+        const ev = store.eventById(el.dataset.event);
+        openPaymentSheet({ kind: 'special', eventId: el.dataset.event, memberId: el.dataset.member, period: ev ? String(ev.date).slice(0, 7) : ui.duesPeriod });
         return;
       }
       case 'open-expense': {
@@ -1742,19 +1941,15 @@ document.addEventListener('click', async (e) => {
         }
         return;
       case 'music-refresh':
-      case 'music-refresh-banner': {
         clearCache();
         ui.music = null;
-        if (a === 'music-refresh-banner') {
-          const me = store.currentMember();
-          const s = store.settings.get();
-          const map = Object.assign({}, s.musicRefreshAt || {}, { [me.id]: new Date().toISOString() });
-          try { store.settings.set({ musicRefreshAt: map }); } catch (err) { toast(err.message, true); }
-        }
         render();
         toast('악보함을 새로 불러왔습니다');
         return;
-      }
+      case 'music-refresh-banner':
+        clearCache();
+        await refreshMusicAndGo();
+        return;
       case 'music-file': {
         const url = el.dataset.url;
         if (!url) return;
@@ -1770,15 +1965,41 @@ document.addEventListener('click', async (e) => {
         return;
       }
       case 'approve-member':
+        if (sync && sync.enabled) await sync.memberApproved(el.dataset.id);
         store.approveMember(el.dataset.id);
         toast('승인했습니다');
         render();
         return;
+      case 'reject-member': {
+        const m = store.memberById(el.dataset.id);
+        openSheet('가입 거절', `<p class="hint" style="margin-bottom:8px">${esc(m ? m.name : '')} 님의 가입을 거절합니다. 거절 이력은 내부에 보존되고, 다시 신청하면 새로 승인해야 합니다.</p>
+          <div class="field"><label>사유 (내부 기록)</label><input type="text" id="reject-reason" placeholder="예: 밴드 활동 이력 확인 필요"></div>
+          <div class="btn-row"><button type="button" class="btn btn-danger" data-action="confirm-reject" data-id="${esc(el.dataset.id)}">거절</button><button type="button" class="btn btn-ghost" data-action="close-sheet">취소</button></div>`, { kind: 'reject' });
+        return;
+      }
+      case 'confirm-reject': {
+        const reason = document.getElementById('reject-reason')?.value || '';
+        try {
+          if (sync && sync.enabled) await sync.memberRejected(el.dataset.id, reason);
+          store.rejectMember(el.dataset.id, reason, kstDateStr());
+          closeSheet();
+          toast('가입을 거절했습니다');
+          render();
+        } catch (err) {
+          toast(err.message || '거절하지 못했습니다', true);
+        }
+        return;
+      }
       case 'leave-member':
         askConfirm('탈퇴 처리할까요? 과거 기록은 보존되고 다음 달부터 회비 대상에서 빠집니다.', '탈퇴 처리', () => {
-          store.leaveMember(el.dataset.id, kstDateStr());
-          toast('탈퇴 처리했습니다');
-          render();
+          try {
+            if (sync && sync.enabled) sync.memberLeft(el.dataset.id);
+            store.leaveMember(el.dataset.id, kstDateStr());
+            toast('탈퇴 처리했습니다');
+            render();
+          } catch (err) {
+            toast(err.message || '탈퇴 처리하지 못했습니다', true);
+          }
         });
         return;
       case 'edit-member':
@@ -1800,16 +2021,12 @@ document.addEventListener('click', async (e) => {
       case 'new-notice':
         openNoticeEditSheet(null);
         return;
-      case 'open-notice':
-        openNoticeSheet(el.dataset.id);
-        return;
       case 'edit-notice':
         closeSheet();
         openNoticeEditSheet(el.dataset.id);
         return;
       case 'pin-notice':
         store.toggleNoticePin(el.dataset.id);
-        closeSheet();
         toast('공지 고정을 바꿨습니다');
         render();
         return;
@@ -1832,8 +2049,13 @@ document.addEventListener('click', async (e) => {
       }
       case 'enable-notify': {
         try {
-          const perm = await Notification.requestPermission();
-          toast(perm === 'granted' ? '새 공지 알림을 허용했습니다' : '알림이 허용되지 않았습니다', perm !== 'granted');
+          if (CONNECTED && api) {
+            const res = await enablePush(api);
+            toast(res.ok ? '새 공지 알림을 등록했습니다' : (res.reason || '알림을 등록하지 못했습니다'), !res.ok);
+          } else {
+            const perm = await Notification.requestPermission();
+            toast(perm === 'granted' ? '앱을 열어 둔 동안 새 공지를 알려 드립니다' : '알림이 허용되지 않았습니다', perm !== 'granted');
+          }
           const me = store.currentMember();
           const s = store.settings.get();
           try { store.settings.set({ pushAskedAt: Object.assign({}, s.pushAskedAt || {}, { [me.id]: new Date().toISOString() }) }); } catch (err) {}
@@ -1887,13 +2109,33 @@ document.addEventListener('click', async (e) => {
         const target = store.memberById(to);
         if (!to || !target) { toast('새 총무를 고르세요', true); return; }
         if (!consent || !drive) { toast('새 총무의 동의와 Drive 접근 허용을 확인하세요', true); return; }
-        out.innerHTML = `<div class="handover-status">
-          <div class="hs-row"><span>새 총무 드라이브에 폴더 만들기</span><b class="badge badge-warn">대기</b></div>
-          <div class="hs-row"><span>장부·영수증·백업 복사 및 검증</span><b class="badge badge-warn">대기</b></div>
-          <div class="hs-row"><span>저장 위치·총무 권한 전환</span><b class="badge badge-warn">대기</b></div>
-        </div>
-        <div class="callout warn" style="margin-top:10px">${ic(I.alert)}<div>이 검수 빌드에서는 실제 계정·권한을 바꾸지 않습니다. 위 단계는 서버 연결 후 실행되며, 실패하면 원래 저장 위치와 권한을 그대로 둡니다.</div></div>`;
-        toast('인수인계 절차를 확인했습니다');
+        if (CONNECTED && auth) {
+          try { await auth.getDriveToken(); } catch (err) { toast(err.message || 'Drive 접근을 허용해야 인수인계할 수 있습니다', true); return; }
+        }
+        if (out) out.innerHTML = `<div class="callout">${ic(I.info)}<div>인수인계를 진행하는 중…</div></div>`;
+        let steps = [];
+        const adapter = CONNECTED
+          ? createServerAdapter({ api, auth, gasAccountEmail: CONN.gasAccountEmail })
+          : makeMockAdapter();
+        try {
+          const res = await runHandover({
+            store, adapter, toMemberId: to,
+            onStep: (key, status, detail) => {
+              const i = steps.findIndex((x) => x.key === key);
+              if (i < 0) steps.push({ key, status, detail }); else steps[i] = { key, status, detail };
+              renderHandoverSteps(steps);
+            },
+          });
+          renderHandoverSteps(steps, res);
+          if (res.ok) {
+            toast('인수인계를 마쳤습니다');
+            setTimeout(() => { closeSheet(); render(); }, 900);
+          } else {
+            toast(res.message || '인수인계를 중단했습니다', true);
+          }
+        } catch (err) {
+          toast(err.message || '인수인계를 시작하지 못했습니다', true);
+        }
         return;
       }
       case 'export-xlsx': {
@@ -1909,9 +2151,23 @@ document.addEventListener('click', async (e) => {
       }
       case 'export-json': {
         const c = store.compute();
-        const text = buildJsonBackup(store.state, c);
-        downloadBlob(new Blob([text], { type: 'application/json' }), `블루포켓_백업_${Y}.json`);
-        toast('JSON 백업을 내려받았습니다');
+        const text = buildSnapshot(store.state, c);
+        downloadBlob(new Blob([text], { type: 'application/json' }), `블루포켓_전체백업_${Y}.json`);
+        toast('전체 JSON 백업을 내려받았습니다');
+        return;
+      }
+      case 'export-zip': {
+        const c = store.compute();
+        const me = store.currentMember();
+        const zip = await buildBackupZip({
+          state: store.state, computed: c,
+          getReceipt: async (expenseId) => {
+            try { const blob = await idb.get(expenseId); return blob ? new Uint8Array(await blob.arrayBuffer()) : null; } catch (e) { return null; }
+          },
+        });
+        downloadBlob(new Blob([zip.bytes], { type: 'application/zip' }), `블루포켓_백업_영수증포함_${Y}.zip`);
+        const miss = zip.manifest.receipts.filter((r) => !r.included).length;
+        toast(miss ? `ZIP 백업을 내려받았습니다 (영수증 ${miss}건은 기기에 없어 제외)` : '영수증 포함 ZIP 백업을 내려받았습니다');
         return;
       }
       case 'reset-data':
@@ -1927,6 +2183,28 @@ document.addEventListener('click', async (e) => {
           render();
         });
         return;
+      case 'restore-apply': {
+        const restored = sheetCtx.restore;
+        if (!restored || !restored.ok) { toast('복원할 검증 결과가 없습니다', true); return; }
+        applyRestored(store, restored);
+        if (restored.receipts && restored.receipts.size) {
+          for (const [expenseId, bytes] of restored.receipts) {
+            try { await idb.put(expenseId, new Blob([bytes], { type: 'image/jpeg' })); } catch (e) {}
+          }
+        }
+        ui.homePeriod = NOW_PERIOD;
+        ui.duesPeriod = NOW_PERIOD;
+        ui.expensePeriod = latestExpensePeriod();
+        ui.duesOpen.clear();
+        ui.expenseDates.clear();
+        ui.noticesOpen.clear();
+        ui.eventsOpen.clear();
+        ui.music = null;
+        toast('백업을 이 기기에 복원했습니다');
+        closeSheet();
+        render();
+        return;
+      }
       case 'confirm-ok': {
         const fn = sheetCtx.onOk;
         closeSheet();
@@ -1953,6 +2231,30 @@ function askConfirm(message, okLabel, onOk) {
 
 /* 영수증 입력 */
 document.addEventListener('change', async (e) => {
+  if (e.target.matches('[data-restore-input]')) {
+    const input = e.target;
+    const out = document.getElementById('restore-out');
+    const file = input.files && input.files[0];
+    if (!file) return;
+    try {
+      let result;
+      const buf = new Uint8Array(await file.arrayBuffer());
+      const isZip = buf[0] === 0x50 && buf[1] === 0x4b;
+      if (isZip) result = restoreFromZip(buf);
+      else result = validateSnapshot(new TextDecoder().decode(buf));
+      sheetCtx.restore = result;
+      if (out) {
+        out.innerHTML = result.ok
+          ? `<div class="callout">${ic(I.check)}<div><b>복원 검증 통과</b><br>멤버 ${result.state.members.length}명 · 입금 ${result.state.payments.length}건 · 지출 ${result.state.expenses.length}건 · 영수증 ${result.receipts ? result.receipts.size : 0}건<br>총수입 ${money(result.totals.income)} · 총지출 ${money(result.totals.expense)} · 잔액 ${money(result.totals.balance)}</div></div>
+            <div class="btn-row" style="margin-top:8px"><button type="button" class="btn btn-primary btn-sm" data-action="restore-apply">이 기기에 복원</button></div>`
+          : `<div class="callout danger">${ic(I.alert)}<div><b>복원 검증 실패</b><br>${result.problems.slice(0, 5).map(esc).join('<br>')}</div></div>`;
+      }
+    } catch (err) {
+      if (out) out.innerHTML = `<div class="callout danger">${ic(I.alert)}<div>파일을 읽지 못했습니다: ${esc(err.message)}</div></div>`;
+    }
+    input.value = '';
+    return;
+  }
   if (e.target.id === 'pay-member' || e.target.id === 'pay-date') {
     if (sheetCtx.paymentKind !== 'special') fillAllocRows();
     else updateEventHint();
@@ -2060,8 +2362,8 @@ document.addEventListener('submit', async (e) => {
         payload.allocations = Array.from(form.querySelectorAll('[data-alloc]')).map((inp) => ({ period: inp.dataset.alloc, amount: Number(inp.value) || 0 }));
       }
       const id = form.dataset.id;
-      if (id) store.updatePayment(id, payload);
-      else store.addPayment(payload);
+      const saved = id ? store.updatePayment(id, payload) : store.addPayment(payload);
+      if (sync && sync.enabled) await sync.paymentSaved(saved);
       closeSheet();
       toast('저장했습니다');
       render();
@@ -2101,6 +2403,7 @@ document.addEventListener('submit', async (e) => {
       let saved;
       if (form.dataset.id) saved = store.updateExpense(form.dataset.id, payload);
       else saved = store.addExpense(payload);
+      if (sync && sync.enabled) await sync.expenseSaved(saved);
       if (sheetCtx.pendingReceipt && sheetCtx.pendingReceipt.blob) {
         try { await idb.put(saved.id, sheetCtx.pendingReceipt.blob); } catch (err) { toast('영수증 이미지를 기기에 저장하지 못했습니다', true); }
       }
@@ -2109,24 +2412,23 @@ document.addEventListener('submit', async (e) => {
       render();
     } else if (kind === 'member') {
       const fd = new FormData(form);
-      store.addMember({
+      const added = store.addMember({
         name: fd.get('name'), email: fd.get('email'), joined: fd.get('joined'),
         status: fd.get('status'), role: fd.get('role'), exemptRegular: fd.get('exemptRegular') === 'on',
       });
+      if (sync && sync.enabled) await sync.memberSaved(added);
       closeSheet();
       toast('멤버를 추가했습니다');
       render();
     } else if (kind === 'member-edit') {
       const fd = new FormData(form);
-      const mm = Number(fd.get('birthMonth'));
-      const dd = Number(fd.get('birthDay'));
-      store.updateMember(form.dataset.id, {
+      const updated = store.updateMember(form.dataset.id, {
         name: fd.get('name'),
         joined: fd.get('joined'),
         role: fd.get('role'),
         exemptRegular: fd.get('exemptRegular') === 'on',
-        birthday: mm && dd ? { month: mm, day: dd, calendar: fd.get('birthCalendar') === 'lunar' ? 'lunar' : 'solar', public: fd.get('birthPublic') === 'on' } : null,
       });
+      if (sync && sync.enabled) await sync.memberSaved(updated);
       closeSheet();
       toast('저장했습니다');
       render();
@@ -2137,8 +2439,8 @@ document.addEventListener('submit', async (e) => {
         attendees: Array.from(form.querySelectorAll('input[name="attendee"]:checked')).map((x) => x.value),
         memo: fd.get('memo'),
       };
-      if (form.dataset.id) store.updateEvent(form.dataset.id, payload);
-      else store.addEvent(payload);
+      const evSaved = form.dataset.id ? store.updateEvent(form.dataset.id, payload) : store.addEvent(payload);
+      if (sync && sync.enabled) await sync.eventSaved(evSaved);
       closeSheet();
       toast(form.dataset.id ? '모임을 수정했습니다' : '모임을 추가했습니다');
       render();
@@ -2148,11 +2450,30 @@ document.addEventListener('submit', async (e) => {
         title: fd.get('title'), body: fd.get('body'),
         pinned: fd.get('pinned') === 'on', music: fd.get('music') === 'on', account: fd.get('account') === 'on',
       };
-      if (form.dataset.id) store.updateNotice(form.dataset.id, payload);
-      else store.addNotice(payload);
+      const nSaved = form.dataset.id ? store.updateNotice(form.dataset.id, payload) : store.addNotice(payload);
+      if (sync && sync.enabled) await sync.noticeSaved(nSaved);
       closeSheet();
       toast(form.dataset.id ? '공지를 수정했습니다' : '공지를 등록했습니다');
       if (ui.tab !== 'notices') goTab('notices'); else render();
+    } else if (kind === 'connection') {
+      const fd = new FormData(form);
+      const patch = {
+        appsScriptUrl: String(fd.get('appsScriptUrl') || '').trim(),
+        clientId: String(fd.get('clientId') || '').trim(),
+        gasAccountEmail: String(fd.get('gasAccountEmail') || '').trim(),
+        vapidKey: String(fd.get('vapidKey') || '').trim(),
+        firebase: {
+          projectId: String(fd.get('fbProjectId') || '').trim(),
+          apiKey: String(fd.get('fbApiKey') || '').trim(),
+          messagingSenderId: String(fd.get('fbSenderId') || '').trim(),
+          authDomain: String(fd.get('fbProjectId') || '').trim() ? `${String(fd.get('fbProjectId')).trim()}.firebaseapp.com` : '',
+          appId: '',
+        },
+      };
+      setConfig(patch);
+      closeSheet();
+      toast(patch.appsScriptUrl && patch.clientId ? '연결 설정을 저장했습니다. 화면을 다시 엽니다.' : '연결 설정을 지웠습니다. 검수 모드로 동작합니다.');
+      setTimeout(() => location.reload(), 700);
     }
   } catch (err) {
     toast(err.code === 'FORBIDDEN' ? err.message : (err.message || '저장하지 못했습니다'), true);
@@ -2251,7 +2572,8 @@ function boot() {
 
   const params = new URLSearchParams(location.search);
   const role = params.get('role');
-  if (role && ROLES[role]) {
+  if (role && ROLES[role] && !CONNECTED) {
+    // 검수 모드에서만 역할 미리보기를 허용한다. 연결 모드에서는 ?role=을 무시한다.
     showGate();
     enterRole(role);
     pushNav();
@@ -2259,6 +2581,14 @@ function boot() {
   } else {
     showGate();
   }
+  const tab = params.get('tab');
+  if (tab && TABS.includes(tab) && !CONNECTED) {
+    ui.tab = tab;
+    if (store.canAccess()) render();
+    const noticeId = params.get('notice');
+    if (noticeId) ui.noticesOpen.add(noticeId);
+  }
+  document.getElementById('preview-strip').hidden = CONNECTED;
 
   if ('serviceWorker' in navigator) {
     window.addEventListener('load', () => {

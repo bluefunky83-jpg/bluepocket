@@ -503,10 +503,11 @@ a.tree-item:active { background: var(--surface-2); }
 .hero-left { min-width: 0; }
 .hero-year { font-size: 10.5px; color: var(--muted); font-weight: 650; }
 .hero-balance { font-size: 27px; margin-top: 2px; }
-.hero-annual { flex: none; text-align: right; display: flex; flex-direction: column; gap: 6px; padding-top: 2px; }
-.annual-row { display: flex; flex-direction: column; align-items: flex-end; gap: 1px; }
-.annual-row span { font-size: 10px; color: var(--muted); }
-.annual-row b { font-size: 11.5px; font-weight: 750; letter-spacing: -.02em; }
+.hero-annual { flex: none; text-align: right; display: flex; flex-direction: column; gap: 3px; padding-top: 1px; min-width: 0; }
+.annual-row { display: flex; flex-direction: row; align-items: baseline; justify-content: flex-end; gap: 5px; white-space: nowrap; }
+.annual-row span { font-size: 9.5px; color: var(--muted); flex: none; }
+.annual-row b { font-size: 11px; font-weight: 750; letter-spacing: -.02em; }
+@media (max-width: 340px) { .annual-row span { font-size: 9px; } .annual-row b { font-size: 10px; } }
 .annual-row b.pos { color: var(--pos); }
 .annual-row b.neg { color: var(--neg); }
 
@@ -531,18 +532,6 @@ a.tree-item:active { background: var(--surface-2); }
 .row-btn { width: 100%; background: none; text-align: left; cursor: pointer; font: inherit; color: inherit; border: 0; border-bottom: 1px solid var(--border); }
 .row-btn:last-child { border-bottom: 0; }
 .row-chev { width: 14px; height: 14px; color: var(--muted-2); flex: none; }
-
-/* 생일 배너 */
-.birthday-banner {
-  position: sticky; top: calc(var(--safe-t) + 52px); z-index: 22;
-  display: flex; align-items: center; gap: 8px;
-  background: linear-gradient(120deg, var(--accent-soft), var(--surface-2));
-  border: 1px solid var(--accent-line); border-radius: 14px;
-  padding: 10px 12px; margin-bottom: 12px;
-  font-size: 12.5px; font-weight: 700; color: var(--accent-2);
-  box-shadow: var(--shadow);
-}
-.birthday-banner svg { width: 18px; height: 18px; flex: none; }
 
 /* 회비 현황 카드 */
 .dues-hero { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
@@ -657,16 +646,21 @@ body.has-action-bar { padding-bottom: calc(var(--tabbar-h) + var(--safe-b) + 80p
 .zoom-meta { font-size: 10.5px; color: var(--muted); }
 .zoom-tools { display: flex; align-items: center; gap: 6px; font-size: 11px; font-weight: 700; }
 
-/* 공지 */
-.notice-list { padding: 4px 14px; }
-.notice-row { display: block; width: 100%; text-align: left; background: none; border: 0; border-bottom: 1px solid var(--border); padding: 12px 0; cursor: pointer; color: inherit; font: inherit; }
-.notice-row:last-child { border-bottom: 0; }
-.notice-row.pinned { background: linear-gradient(90deg, var(--accent-soft), transparent); }
+/* 공지 — 인라인 아코디언 */
+.notice-list { display: flex; flex-direction: column; gap: 8px; }
+.notice-item { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; overflow: hidden; }
+.notice-item.pinned { border-color: var(--accent-line); background: linear-gradient(180deg, var(--accent-soft), var(--surface) 64%); }
+.notice-head { display: block; width: 100%; text-align: left; background: none; border: 0; padding: 12px 13px; cursor: pointer; color: inherit; font: inherit; }
 .notice-top { display: flex; gap: 5px; align-items: center; margin-bottom: 4px; }
 .notice-top .badge svg { width: 10px; height: 10px; }
+.notice-top .acc-chev { margin-left: auto; }
 .notice-date { font-size: 10px; color: var(--muted-2); margin-left: auto; }
+.notice-item .notice-top .acc-chev + .notice-date { margin-left: 0; }
 .notice-title { display: block; font-size: 13.5px; font-weight: 700; }
 .notice-body { font-size: 11.5px; color: var(--muted); margin-top: 3px; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.notice-detail { display: none; padding: 0 13px 13px; }
+.notice-item.open .notice-detail { display: block; }
+.notice-item.open .notice-top .acc-chev { transform: rotate(180deg); }
 .notice-admin-hint { font-size: 10.5px; color: var(--muted-2); margin: 8px 4px 0; }
 .notice-view-meta { font-size: 10.5px; color: var(--muted-2); margin-bottom: 8px; }
 .notice-view-body { font-size: 13px; color: var(--text-2); line-height: 1.72; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -712,9 +706,6 @@ body.has-action-bar { padding-bottom: calc(var(--tabbar-h) + var(--safe-b) + 80p
 .focus-back { display: inline-flex; align-items: center; gap: 4px; border: 0; background: none; color: var(--accent-2); font-size: 11.5px; font-weight: 700; padding: 0 2px 8px; cursor: pointer; }
 .focus-back svg { width: 13px; height: 13px; }
 
-/* 생일 폼 */
-.birth-row { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; }
-
 /* 130% 좁은 화면 보정 */
 @media (max-width: 340px) {
   .hero-balance { font-size: 24px; }
@@ -729,3 +720,25 @@ body.has-action-bar { padding-bottom: calc(var(--tabbar-h) + var(--safe-b) + 80p
 .reset-row .hint { font-size: 10px; color: var(--muted-2); }
 .check-list { display: flex; flex-direction: column; gap: 7px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 12px; padding: 10px; }
 .check-list .check small { color: var(--muted); font-size: 10.5px; }
+
+
+/* ==========================================================================
+   2차 수정 (v0.3.0) — 공지 아코디언·특별모임 참석자·연결 설정
+   ========================================================================== */
+.acc-head-split { display: flex; align-items: stretch; gap: 0; padding: 0; }
+.acc-head-split .acc-toggle {
+  flex: 1; min-width: 0; display: flex; align-items: center; gap: 7px;
+  background: none; border: 0; cursor: pointer; text-align: left; color: inherit;
+  font: inherit; padding: 11px 4px 11px 12px; flex-wrap: wrap;
+}
+.acc-head-split .acc-toggle .acc-title { flex: 1 1 auto; }
+.acc-head-split .acc-sub { flex: 0 0 100%; font-size: 10px; color: var(--muted); margin: 1px 0 0 0; }
+.acc-head-split > .icon-btn { margin: 7px 8px 0 0; flex: none; }
+.attend-row { display: flex; align-items: center; gap: 6px; padding: 7px 0; border-top: 1px dashed var(--border); font-size: 12px; }
+.attend-name { flex: 1; min-width: 0; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.attend-name small { color: var(--muted); font-weight: 600; font-size: 10px; }
+.attend-amt { font-size: 10.5px; color: var(--text-2); flex: none; }
+.attend-row .icon-btn { flex: none; }
+.hs-detail { display: block; font-size: 10px; color: var(--muted); margin-top: 1px; }
+.google-signin { display: flex; justify-content: center; min-height: 44px; }
+.google-signin > div { max-width: 100%; }

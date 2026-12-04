@@ -1,5 +1,5 @@
 /* 블루포켓 서비스 워커 — 앱 셸 캐시. 새 버전은 CACHE 이름을 올리면 갱신된다. */
-const CACHE = 'bluepocket-v0.2.0-c1';
+const CACHE = 'bluepocket-v0.3.0-c1';
 const ASSETS = [
   './',
   './index.html',
@@ -9,6 +9,12 @@ const ASSETS = [
   './js/xlsx.js',
   './js/drive.js',
   './js/data.sample.js',
+  './js/zip.js',
+  './js/backup.js',
+  './js/handover.js',
+  './js/api.js',
+  './js/sync.js',
+  './js/push.js',
   './manifest.webmanifest',
   './icons/icon.svg',
   './icons/icon-192.png',

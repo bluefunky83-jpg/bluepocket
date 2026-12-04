@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """
-라이브(GitHub Pages) 원격 검수 — 100~130% 배율, 다크/라이트, 6탭(공지 포함),
-영수증 치수·확대, 아코디언, 배분 미리보기, XLSX/JSON, 콘솔·네트워크 오류.
+라이브(GitHub Pages) 원격 검수 — v0.3.0.
+  360/390px · 100~130% · 다크/라이트 · 6탭 · 공지 인라인 · 특별모임 · 인수인계 · 백업 · 콘솔/네트워크 오류.
   LD_LIBRARY_PATH=/workspace/.libs/usr/lib/x86_64-linux-gnu python3 tools/qa-remote.py [base-url]
 결과물: tools/.out/remote/*.png, report.json
 """
 import json
 import pathlib
 import sys
+import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 OUT = ROOT / "tools" / ".out" / "remote"
@@ -19,7 +20,11 @@ TABS = ["home", "dues", "expense", "notices", "music", "manage"]
 def main():
     from playwright.sync_api import sync_playwright
 
-    report = {"base": BASE, "shots": [], "flows": [], "overflow": [], "console": [], "page_errors": [], "http_errors": []}
+    report = {"base": BASE, "shots": [], "checks": [], "flows": [], "overflow": [],
+              "console": [], "page_errors": [], "http_errors": []}
+
+    def ok(name, cond, detail=""):
+        report["checks"].append({"name": name, "ok": bool(cond), "detail": str(detail)})
 
     with sync_playwright() as p:
         browser = p.chromium.launch()
@@ -35,180 +40,150 @@ def main():
             page.screenshot(path=str(path))
             report["shots"].append(str(path.relative_to(ROOT)))
 
-        # 첫 진입 (게이트)
+        # 게이트
         page.goto(f"{BASE}/index.html")
         page.wait_for_selector("[data-action='pick-role']")
-        page.wait_for_timeout(700)
-        report["flows"].append({"step": "라이브 게이트", "version": page.inner_text("#gate-version")})
+        page.wait_for_timeout(800)
+        ok("라이브 버전 v0.3.0", page.inner_text("#gate-version") == "v0.3.0", page.inner_text("#gate-version"))
         shot("01-gate")
 
-        # 서비스 워커 등록 확인 (실제 배포)
         page.click("[data-action='pick-role'][data-role='treasurer']")
         page.wait_for_selector(".hero")
         page.wait_for_timeout(1200)
         sw = page.evaluate("async () => { const r = await navigator.serviceWorker.getRegistration(); return r ? (r.active ? 'active' : 'registered') : 'none'; }")
-        report["flows"].append({"step": "서비스 워커", "state": sw})
-
+        ok("서비스 워커 등록", sw in ("active", "registered"), sw)
         home = page.inner_text("#view")
-        report["flows"].append({
-            "step": "총무 홈",
-            "annual": "연간 총수입" in home and "연간 총지출" in home,
-            "summary": all(k in home for k in ["이번 달 수입", "이번 달 지출", "활동 멤버"]),
-            "monthly": "월별 수입·지출" in home,
-            "recent_expenses": page.evaluate("document.querySelectorAll(\"[data-action='open-expense']\").length"),
-        })
+        ok("홈: 연간 2줄·생일 없음", "연간 총수입" in home and "연간 총지출" in home and "생일" not in home)
         shot("02-home")
 
-        # 6탭
         for tab in TABS:
             page.click(f".tab[data-tab='{tab}']")
             page.wait_for_timeout(600)
-            report["flows"].append({"step": f"탭 {tab}", "chars": len(page.inner_text("#view"))})
             shot(f"03-{tab}")
 
-        # 회비 아코디언 + 배분 미리보기
+        # 회비: 8월 M03 헤더 35,000
         page.click(".tab[data-tab='dues']")
         page.wait_for_timeout(500)
-        page.click(".acc-head")
+        for _ in range(4):
+            page.click(".month-nav-mini [data-action='month'][data-dir='-1']")
+            page.wait_for_timeout(280)
+        acc = page.locator(".acc", has=page.locator(".acc-title", has_text="멤버C")).first
+        amt = acc.locator(".acc-amt").inner_text()
+        ok("8월 멤버C 헤더 35,000", amt.replace(",", "").replace("원", "") == "35000", amt)
+        ev_acc = page.locator(".acc", has=page.locator("[data-action='toggle-event']")).first
+        ok("특별모임 기본 접힘", "open" not in (ev_acc.get_attribute("class") or ""))
+        ev_acc.locator("[data-action='toggle-event']").click()
         page.wait_for_timeout(400)
-        report["flows"].append({"step": "아코디언 펼침", "open": page.evaluate("document.querySelector('.acc').classList.contains('open')")})
-        page.click("#action-bar [data-action='add-payment']")
-        page.wait_for_selector("form[data-form='payment']")
-        page.select_option("#pay-member", "M03")
-        page.fill("#pay-amount", "60000")
-        page.dispatch_event("#pay-amount", "change")
-        page.wait_for_timeout(400)
-        report["flows"].append({
-            "step": "배분 미리보기",
-            "values": page.evaluate("() => Array.from(document.querySelectorAll('[data-alloc]')).map(i => i.dataset.alloc + ':' + i.value)"),
-            "sum": page.inner_text("#alloc-sum").replace("\n", " "),
-        })
-        shot("04-payment-alloc")
-        page.click("#sheet-close")
+        ok("특별모임 참석자 전체 표시", ev_acc.locator(".attend-row").count() >= 5, ev_acc.locator(".attend-row").count())
+        shot("04-dues-events")
 
-        # 지출 아코디언 + 영수증
-        page.click(".tab[data-tab='expense']")
-        page.wait_for_timeout(600)
-        report["flows"].append({"step": "지출 아코디언 기본 접힘", "collapsed": page.evaluate("Array.from(document.querySelectorAll('.date-acc')).every(a => !a.classList.contains('open'))")})
-        page.click(".month-nav-mini [data-action='month'][data-dir='-1']")
+        # 공지 인라인
+        page.click(".tab[data-tab='notices']")
         page.wait_for_timeout(500)
-        page.click(".date-head[data-date='2026-11-04']")
-        page.wait_for_timeout(500)
-        meta = page.inner_text(".receipt-line")
-        report["flows"].append({"step": "영수증 메타", "text": meta})
-        shot("05-expense-accordion")
-        page.click(".receipt-line")
-        page.wait_for_selector("#zoom-img")
-        page.wait_for_timeout(700)
-        natural = page.evaluate("() => { const i = document.getElementById('zoom-img'); return [i.naturalWidth, i.naturalHeight]; }")
-        before = page.evaluate("() => document.getElementById('zoom-img').getBoundingClientRect().width")
-        page.click("[data-action='zoom-in']")
-        page.wait_for_timeout(300)
-        after = page.evaluate("() => document.getElementById('zoom-img').getBoundingClientRect().width")
-        report["flows"].append({"step": "영수증 확대", "meta": page.inner_text("#zoom-meta"), "natural": natural,
-                                "before": round(before), "after": round(after)})
-        shot("06-receipt-zoom")
-        page.press("body", "Escape")
-        page.click("#sheet-close")
+        pinned = page.locator(".notice-item.pinned").first
+        ok("공지 상세 기본 접힘", pinned.locator(".notice-detail").is_hidden())
+        pinned.locator("[data-action='toggle-notice']").click()
+        page.wait_for_timeout(350)
+        ok("공지 인라인 펼침", pinned.locator(".notice-detail").is_visible() and page.locator("#sheet").is_hidden())
+        shot("05-notices")
 
-        # XLSX / JSON
+        # 관리: 거절·백업
         page.click(".tab[data-tab='manage']")
         page.wait_for_timeout(500)
-        with page.expect_download() as d1:
-            page.click("[data-action='export-xlsx']")
-        x = OUT / "export.xlsx"
-        d1.value.save_as(str(x))
-        with page.expect_download() as d2:
-            page.click("[data-action='export-json']")
-        j = OUT / "backup.json"
-        d2.value.save_as(str(j))
-        report["flows"].append({"step": "내보내기", "xlsx": x.stat().st_size,
-                                "xlsx_name": d1.value.suggested_filename, "json": j.stat().st_size,
-                                "json_ok": json.loads(j.read_text(encoding="utf-8")).get("app") == "bluepocket"})
+        own = page.locator(".row", has=page.locator(".row-title", has_text="멤버A")).first
+        ok("현 총무 탈퇴 버튼 없음", own.locator("[data-action='leave-member']").count() == 0)
+        page.locator("[data-action='reject-member']").first.click()
+        page.wait_for_selector("#reject-reason")
+        page.fill("#reject-reason", "원격 QA 사유")
+        page.click("[data-action='confirm-reject']")
+        page.wait_for_timeout(600)
+        ok("거절 이력 내부 보존", "가입 거절 이력" in page.inner_text("#view") and "원격 QA 사유" in page.inner_text("#view"))
 
-        # 멤버 화면 (권한)
+        with page.expect_download() as d1:
+            page.click("[data-action='export-json']")
+        js = OUT / "export.json"
+        d1.value.save_as(str(js))
+        data = json.loads(js.read_text(encoding="utf-8"))
+        ok("전체 JSON 스키마 2", data.get("schemaVersion") == 2 and "rejections" in data)
+        with page.expect_download() as d2:
+            page.click("[data-action='export-zip']")
+        zp = OUT / "export.zip"
+        d2.value.save_as(str(zp))
+        with zipfile.ZipFile(zp) as z:
+            names = z.namelist()
+        ok("ZIP에 snapshot·manifest", "snapshot.json" in names and "manifest.json" in names, names)
+        shot("06-manage")
+
+        # 인수인계(모의)
+        page.click("[data-action='open-sheet'][data-sheet='handover']")
+        page.wait_for_selector("#handover-to")
+        page.select_option("#handover-to", "M02")
+        page.check("#handover-consent")
+        page.check("#handover-drive")
+        page.click("[data-action='start-handover']")
+        page.wait_for_timeout(2600)
+        ok("모의 인수인계 성공", "인수인계를 마쳤습니다" in page.inner_text("#handover-out"))
+        page.wait_for_timeout(1400)
+        ok("인수인계 후 멤버 화면", page.inner_text("#topbar-role") == "멤버", page.inner_text("#topbar-role"))
+        shot("07-handover")
+
+        # 멤버 화면
+        page.evaluate("() => localStorage.clear()")
         page.goto(f"{BASE}/index.html?role=member")
         page.wait_for_selector(".hero")
         page.wait_for_timeout(800)
         mh = page.inner_text("#view")
-        report["flows"].append({"step": "멤버 홈", "own_dues": "월 정기회비" in mh,
-                                "others_hidden": "멤버A" not in mh,
-                                "write_guard": page.evaluate("window.__bp.tryUnauthorizedWrite()")})
-        shot("07-member-home")
-        page.click(".tab[data-tab='expense']")
-        page.wait_for_timeout(500)
-        page.click(".month-nav-mini [data-action='month'][data-dir='-1']")
-        page.wait_for_timeout(400)
-        page.click(".date-head[data-date='2026-11-04']")
-        page.wait_for_timeout(400)
-        report["flows"].append({"step": "멤버 영수증 열람", "receipt": page.query_selector(".receipt-line") is not None,
-                                "edit_buttons": page.query_selector("[data-action='edit-expense']") is not None})
-        page.click(".receipt-line")
-        page.wait_for_selector("#zoom-img")
-        page.wait_for_timeout(500)
-        page.click("[data-action='zoom-in']")
-        page.wait_for_timeout(300)
-        shot("08-member-receipt-zoom")
-        page.click("#sheet-close")
+        ok("멤버: 다른 이름 없음", "멤버A" not in mh)
+        ok("멤버 쓰기 가드", page.evaluate("window.__bp.tryUnauthorizedWrite()") == "DENIED:FORBIDDEN")
+        shot("08-member")
 
-        # 승인 대기/이용 제한
-        for role in ["pending", "blocked"]:
+        # 승인 대기/차단
+        for role, want, body in [("pending", "가입 승인 대기 중입니다", "가입 승인 후 앱을 이용하실 수 있습니다."),
+                                 ("blocked", "접근이 제한되었습니다", "이용 권한이 없는 계정입니다.\n단장님께 문의해 주세요.")]:
             page.goto(f"{BASE}/index.html?role={role}")
             page.wait_for_timeout(700)
-            report["flows"].append({"step": role, "title": page.inner_text("#blocked-title"),
-                                    "body": page.inner_text("#blocked-text"),
-                                    "app_hidden": page.evaluate("document.getElementById('app').hidden")})
+            ok(f"{role} 문구", page.inner_text("#blocked-title") == want and page.inner_text("#blocked-text").strip() == body,
+               page.inner_text("#blocked-title") + " / " + page.inner_text("#blocked-text").replace("\n", "|"))
+            ok(f"{role} 앱 숨김", page.evaluate("document.getElementById('app').hidden && document.getElementById('tabbar').offsetParent === null"))
             shot(f"09-{role}")
 
-        # 배율·테마 (총무)
-        for theme in ["dark", "light"]:
-            page.goto(f"{BASE}/index.html")
-            page.evaluate("(t) => localStorage.setItem('bluepocket.settings', JSON.stringify({ theme: t, scale: '1.0' }))", theme)
-            for scale in ["1.0", "1.1", "1.2", "1.3"]:
-                page.goto(f"{BASE}/index.html?role=treasurer")
-                page.wait_for_selector(".hero")
-                page.evaluate("(s) => { const c = JSON.parse(localStorage.getItem('bluepocket.settings')||'{}'); c.scale = s; localStorage.setItem('bluepocket.settings', JSON.stringify(c)); }", scale)
-                page.goto(f"{BASE}/index.html?role=treasurer")
-                page.wait_for_selector(".hero")
-                page.wait_for_timeout(500)
-                for tab in TABS:
-                    page.click(f".tab[data-tab='{tab}']")
-                    page.wait_for_timeout(420)
-                    m = page.evaluate("""() => {
-                      const de = document.documentElement;
-                      const over = [];
-                      document.querySelectorAll('#view *, .topbar *, .tabbar *, .action-bar *, .sheet *').forEach(el => {
-                        const r = el.getBoundingClientRect();
-                        if (r.width > 0 && r.right > de.clientWidth + 1.5) over.push((el.className && String(el.className).slice(0,30) || el.tagName) + ':' + Math.round(r.right));
-                      });
-                      return { scrollW: de.scrollWidth, clientW: de.clientWidth, over: over.slice(0, 4) };
-                    }""")
-                    report["overflow"].append({"theme": theme, "scale": scale, "tab": tab, **m})
-                if scale in ("1.2", "1.3"):
-                    page.click(".tab[data-tab='home']")
-                    page.wait_for_timeout(500)
-                    shot(f"10-{theme}-{scale}-home")
-                    page.click(".tab[data-tab='expense']")
-                    page.wait_for_timeout(500)
-                    shot(f"10-{theme}-{scale}-expense")
-
-        # 좁은 폭(360) 추가 확인
-        page.set_viewport_size({"width": 360, "height": 780})
-        page.goto(f"{BASE}/index.html?role=treasurer")
-        page.wait_for_selector(".hero")
-        page.wait_for_timeout(700)
-        narrow = page.evaluate("() => ({ scrollW: document.documentElement.scrollWidth, clientW: document.documentElement.clientWidth })")
-        report["flows"].append({"step": "360px 폭", **narrow})
-        shot("11-360-home")
+        # 배율·테마·폭
+        for width in (360, 390):
+            page.set_viewport_size({"width": width, "height": 800})
+            for theme in ("dark", "light"):
+                for scale in ("1.0", "1.1", "1.2", "1.3"):
+                    page.goto(f"{BASE}/index.html")
+                    page.evaluate("([t, s]) => localStorage.setItem('bluepocket.settings', JSON.stringify({ theme: t, scale: s }))", [theme, scale])
+                    page.goto(f"{BASE}/index.html?role=treasurer")
+                    page.wait_for_selector(".hero")
+                    page.wait_for_timeout(350)
+                    for tab in TABS:
+                        page.click(f".tab[data-tab='{tab}']")
+                        page.wait_for_timeout(250)
+                        m = page.evaluate("""() => {
+                          const de = document.documentElement; const over = [];
+                          document.querySelectorAll('#view *, .topbar *, .tabbar *, .action-bar *').forEach(el => {
+                            const r = el.getBoundingClientRect();
+                            if (r.width > 0 && r.right > de.clientWidth + 1.5) over.push((el.className && String(el.className).slice(0,30) || el.tagName) + ':' + Math.round(r.right));
+                          });
+                          return { scrollW: de.scrollWidth, clientW: de.clientWidth, over: over.slice(0, 4) };
+                        }""")
+                        report["overflow"].append({"width": width, "theme": theme, "scale": scale, "tab": tab, **m})
+                    if width == 390 and scale in ("1.2", "1.3"):
+                        page.click(".tab[data-tab='home']")
+                        page.wait_for_timeout(300)
+                        shot(f"10-{theme}-{scale}-home")
 
         browser.close()
 
     (OUT / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2))
-    print(json.dumps({"flows": report["flows"], "page_errors": report["page_errors"], "http_errors": report["http_errors"]}, ensure_ascii=False, indent=2))
     bad = [o for o in report["overflow"] if o["scrollW"] - o["clientW"] > 1 or o["over"]]
+    failed = [x for x in report["checks"] if not x["ok"]]
+    print(json.dumps({"base": BASE, "failed": failed, "page_errors": report["page_errors"], "http_errors": report["http_errors"]},
+                     ensure_ascii=False, indent=2))
     print("\n가로 넘침:", "없음" if not bad else json.dumps(bad, ensure_ascii=False, indent=1))
-    print("콘솔 경고/오류:", report["console"])
-    if bad or report["page_errors"] or report["http_errors"]:
+    print("콘솔 경고/오류:", report["console"][:10])
+    if bad or report["page_errors"] or failed or report["http_errors"]:
         raise SystemExit(1)
 
 

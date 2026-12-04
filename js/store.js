@@ -58,23 +58,6 @@ export function kstDateStr(now = new Date()) {
   return `${t.y}-${pad2(t.m)}-${pad2(t.d)}`;
 }
 
-/** 음력 오늘(중국력) 월·일 — 윤달은 null로 둔다. */
-export function kstLunarToday(now = new Date()) {
-  try {
-    const parts = new Intl.DateTimeFormat('en-u-ca-chinese', {
-      timeZone: 'Asia/Seoul', month: 'numeric', day: 'numeric',
-    }).formatToParts(now);
-    const get = (t) => parts.find((p) => p.type === t)?.value;
-    const monthRaw = String(get('month') || '');
-    const dayRaw = String(get('day') || '');
-    if (!monthRaw || !dayRaw) return null;
-    if (/bis|leap|윤/i.test(monthRaw)) return { leap: true, m: Number(monthRaw.replace(/\D/g, '')), d: Number(dayRaw.replace(/\D/g, '')) };
-    return { leap: false, m: Number(monthRaw.replace(/\D/g, '')), d: Number(dayRaw.replace(/\D/g, '')) };
-  } catch (e) {
-    return null;
-  }
-}
-
 export function emptyState() { return clone(SAMPLE_DATA); }
 
 export function createStore(options = {}) {
@@ -144,18 +127,22 @@ export function createStore(options = {}) {
   };
 
   /* ---------------- session ---------------- */
-  let session = { role: 'treasurer' };
-  function setRole(role) {
+  let session = { role: 'treasurer', memberId: ROLES.treasurer.memberId };
+  function setRole(role, memberId) {
     if (!ROLES[role]) role = 'member';
-    session = { role };
+    const treasId = (state.members.find((m) => m.treasurer) || {}).id;
+    const fallback = role === 'treasurer' ? (treasId || ROLES.treasurer.memberId) : ROLES[role].memberId;
+    session = { role, memberId: memberId || fallback };
     return session;
   }
   function currentMember() {
-    const cfg = ROLES[session.role];
-    const m = state.members.find((x) => x.id === cfg.memberId);
-    return m || { id: cfg.memberId, name: cfg.label, role: '' };
+    const m = state.members.find((x) => x.id === session.memberId);
+    return m || { id: session.memberId, name: ROLES[session.role]?.label || '멤버', role: '' };
   }
-  function isTreasurer() { return session.role === 'treasurer'; }
+  function isTreasurer() {
+    const m = memberById(session.memberId);
+    return session.role === 'treasurer' && !!m && m.treasurer === true;
+  }
   function canAccess() { return session.role === 'treasurer' || session.role === 'member'; }
 
   function assertTreasurer(action) {
@@ -243,7 +230,7 @@ export function createStore(options = {}) {
     persist();
   }
 
-  function addMember({ name, email, status = 'active', joined, role = '보컬', note = '', birthday = null, exemptRegular = false }) {
+  function addMember({ name, email, status = 'active', joined, role = '보컬', note = '', exemptRegular = false }) {
     assertTreasurer('멤버 추가');
     if (!name || !String(name).trim()) throw new Error('이름을 입력하세요');
     const id = 'M' + String(state.members.length + 1).padStart(2, '0') + '-' + Math.random().toString(36).slice(2, 5);
@@ -251,8 +238,7 @@ export function createStore(options = {}) {
       id, name: String(name).trim(), email: String(email || '').trim(), status,
       joined: joined || kstDateStr(), left: null,
       role: ROLE_OPTIONS.includes(role) ? role : '보컬',
-      treasurer: false, exemptRegular: !!exemptRegular,
-      birthday: birthday || null, note,
+      treasurer: false, exemptRegular: !!exemptRegular, note,
     };
     state.members.push(m);
     persist();
@@ -273,11 +259,16 @@ export function createStore(options = {}) {
     return m;
   }
 
-  /** 탈퇴: 접근 회수, 이력 보존, 다음 달부터 정기회비 대상 제외 */
+  /** 탈퇴: 접근 회수, 이력 보존, 다음 달부터 정기회비 대상 제외. 현 총무는 본인 탈퇴 불가. */
   function leaveMember(id, dateStr) {
     assertTreasurer('탈퇴 처리');
     const m = memberById(id);
     if (!m) throw new Error('멤버를 찾을 수 없습니다');
+    if (isTreasurer() && m.id === currentMember().id) {
+      const err = new Error('현재 총무는 탈퇴할 수 없습니다. 먼저 총무를 인수인계해 주세요.');
+      err.code = 'FORBIDDEN_TREASURER_LEAVE';
+      throw err;
+    }
     m.status = 'left';
     m.left = dateStr || kstDateStr();
     persist();
@@ -290,10 +281,56 @@ export function createStore(options = {}) {
     if (!m) throw new Error('멤버를 찾을 수 없습니다');
     m.status = 'active';
     m.left = null;
+    m.rejectedAt = null;
+    m.rejectReason = '';
     if (!m.joined) m.joined = kstDateStr();
     persist();
     return m;
   }
+
+  /** 가입 거절: 화면에서는 사라지고, 내부 거절 이력은 보존한다. 재가입은 새 승인 필요. */
+  function rejectMember(id, reason = '', dateStr) {
+    assertTreasurer('가입 거절');
+    const m = memberById(id);
+    if (!m) throw new Error('멤버를 찾을 수 없습니다');
+    const at = dateStr || kstDateStr();
+    m.status = 'rejected';
+    m.left = null;
+    m.rejectedAt = at;
+    m.rejectReason = String(reason || '');
+    state.rejections = state.rejections || [];
+    state.rejections.push({
+      id: nextId('RJ', state.rejections),
+      memberId: m.id,
+      name: m.name,
+      email: m.email || '',
+      rejectedAt: at,
+      reason: String(reason || ''),
+      by: currentMember().id,
+      source: 'manual',
+    });
+    persist();
+    return m;
+  }
+
+  /** 재가입 신청: 거절 이력은 남기고 새 승인 대기 행을 만든다. */
+  function reapplyMember({ name, email, role = '보컬', note = '' }) {
+    assertTreasurer('재가입 접수');
+    if (!name || !String(name).trim()) throw new Error('이름을 입력하세요');
+    const prev = state.members.find((m) => m.status === 'rejected' && email && String(m.email).toLowerCase() === String(email).toLowerCase());
+    if (prev) {
+      prev.status = 'pending';
+      prev.joined = kstDateStr();
+      prev.rejectedAt = null;
+      prev.rejectReason = '';
+      persist();
+      return prev;
+    }
+    return addMember({ name, email, status: 'pending', joined: kstDateStr(), role, note });
+  }
+
+  /** 거절 이력(내부 보존) */
+  function rejections() { return (state.rejections || []).slice(); }
 
   /* ---------------- payments ---------------- */
   function payments() { return state.payments.slice(); }
@@ -719,20 +756,35 @@ export function createStore(options = {}) {
     return rows.sort((a, b) => (b.date + b.label).localeCompare(a.date + a.label));
   }
 
-  /** 생일 배너 대상 */
-  function birthdayToday(now = new Date()) {
-    const t = kstToday(now);
-    const lunar = kstLunarToday(now);
-    return state.members.filter((m) => {
-      if (m.status !== 'active') return false;
-      const b = m.birthday;
-      if (!b || !b.month || !b.day || !b.public) return false;
-      if (b.calendar === 'lunar') {
-        if (!lunar || lunar.leap) return false; // 윤달 정책 미확정 → 표시하지 않음
-        return Number(b.month) === lunar.m && Number(b.day) === lunar.d;
-      }
-      return Number(b.month) === t.m && Number(b.day) === t.d;
+  /** 선택한 귀속 월의 정기회비 배분 + 같은 달 특별모임 납부 합계 (헤더 금액) */
+  function duesMonthTotal(memberId, period) {
+    const regular = allocatedFor(memberId, period);
+    const special = state.payments.filter((p) => p.kind === 'special' && p.memberId === memberId)
+      .filter((p) => { const ev = eventById(p.eventId); return ev && String(ev.date).slice(0, 7) === period; })
+      .reduce((s, p) => s + won(p.amount), 0);
+    return { regular, special, total: regular + special };
+  }
+
+  /** 선택한 귀속 월의 납부 상세(정기 배분·특별회비) — 화면 표시·수정용 */
+  function memberPaymentsForMonth(memberId, period) {
+    const out = [];
+    state.payments.filter((p) => p.kind === 'regular' && p.memberId === memberId).forEach((p) => {
+      const alloc = (p.allocations || []).find((a) => a.period === period);
+      if (!alloc) return;
+      out.push({
+        paymentId: p.id, kind: 'regular', paidAt: p.paidAt, amount: won(alloc.amount),
+        totalAmount: won(p.amount), label: `${monthLabel(period)} 정기 회비`, memo: p.memo || '',
+      });
     });
+    state.payments.filter((p) => p.kind === 'special' && p.memberId === memberId).forEach((p) => {
+      const ev = eventById(p.eventId);
+      if (!ev || String(ev.date).slice(0, 7) !== period) return;
+      out.push({
+        paymentId: p.id, kind: 'special', paidAt: p.paidAt, amount: won(p.amount), totalAmount: won(p.amount),
+        label: ev.name || '특별회비', memo: p.memo || '',
+      });
+    });
+    return out.sort((a, b) => String(a.paidAt).localeCompare(String(b.paidAt)));
   }
 
   /** 악보 공지 배너: 마지막 새로고침 이후 올라온 [악보 관련 공지]가 있으면 */
@@ -763,6 +815,69 @@ export function createStore(options = {}) {
 
   function snapshot() { return clone(state); }
 
+  /** 인수인계 전용: 복사·검증을 마친 대상 저장소로 원자적으로 전환한다.
+   *  상태(json)를 한 번에 교체하고 meta.version을 올려 동시 쓰기 충돌을 막는다. */
+  function switchStorage({ sheetId, receiptFolderId, ownerEmail, fromMemberId, toMemberId, at, versionToken }) {
+    assertTreasurer('인수인계 전환');
+    const cur = String(state.meta?.version || 1);
+    if (versionToken != null && String(versionToken) !== cur) {
+      const err = new Error('다른 변경이 먼저 저장되었습니다. 새로고침 후 다시 시도해 주세요.');
+      err.code = 'CONFLICT';
+      throw err;
+    }
+    const next = clone(state);
+    next.meta = next.meta || {};
+    next.meta.version = cur + '1';
+    next.meta.storage = Object.assign({}, next.meta.storage, {
+      sheetId: sheetId || next.meta.storage?.sheetId || null,
+      receiptFolderId: receiptFolderId || next.meta.storage?.receiptFolderId || null,
+      ownerEmail: ownerEmail || null,
+      switchedAt: at || new Date().toISOString(),
+    });
+    const prev = next.members.find((m) => m.id === fromMemberId);
+    const target = next.members.find((m) => m.id === toMemberId);
+    if (!target) throw new Error('새 총무를 찾을 수 없습니다');
+    next.members.forEach((m) => { m.treasurer = false; });
+    if (prev) prev.treasurer = false;
+    target.treasurer = true;
+    next.handovers = next.handovers || [];
+    next.handovers.push({
+      id: nextId('H', next.handovers),
+      at: at || new Date().toISOString(),
+      from: fromMemberId,
+      to: toMemberId,
+      sheetId: next.meta.storage.sheetId,
+      receiptFolderId: next.meta.storage.receiptFolderId,
+      status: 'done',
+    });
+    // 저장 실패 시 이전 상태로 되돌린다(원자적 전환).
+    const backup = state;
+    state = next;
+    try {
+      persist();
+    } catch (e) {
+      state = backup;
+      throw e;
+    }
+    return next;
+  }
+
+  /** 독립 복원: 빈 저장소에 스냅샷 상태를 넣는다. 기존 Drive ID·백엔드에 의존하지 않는다. */
+  function replaceState(nextState) {
+    if (!nextState || !Array.isArray(nextState.members) || !Array.isArray(nextState.payments) || !Array.isArray(nextState.expenses)) {
+      throw new Error('복원할 데이터 형식이 올바르지 않습니다');
+    }
+    const backup = state;
+    state = clone(nextState);
+    try {
+      persist();
+    } catch (e) {
+      state = backup;
+      throw e;
+    }
+    return state;
+  }
+
   function reset() {
     state = seed();
     persist();
@@ -777,13 +892,14 @@ export function createStore(options = {}) {
     setRole, currentMember, isTreasurer, canAccess, assertTreasurer,
     regularDues, year,
     members, memberById, membersForPeriod, isRegularTarget, addMember, updateMember, leaveMember, approveMember,
+    rejectMember, reapplyMember, rejections, duesMonthTotal, memberPaymentsForMonth,
     events, eventById, addEvent, updateEvent, removeEvent,
     payments, addPayment, updatePayment, removePayment, allocatedFor, allocationDates,
     previewAllocation, duesForMember, duesSummary, memberDuesMonths, memberDuesSummary,
     specialStatus, memberSpecialStatuses, memberHistory,
     expenses, addExpense, updateExpense, removeExpense, attachReceipt, expenseTotal: expenseTotalOf, menuTotal,
     notices, noticeById, addNotice, updateNotice, toggleNoticePin, removeNotice,
-    compute, birthdayToday, musicNoticeFor, checks, snapshot, reset, persist, getLastError,
+    compute, musicNoticeFor, checks, snapshot, switchStorage, reset, persist, getLastError, replaceState,
   };
 }
 

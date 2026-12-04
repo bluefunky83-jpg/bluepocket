@@ -22,8 +22,19 @@ export const SAMPLE_DATA = {
     band: '청바지밴드',
     year: YEAR,
     dataMode: 'sample',
-    buildVersion: 'v0.2.0',
+    schemaVersion: 2,
+    buildVersion: 'v0.3.0',
     buildDate: '2026-12-04',
+    /** 총무 인수인계로 바뀌는 저장 위치 포인터(검수 빌드는 가상 값) */
+    version: '1',
+    storage: {
+      sheetId: 'DEMO-SHEET-01',
+      receiptFolderId: 'DEMO-RECEIPT-FOLDER-01',
+      ownerEmail: 'member.a@example.com',
+      switchedAt: '2026-01-05T09:00:00+09:00',
+    },
+    /** 연결 모드에서만 서버가 내려 주는 값(검수 빌드는 demo) */
+    backend: { mode: 'demo', appsScriptUrl: '', clientId: '', gasAccountEmail: '' },
   },
 
   settings: {
@@ -37,44 +48,60 @@ export const SAMPLE_DATA = {
     {
       id: 'M01', name: '멤버A', status: 'active', joined: '2026-01-05', left: null,
       role: '보컬', email: 'member.a@example.com', treasurer: true,
-      exemptRegular: false, birthday: { month: 7, day: 12, calendar: 'solar', public: true },
+      exemptRegular: false,
     },
     {
       id: 'M02', name: '멤버B', status: 'active', joined: '2026-01-05', left: null,
       role: '건반', email: 'member.b@example.com', treasurer: false,
-      exemptRegular: false, birthday: { month: 3, day: 8, calendar: 'solar', public: true },
+      exemptRegular: false,
     },
     {
       id: 'M03', name: '멤버C', status: 'active', joined: '2026-03-10', left: null,
       role: '드럼', email: 'member.c@example.com', treasurer: false,
-      exemptRegular: false, birthday: { month: 12, day: 4, calendar: 'solar', public: true },
+      exemptRegular: false,
     },
     {
       id: 'M04', name: '멤버D', status: 'active', joined: '2026-01-05', left: null,
       role: '베이스', email: 'member.d@example.com', treasurer: false,
-      exemptRegular: false, birthday: { month: 9, day: 21, calendar: 'lunar', public: false },
+      exemptRegular: false,
     },
     {
       id: 'M05', name: '멤버E', status: 'active', joined: '2026-01-05', left: null,
       role: '일렉', email: 'member.e@example.com', treasurer: false,
-      exemptRegular: false, birthday: { month: 2, day: 14, calendar: 'solar', public: true },
+      exemptRegular: false,
     },
     {
       id: 'M06', name: '멤버F', status: 'left', joined: '2026-01-05', left: '2026-10-31',
       role: '단장', email: 'member.f@example.com', treasurer: false,
-      exemptRegular: false, birthday: { month: 5, day: 30, calendar: 'solar', public: true },
+      exemptRegular: false,
     },
     {
       id: 'M07', name: '멤버G', status: 'active', joined: '2026-05-01', left: null,
       role: '고문', email: 'member.g@example.com', treasurer: false,
-      exemptRegular: true, birthday: { month: 11, day: 2, calendar: 'solar', public: true },
+      exemptRegular: true,
     },
     {
       id: 'M08', name: '멤버H', status: 'pending', joined: '2026-12-02', left: null,
       role: '보컬', email: 'member.h@example.com', treasurer: false,
-      exemptRegular: false, birthday: null,
+      exemptRegular: false,
+    },
+    {
+      id: 'M09', name: '멤버I', status: 'rejected', joined: '2026-11-28', left: null,
+      role: '보컬', email: 'member.i@example.com', treasurer: false,
+      exemptRegular: false, rejectedAt: '2026-11-29', rejectReason: '밴드 활동 이력 확인 필요',
     },
   ],
+
+  /** 가입 거절 이력(내부 보존) */
+  rejections: [
+    {
+      id: 'RJ001', memberId: 'M09', name: '멤버I', email: 'member.i@example.com',
+      rejectedAt: '2026-11-29', reason: '밴드 활동 이력 확인 필요', by: 'M01', source: 'manual',
+    },
+  ],
+
+  /** 총무 인수인계 이력 */
+  handovers: [],
 
   /** 특별회비(비정기 모임). 참석자만 청구한다. */
   events: [
