@@ -42,7 +42,7 @@ const T = {
   members: { name: '멤버', headers: ['멤버ID', '이름', '이메일', '구글SUB', '역할', '상태', '가입일', '탈퇴일', '정기회비면제', '메모', '거절일', '거절사유'] },
   events: { name: '모임', headers: ['ID', '이름', '날짜', '1인당', '참석자', '메모'] },
   payments: { name: '입금', headers: ['ID', '멤버ID', '구분', '모임ID', '입금일', '금액', '배분', '메모', '기록자', '기록시각'] },
-  expenses: { name: '지출', headers: ['ID', '날짜', '집행처', '메모', '합계', '영수증파일ID', '기록자', '기록시각', '출처', '세부필요'] },
+  expenses: { name: '지출', headers: ['ID', '날짜', '집행처', '메모', '합계', '영수증파일ID', '기록자', '기록시각', '출처', '세부필요', '배달비', '할인'] },
   items: { name: '지출항목', headers: ['지출ID', '순번', '종류', '부모순번', '이름', '단가', '수량'] },
   notices: { name: '공지', headers: ['ID', '제목', '내용', '고정', '악보', '계좌', '작성시각', '수정시각'] },
   rejections: { name: '거절이력', headers: ['ID', '멤버ID', '이름', '이메일', '거절일', '사유', '처리자'] },
@@ -54,7 +54,7 @@ const T = {
 };
 
 const ROLE = { TREASURER: '총무', MEMBER: '멤버' };
-const STATUS = { ACTIVE: '활동', LEFT: '탈퇴', PENDING: '대기', REJECTED: '거절', BLOCKED: '차단' };
+const STATUS = { ACTIVE: '활동', LEFT: '탈퇴', PENDING: '대기', REJECTED: '거절', BLOCKED: '차단', SYSTEM: '시스템' };
 
 /* ---------------------------------------------------------------- 유틸 */
 
@@ -250,7 +250,8 @@ function payments_() {
     let alloc = [];
     try { alloc = JSON.parse(String(r[6] || '[]')); } catch (e) { alloc = []; }
     return {
-      id: String(r[0]), memberId: String(r[1]), kind: String(r[2]) === '특별' ? 'special' : 'regular',
+      id: String(r[0]), memberId: String(r[1]),
+      kind: String(r[2]) === '특별' ? 'special' : ((String(r[2]) === '기타' || String(r[2]) === '기타수입') ? 'other' : 'regular'),
       eventId: String(r[3] || ''), paidAt: dateStr_(r[4]), amount: num_(r[5]),
       allocations: alloc, memo: String(r[7] || ''),
     };
@@ -272,7 +273,7 @@ function expenses_() {
     });
     return {
       id, date: dateStr_(r[1]), vendor: String(r[2] || ''), memo: String(r[3] || ''),
-      menus, deliveryFee: 0, discount: 0,
+      menus, deliveryFee: r[10] === '' || r[10] == null ? 0 : num_(r[10]), discount: r[11] === '' || r[11] == null ? 0 : num_(r[11]),
       receipt: r[5] ? { id: String(r[5]), width: null, height: null, bytes: null, capturedAt: null } : null,
       total: num_(r[4]),
       source: String(r[8] || 'manual'),
@@ -283,7 +284,7 @@ function expenses_() {
 function members_() {
   return rows_('members').map((r) => ({
     id: String(r[0]), name: String(r[1]), email: String(r[2] || ''),
-    role: String(r[4]), status: ({ [STATUS.ACTIVE]: 'active', [STATUS.LEFT]: 'left', [STATUS.PENDING]: 'pending', [STATUS.REJECTED]: 'rejected', [STATUS.BLOCKED]: 'blocked' })[String(r[5])] || 'active',
+    role: String(r[4]), status: ({ [STATUS.ACTIVE]: 'active', [STATUS.LEFT]: 'left', [STATUS.PENDING]: 'pending', [STATUS.REJECTED]: 'rejected', [STATUS.BLOCKED]: 'blocked', [STATUS.SYSTEM]: 'system' })[String(r[5])] || 'active',
     joined: dateStr_(r[6]), left: dateStr_(r[7]) || null,
     exemptRegular: String(r[8]) === '면제', treasurer: String(r[4]) === ROLE.TREASURER && String(r[5]) === STATUS.ACTIVE,
     rejectedAt: dateStr_(r[10]) || null, rejectReason: String(r[11] || ''),
@@ -342,16 +343,16 @@ function stateFor_(who) {
     meta: {
       band: '청바지밴드', year: Number(getSetting_('YEAR')) || new Date().getFullYear(),
       schemaVersion: 2, version: String(getSetting_('VERSION') || '1'),
-      storage: storage_(), dataMode: 'connected', buildVersion: 'v0.4.0',
+      storage: storage_(), dataMode: 'connected', buildVersion: 'v0.4.1',
     },
     settings: settingsPublic_(), members, events: events_(), payments: payments_(), expenses: expenses_(),
     notices: notices_(), rejections: who.isTreasurer ? rejections_() : [], handovers: who.isTreasurer ? handovers_() : [],
     bankAlerts: who.isTreasurer ? bankAlerts_() : [],
     viewer: { memberId: who.memberId, isTreasurer: who.isTreasurer, status: who.status },
   };
-  /* 개인 누계는 총무에게만 내려 보낸다(멤버 payload에 아예 담지 않는다). */
+  /* 개인 누계는 총무에게만 내려 보낸다(멤버 payload에 아예 담지 않는다). 기타수입 시스템 멤버는 제외. */
   if (who.isTreasurer) {
-    payload.memberTotals = members.map((m) => ({
+    payload.memberTotals = members.filter((m) => m.status !== 'system').map((m) => ({
       memberId: m.id, name: m.name,
       total: payload.payments.filter((p) => p.memberId === m.id).reduce((s, p) => s + num_(p.amount), 0),
     }));
@@ -386,16 +387,18 @@ function savePayment_(who, p) {
     if (!findMember_(p.memberId)) throw new Error('UNKNOWN_MEMBER');
     if (!/^\d{4}-\d{2}-\d{2}$/.test(String(p.paidAt))) throw new Error('INVALID_DATE');
     if (num_(p.amount) <= 0) throw new Error('INVALID_AMOUNT');
-    const kind = p.kind === 'special' ? '특별' : '정기';
+    const kind = p.kind === 'special' ? '특별' : (p.kind === 'other' ? '기타' : '정기');
     if (kind === '특별') {
       const ev = events_().find((e) => e.id === p.eventId);
       if (!ev) throw new Error('UNKNOWN_EVENT');
       if (ev.attendees.indexOf(p.memberId) < 0) throw new Error('NOT_ATTENDEE');
-    } else {
+    } else if (kind === '정기') {
       const sum = (p.allocations || []).reduce((s, a) => s + num_(a.amount), 0);
       if (sum !== num_(p.amount)) throw new Error('ALLOC_MISMATCH');
+    } else if ((p.allocations || []).length) {
+      throw new Error('OTHER_INCOME_NO_ALLOC'); /* 기타수입은 월 배분 없음 */
     }
-    const row = [id, p.memberId, kind, p.eventId || '', p.paidAt, num_(p.amount), JSON.stringify(p.allocations || []), p.memo || '', who.email, nowIso_()];
+    const row = [id, p.memberId, kind, p.eventId || '', p.paidAt, num_(p.amount), JSON.stringify(kind === '기타' ? [] : (p.allocations || [])), p.memo || '', who.email, nowIso_()];
     const sh = sheet_('payments');
     const values = sh.getDataRange().getValues();
     let hit = -1;
@@ -453,7 +456,7 @@ function saveExpense_(who, e) {
     let hit = -1;
     let receiptId = '';
     for (let i = 1; i < values.length; i++) if (String(values[i][0]) === id) { hit = i + 1; receiptId = String(values[i][5] || ''); }
-    const row = [id, e.date, e.vendor || '', e.memo || '', total, receiptId, who.email, nowIso_(), e.source || 'manual', e.needsDetails ? 'Y' : ''];
+    const row = [id, e.date, e.vendor || '', e.memo || '', total, receiptId, who.email, nowIso_(), e.source || 'manual', e.needsDetails ? 'Y' : '', num_(e.deliveryFee), num_(e.discount)];
     const sh2 = sheet_('expenses');
     if (hit > 0) sh2.getRange(hit, 1, 1, row.length).setValues([row]);
     else sh2.appendRow(row);
@@ -874,18 +877,18 @@ function restoreState_(who, state) {
   }
   return withLock_(() => {
     const oldMembers = rows_('members');
-    const statusKo = { active: STATUS.ACTIVE, left: STATUS.LEFT, pending: STATUS.PENDING, rejected: STATUS.REJECTED, blocked: STATUS.BLOCKED };
+    const statusKo = { active: STATUS.ACTIVE, left: STATUS.LEFT, pending: STATUS.PENDING, rejected: STATUS.REJECTED, blocked: STATUS.BLOCKED, system: STATUS.SYSTEM };
     const memberRows = state.members.map((m) => {
       const cur = oldMembers.find((r) => String(r[0]) === String(m.id) || (m.email && String(r[2]).toLowerCase() === String(m.email).toLowerCase())) || [];
       return [String(m.id), String(m.name || ''), String(m.email || cur[2] || ''), String(cur[3] || ''),
-        m.treasurer ? ROLE.TREASURER : ROLE.MEMBER, statusKo[m.status] || STATUS.ACTIVE,
+        m.treasurer ? ROLE.TREASURER : (m.status === 'system' ? '시스템' : ROLE.MEMBER), statusKo[m.status] || STATUS.ACTIVE,
         m.joined ? dateStr_(m.joined) : today_(), m.left ? dateStr_(m.left) : '', m.exemptRegular ? '면제' : '',
         m.note || '', m.rejectedAt ? dateStr_(m.rejectedAt) : '', m.rejectReason || ''];
     });
     const eventRows = (state.events || []).map((e) => [String(e.id), String(e.name || ''), dateStr_(e.date), num_(e.amount),
       (e.attendees || []).join(','), e.memo || '']);
-    const paymentRows = (state.payments || []).map((p) => [String(p.id), String(p.memberId), p.kind === 'special' ? '특별' : '정기',
-      String(p.eventId || ''), dateStr_(p.paidAt), num_(p.amount), JSON.stringify(p.allocations || []), p.memo || '', who.email, nowIso_()]);
+    const paymentRows = (state.payments || []).map((p) => [String(p.id), String(p.memberId), p.kind === 'special' ? '특별' : (p.kind === 'other' ? '기타' : '정기'),
+      String(p.eventId || ''), dateStr_(p.paidAt), num_(p.amount), JSON.stringify(p.kind === 'other' ? [] : (p.allocations || [])), p.memo || '', who.email, nowIso_()]);
     const itemRows = [];
     const expenseRows = (state.expenses || []).map((e) => {
       const id = String(e.id);
@@ -899,7 +902,7 @@ function restoreState_(who, state) {
       });
       return [id, dateStr_(e.date), String(e.vendor || ''), String(e.memo || ''), expenseTotal_(e),
         (e.receipt && e.receipt.id) ? String(e.receipt.id) : '', who.email, nowIso_(),
-        String(e.source || 'manual'), e.needsDetails ? 'Y' : ''];
+        String(e.source || 'manual'), e.needsDetails ? 'Y' : '', num_(e.deliveryFee), num_(e.discount)];
     });
     const noticeRows = (state.notices || []).map((n) => [String(n.id), String(n.title || ''), String(n.body || ''),
       n.pinned ? 'Y' : '', n.music ? 'Y' : '', n.account ? 'Y' : '', String(n.createdAt || nowIso_()), String(n.updatedAt || nowIso_())]);

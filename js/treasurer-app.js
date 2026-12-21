@@ -1,5 +1,5 @@
 /**
- * 블루포켓 v0.4.0 — 총무 1인 전용 화면.
+ * 블루포켓 v0.4.1 — 총무 1인 전용 화면.
  *
  * - 로그인 없이 바로 총무 대시보드로 들어간다(설정에서 기존 로그인·전체 메뉴 모드로 전환 가능).
  * - 악보함·멤버 승인·공지/알림 탭은 기본 숨김. 하단 메뉴는 홈·회비·지출·설정 4개.
@@ -392,7 +392,9 @@ async function applyParsedAlert(parsed) {
   if (res.payment) await serverWrite('payments.save', res.payment);
   if (res.expense) await serverWrite('expenses.save', serializeExpense(res.expense));
   await serverWrite('bankAlerts.save', res.alert);
-  if (res.status === 'matched-deposit') {
+  if (res.status === 'other-income') {
+    toast(`기타수입 ${money(res.alert.amount)}을 자동 반영했습니다`);
+  } else if (res.status === 'matched-deposit') {
     const m = store.memberById(res.alert.memberId);
     toast(`${m ? m.name : '멤버'} 님 입금 ${money(res.alert.amount)}을 회비에 반영했습니다`);
   } else if (res.status === 'unmatched-deposit') {
@@ -568,11 +570,13 @@ function renderHome() {
     ...store.payments().map((p) => ({
       kind: 'payment', date: p.paidAt, id: p.id,
       title: (store.memberById(p.memberId) || {}).name || '멤버',
-      sub: p.memo || '회비 입금', amount: p.amount, positive: true,
+      sub: p.memo || (p.kind === 'other' ? '기타수입' : '회비 입금'), amount: p.amount, positive: true,
+      editable: p.kind !== 'other',
     })),
     ...store.expenses().map((e) => ({
       kind: 'expense', date: e.date, id: e.id,
       title: e.vendor || '지출', sub: e.memo || '지출', amount: store.expenseTotal(e), positive: false,
+      editable: true,
     })),
   ].sort((a, b) => (String(b.date) + b.id).localeCompare(String(a.date) + a.id)).slice(0, 5);
 
@@ -615,15 +619,19 @@ function renderHome() {
     <section class="section">
       <div class="section-head"><h2>최근 입출금</h2><button type="button" class="link-btn" data-action="goto-tab" data-tab="expense">지출 전체</button></div>
       <div class="card">
-        ${recent.length ? recent.map((r) => `
-          <button type="button" class="row row-btn" data-action="${r.kind === 'expense' ? 'edit-expense' : 'edit-payment'}" data-id="${esc(r.id)}">
-            <span class="row-main">
+        ${recent.length ? recent.map((r) => {
+          const inner = `<span class="row-main">
               <span class="row-title">${esc(r.title)}</span>
               <span class="row-sub"><span>${fmtDate(r.date)}</span><span>${esc(r.sub)}</span></span>
             </span>
-            <span class="row-amount num ${r.positive ? 'pos' : 'neg'}">${r.positive ? '+' : '−'}${fmtWon(r.amount)}</span>
+            <span class="row-amount num ${r.positive ? 'pos' : 'neg'}">${r.positive ? '+' : '−'}${fmtWon(r.amount)}</span>`;
+          if (r.editable === false) return `<div class="row">${inner}</div>`;
+          return `
+          <button type="button" class="row row-btn" data-action="${r.kind === 'expense' ? 'edit-expense' : 'edit-payment'}" data-id="${esc(r.id)}">
+            ${inner}
             ${ic(I.chevR, 'row-chev')}
-          </button>`).join('') : '<div class="empty">기록이 없습니다.</div>'}
+          </button>`;
+        }).join('') : '<div class="empty">기록이 없습니다.</div>'}
       </div>
     </section>
   `;
@@ -669,14 +677,15 @@ function renderDues() {
       <div class="card">
         ${payments.length ? payments.map((p) => {
           const m = store.memberById(p.memberId);
+          const kindBadge = p.kind === 'special' ? '특별' : (p.kind === 'other' ? '기타수입' : '정기');
           return `<div class="row">
             <span class="row-main">
-              <span class="row-title">${esc(m ? m.name : p.memberId)} <span class="badge badge-muted">${p.kind === 'special' ? '특별' : '정기'}</span></span>
+              <span class="row-title">${esc(m ? m.name : p.memberId)} <span class="badge badge-muted">${kindBadge}</span></span>
               <span class="row-sub"><span>${fmtDate(p.paidAt)}</span>${p.memo ? `<span>${esc(p.memo)}</span>` : ''}</span>
             </span>
             <span class="row-amount pos num">+${fmtWon(p.amount)}</span>
             <span class="member-actions">
-              <button type="button" class="icon-btn icon-btn-sm" data-action="edit-payment" data-id="${esc(p.id)}" aria-label="수정">${ic(I.edit)}</button>
+              ${p.kind === 'other' ? '' : `<button type="button" class="icon-btn icon-btn-sm" data-action="edit-payment" data-id="${esc(p.id)}" aria-label="수정">${ic(I.edit)}</button>`}
             </span>
           </div>`;
         }).join('') : '<div class="empty">이 달 입금 기록이 없습니다.</div>'}
@@ -887,7 +896,7 @@ function renderSettings() {
       </div>
     </section>
 
-    <p class="version-foot">블루포켓 ${esc(store.state.meta.buildVersion || 'v0.4.0')} · 총무 1인 전용</p>
+    <p class="version-foot">블루포켓 ${esc(store.state.meta.buildVersion || 'v0.4.1')} · 총무 1인 전용</p>
   `;
 }
 
@@ -895,10 +904,12 @@ function renderBankPreview() {
   if (ui.bankPreviewError) return `<div class="callout danger">${ic(I.alert)}<div>${esc(ui.bankPreviewError)}</div></div>`;
   if (!ui.bankPreview) return '';
   const a = ui.bankPreview;
-  const m = a.type === 'deposit' ? matchMember(a.counterparty, store.members()) : null;
+  const isOther = a.type === 'deposit' && !!a.otherIncome;
+  const m = a.type === 'deposit' && !isOther ? matchMember(a.counterparty, store.members()) : null;
   const kind = a.type === 'deposit' ? '입금' : '출금';
   const target = a.type === 'deposit'
-    ? (m ? `<span class="badge badge-pos">${esc(m.name)} 회비 입금</span>` : '<span class="badge badge-warn">미확인 입금</span>')
+    ? (isOther ? '<span class="badge badge-pos">기타수입 자동 분류</span>'
+      : (m ? `<span class="badge badge-pos">${esc(m.name)} 회비 입금</span>` : '<span class="badge badge-warn">미확인 입금</span>'))
     : '<span class="badge badge-muted">지출 자동 등록</span>';
   const dup = store.bankAlerts().some((x) => x.key === a.key);
   return `<div class="bank-preview ${dup ? 'is-dup' : ''}">

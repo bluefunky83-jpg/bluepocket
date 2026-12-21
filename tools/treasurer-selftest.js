@@ -70,6 +70,38 @@ ok('store: 미확인 입금은 입금 기록을 만들지 않음', s.payments().
 const linked = s.linkBankAlert(res2.alert.key, 'M02');
 ok('store: 미확인 입금 멤버 연결', linked.alert.status === 'matched' && linked.alert.memberId === 'M02' && s.payments().length === 2, s.payments().length);
 
+/* 3-1. 기타수입(이자·결제 당첨금·캐시백) 자동 분류 */
+const interestText = '입출금통장 이자 → 입출금통장(8719)\n입금 5원\n잔액 200,005원\n26. 10. 24.';
+const interest = parseBankAlert(interestText, { now: new Date('2026-12-21T10:00:00+09:00') });
+ok('parser: 이자 입금 → otherIncome', interest && interest.type === 'deposit' && interest.otherIncome === true, interest);
+ok('parser: 이자 상대방', interest && interest.counterparty === '입출금통장 이자', interest && interest.counterparty);
+const prize = parseBankAlert('카드 결제 당첨금 → 입출금통장(8719)\n입금 6원\n잔액 200,011원\n2026-11-02');
+ok('parser: 카드 결제 당첨금 → otherIncome', prize && prize.otherIncome === true, prize);
+const cashback = parseBankAlert('캐시백 → 입출금통장(8719)\n입금 100원\n잔액 200,111원\n2026-11-28');
+ok('parser: 캐시백 → otherIncome', cashback && cashback.otherIncome === true, cashback);
+ok('parser: 일반 입금은 otherIncome 아님', dep && dep.otherIncome === false, dep && dep.otherIncome);
+const withdrawInterest = parseBankAlert('입출금통장(8719) → 이자정산\n출금 5원\n잔액 200,000원\n2026-10-24');
+ok('parser: 출금 알림은 기타수입 아님', withdrawInterest && withdrawInterest.otherIncome === false && withdrawInterest.type === 'withdraw', withdrawInterest);
+
+const so = newStore();
+const ro = so.applyBankAlert(interest);
+ok('store: 이자 입금 → other-income', ro.status === 'other-income', ro.status);
+ok('store: 기타수입 기록 생성(kind=other, M00)', ro.payment && ro.payment.kind === 'other' && ro.payment.amount === 5 && ro.payment.memberId === 'M00', ro.payment);
+ok('store: 기타수입 알림 matched·M00', ro.alert.status === 'matched' && ro.alert.memberId === 'M00', ro.alert);
+ok('store: 기타수입 메모에 원문 유지', /이자/.test(ro.payment.memo), ro.payment.memo);
+const m00 = so.memberById('M00');
+ok('store: M00 기타수입 시스템 멤버 자동 생성', !!m00 && m00.name === '기타수입' && m00.status === 'system' && m00.exemptRegular === true, m00);
+const ro2 = so.applyBankAlert(prize);
+ok('store: 당첨금도 기타수입', ro2.status === 'other-income' && so.payments().filter((p) => p.kind === 'other').length === 2 && so.payments().filter((p) => p.kind === 'other').reduce((s, p) => s + p.amount, 0) === 11);
+ok('store: 기타수입은 미확인 입금으로 남지 않음', so.bankAlerts().every((a) => a.status !== 'unmatched'), so.bankAlerts().map((a) => a.status));
+ok('store: 기타수입 중복 알림 무시', so.applyBankAlert(prize).status === 'duplicate' && so.payments().filter((p) => p.kind === 'other').length === 2);
+const ds = so.duesSummary('2026-11');
+ok('store: 월별 정기회비 대상에서 M00 제외', ds.rows.every((r) => r.member.id !== 'M00') && ds.target === 3, `target ${ds.target}`);
+ok('store: M00는 활동 멤버 수에서 제외', so.compute().activeCount === 3, so.compute().activeCount);
+ok('store: compute 수입에 기타수입 포함', so.compute().incomeTotal === 11, so.compute().incomeTotal);
+ok('store: memberTotals에 M00 없음', so.compute().memberTotals.every((t) => t.member.id !== 'M00'));
+ok('store: checks 위반 없음', so.checks().length === 0, so.checks());
+
 /* 4. 출금 자동 지출 */
 const res3 = s.applyBankAlert(wd);
 ok('store: 출금 → withdraw', res3.status === 'withdraw', res3.status);

@@ -11,7 +11,11 @@
  */
 
 import { SAMPLE_DATA, YEAR, REGULAR_DUES } from './data.sample.js';
-import { matchMember } from './bank-alert.js';
+import { matchMember, isOtherIncomeText } from './bank-alert.js';
+
+/** 기타수입(이자·결제 당첨금·캐시백 등) 전용 시스템 멤버 */
+export const OTHER_INCOME_MEMBER_ID = 'M00';
+export const OTHER_INCOME_MEMBER_NAME = '기타수입';
 
 const STORAGE_KEY = 'bluepocket.state.v2';
 const SETTINGS_KEY = 'bluepocket.settings';
@@ -187,9 +191,14 @@ export function createStore(options = {}) {
   function joinedYm(m) { return m.joined ? ym(m.joined) : '0000-00'; }
   function leftYm(m) { return m.left ? ym(m.left) : null; }
 
+  /** 시스템(기타수입) 멤버 여부: 정기회비·멤버 수 통계에서 제외한다. */
+  function isSystemMember(m) {
+    return !!m && (m.status === 'system' || m.id === OTHER_INCOME_MEMBER_ID || m.name === OTHER_INCOME_MEMBER_NAME);
+  }
+
   /** 정기회비 대상 여부: 활동/탈퇴, 가입월 이후, 탈퇴월까지, 면제 아님 */
   function isRegularTarget(m, period) {
-    if (!m || m.exemptRegular) return false;
+    if (!m || m.exemptRegular || isSystemMember(m)) return false;
     if (m.status !== 'active' && m.status !== 'left') return false;
     if (joinedYm(m) > period) return false;
     if (m.status === 'left') {
@@ -432,11 +441,17 @@ export function createStore(options = {}) {
   }
 
   function normalizePayment(input) {
-    const kind = input.kind === 'special' ? 'special' : 'regular';
+    const kind = input.kind === 'special' ? 'special' : (input.kind === 'other' ? 'other' : 'regular');
     if (!input.memberId || !memberById(input.memberId)) throw new Error('멤버를 선택하세요');
     if (!/^\d{4}-\d{2}-\d{2}$/.test(input.paidAt || '')) throw new Error('실제 입금일을 입력하세요');
     const amount = won(input.amount);
     if (amount <= 0) throw new Error('금액은 1원 이상이어야 합니다');
+    if (kind === 'other') {
+      return {
+        memberId: input.memberId, kind, paidAt: input.paidAt, amount,
+        allocations: [], memo: String(input.memo || ''),
+      };
+    }
     if (kind === 'special') {
       const ev = eventById(input.eventId);
       if (!ev) throw new Error('특별회비 모임을 선택하세요');
@@ -660,7 +675,29 @@ export function createStore(options = {}) {
       text: String(a.text || ''), status: String(a.status || 'new'),
       memberId: String(a.memberId || ''), recordId: String(a.recordId || ''),
       recordedAt: String(a.recordedAt || ''),
+      otherIncome: !!a.otherIncome,
     };
+  }
+
+  /** 입금 알림이 기타수입(이자·결제 당첨금·캐시백 등)인지 */
+  function isOtherIncomeDeposit(a) {
+    if (!a || a.type !== 'deposit') return false;
+    if (a.otherIncome === true) return true;
+    return isOtherIncomeText(`${a.counterparty || ''}\n${a.text || ''}`);
+  }
+
+  /** 기타수입 시스템 멤버가 없으면 만든다. 정기회비 대상·활동 멤버 수에서 빠진다. */
+  function ensureOtherIncomeMember() {
+    let m = memberById(OTHER_INCOME_MEMBER_ID)
+      || state.members.find((x) => x.name === OTHER_INCOME_MEMBER_NAME && isSystemMember(x));
+    if (m) return m;
+    m = {
+      id: OTHER_INCOME_MEMBER_ID, name: OTHER_INCOME_MEMBER_NAME, email: '', status: 'system',
+      joined: `${year()}-01-01`, left: null, role: '시스템', treasurer: false, exemptRegular: true,
+      note: '이자·당첨금·캐시백 등 기타수입 자동 분류(정기회비 대상 아님)',
+    };
+    state.members.push(m);
+    return m;
   }
 
   function upsertBankAlert(input) {
@@ -688,17 +725,27 @@ export function createStore(options = {}) {
     let payment = null;
     let expense = null;
     if (a.type === 'deposit') {
-      const memberId = a.memberId || (matchMember(a.counterparty, state.members) || {}).id || '';
-      const member = memberId ? memberById(memberId) : null;
-      if (member) {
+      if (isOtherIncomeDeposit(a)) {
+        /* 이자·결제 당첨금·캐시백 등은 미확인 입금이 아니라 기타수입으로 바로 반영한다. */
+        const other = ensureOtherIncomeMember();
         payment = addPayment({
-          memberId: member.id, kind: 'regular', paidAt: a.date, amount: a.amount,
-          allocations: previewAllocation(member.id, a.amount, a.date),
-          memo: `8719 알림 입금 · ${a.counterparty}`,
+          memberId: other.id, kind: 'other', paidAt: a.date, amount: a.amount,
+          allocations: [], memo: `8719 알림 · ${a.counterparty}`,
         });
-        a.status = 'matched'; a.memberId = member.id; a.recordId = payment.id;
+        a.status = 'matched'; a.memberId = other.id; a.recordId = payment.id;
       } else {
-        a.status = 'unmatched';
+        const memberId = a.memberId || (matchMember(a.counterparty, state.members) || {}).id || '';
+        const member = memberId ? memberById(memberId) : null;
+        if (member) {
+          payment = addPayment({
+            memberId: member.id, kind: 'regular', paidAt: a.date, amount: a.amount,
+            allocations: previewAllocation(member.id, a.amount, a.date),
+            memo: `8719 알림 입금 · ${a.counterparty}`,
+          });
+          a.status = 'matched'; a.memberId = member.id; a.recordId = payment.id;
+        } else {
+          a.status = 'unmatched';
+        }
       }
     } else {
       expense = addExpense({
@@ -712,8 +759,11 @@ export function createStore(options = {}) {
     a.recordedAt = new Date().toISOString();
     state.bankAlerts.push(a);
     persist();
+    const depositStatus = a.status === 'matched'
+      ? (payment && payment.kind === 'other' ? 'other-income' : 'matched-deposit')
+      : 'unmatched-deposit';
     return {
-      status: a.type === 'deposit' ? (a.status === 'matched' ? 'matched-deposit' : 'unmatched-deposit') : 'withdraw',
+      status: a.type === 'deposit' ? depositStatus : 'withdraw',
       alert: a, payment, expense,
     };
   }
@@ -1030,7 +1080,7 @@ export function createStore(options = {}) {
     get lastError() { return lastError; },
     setRole, currentMember, isTreasurer, canAccess, assertTreasurer,
     regularDues, year,
-    members, memberById, membersForPeriod, isRegularTarget, addMember, updateMember, leaveMember, approveMember,
+    members, memberById, membersForPeriod, isSystemMember, isRegularTarget, addMember, updateMember, leaveMember, approveMember,
     rejectMember, reapplyMember, rejections, duesMonthTotal, memberPaymentsForMonth,
     events, eventById, addEvent, updateEvent, removeEvent,
     payments, addPayment, updatePayment, removePayment, allocatedFor, allocationDates,

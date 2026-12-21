@@ -49,13 +49,14 @@ def server_state():
         "meta": {
             "band": "테스트밴드", "year": 2026, "schemaVersion": 2, "version": "1",
             "storage": {"sheetId": "TEST-SHEET", "receiptFolderId": "TEST-FOLDER", "ownerEmail": "test@example.com"},
-            "dataMode": "connected", "buildVersion": "v0.4.0",
+            "dataMode": "connected", "buildVersion": "v0.4.1",
         },
         "settings": {"regularDues": 20000, "account": {"bank": "", "number": "", "holder": ""}},
         "members": [
             {"id": "M01", "name": "김가상", "email": "", "role": "보컬", "status": "active", "joined": "2026-08-01", "left": None, "exemptRegular": False, "treasurer": True},
             {"id": "M02", "name": "박가상", "email": "", "role": "드럼", "status": "active", "joined": "2026-08-01", "left": None, "exemptRegular": False, "treasurer": False},
             {"id": "M03", "name": "이가상", "email": "", "role": "건반", "status": "active", "joined": "2026-08-01", "left": None, "exemptRegular": False, "treasurer": False},
+            {"id": "M00", "name": "기타수입", "email": "", "role": "시스템", "status": "system", "joined": "2026-08-01", "left": None, "exemptRegular": True, "treasurer": False},
         ],
         "events": [],
         "payments": [
@@ -198,13 +199,36 @@ def main():
             exp2 = page.evaluate(f"window.__bp.store.expenses().find(e => e.id === '{exp['id']}')")
             ok("지출 세부 입력 저장", exp2["memo"] == "테스트 용도" and exp2["needsDetails"] is False and exp2["receipt"] is not None, exp2)
 
+            # 기타수입(이자·결제 당첨금) 알림 → 자동 기타수입 분류
+            page.click(".tab[data-tab='settings']"); page.wait_for_timeout(250)
+            page.fill("#bank-alert-text", "입출금통장 이자 → 입출금통장(8719)\n입금 5원\n잔액 218,005원\n26. 10. 24."); page.wait_for_timeout(150)
+            ok("수동 알림 미리보기: 이자 → 기타수입 자동 분류", "기타수입 자동 분류" in page.inner_text("#bank-preview"), page.inner_text("#bank-preview"))
+            before_o = page.evaluate("window.__bp.store.payments().length")
+            page.click("[data-action='bank-apply-manual']"); page.wait_for_timeout(450)
+            after_o = page.evaluate("window.__bp.store.payments().length")
+            other_pay = page.evaluate("window.__bp.store.payments().slice(-1)[0]")
+            other_alert = page.evaluate("window.__bp.store.bankAlerts().slice(-1)[0]")
+            ok("이자 입금 → 기타수입(kind=other·M00) 자동 반영", after_o == before_o + 1 and other_pay["kind"] == "other" and other_pay["memberId"] == "M00" and other_pay["amount"] == 5, other_pay)
+            ok("기타수입 알림 matched·M00", other_alert["status"] == "matched" and other_alert["memberId"] == "M00" and len(page.evaluate("window.__bp.store.bankAlerts().filter(a => a.status === 'unmatched')")) == 0, other_alert)
+            ok("기타수입 반영 토스트", "기타수입 5원" in page.inner_text("#toast"), page.inner_text("#toast"))
+            dues_dec = page.evaluate("(() => { const d = window.__bp.store.duesSummary('2026-12'); return {target: d.target, rows: d.rows.map(r => r.member.id)}; })()")
+            ok("M00 기타수입은 월별 정기회비 대상에서 제외", dues_dec["target"] == 5 and "M00" not in dues_dec["rows"], dues_dec)
+            page.click(".tab[data-tab='dues']"); page.wait_for_timeout(300)
+            dues_txt = page.inner_text("#view")
+            ok("회비 탭 대상 인원에 기타수입 미포함", "대상 5명" in dues_txt and "기타수입" not in page.inner_text(".dues-list"), dues_txt[:120])
+            page.click("[data-action='month'][data-scope='dues'][data-dir='-1']"); page.wait_for_timeout(200)
+            page.click("[data-action='month'][data-scope='dues'][data-dir='-1']"); page.wait_for_timeout(250)
+            oct_txt = page.inner_text("#view")
+            ok("회비 탭 입금 기록에 기타수입 배지", "기타수입" in oct_txt and "8719 알림 · 입출금통장 이자" in oct_txt, oct_txt[:200])
+            shot(page, "02b-dues-other-income", full=True)
+
             # 백업 (JSON · CSV ZIP)
             page.click(".tab[data-tab='settings']"); page.wait_for_timeout(250)
             with page.expect_download() as d1:
                 page.click("[data-action='export-json']")
             jp = OUT / "backup.json"; d1.value.save_as(str(jp))
             jb = json.loads(jp.read_text(encoding="utf-8"))
-            ok("JSON 백업 내려받기", jb.get("kind") == "treasurer-backup" and len(jb["state"]["bankAlerts"]) == 3, list(jb.keys()))
+            ok("JSON 백업 내려받기", jb.get("kind") == "treasurer-backup" and len(jb["state"]["bankAlerts"]) == 4, list(jb.keys()))
             ok("JSON 백업에 비밀값 없음", "test-token" not in jp.read_text(encoding="utf-8") and "geminiApiKey" not in jp.read_text(encoding="utf-8"))
             with page.expect_download() as d2:
                 page.click("[data-action='export-csv']")
@@ -342,6 +366,17 @@ def main():
             pg.evaluate("window.onNativeAlerts()")
             pg.wait_for_timeout(600)
             ok("네이티브 대기열 drain → 추가 반영", pg.evaluate("window.__bp.store.bankAlerts().filter(a => a.counterparty === '박가상').length") >= 1)
+
+            # 네이티브 알림: 카드 결제 당첨금 → 기타수입(kind=other·M00) 저장 + 시트 쓰기
+            pg.evaluate("""() => window.onBankAlert({title:'입출금통장(8719)', text:'카드 결제 당첨금 → 입출금통장(8719)\\n입금 6원\\n잔액 300,006원\\n2026-11-02'})""")
+            pg.wait_for_timeout(700)
+            saved_other = [c for c in calls if c["action"] == "payments.save" and c["payload"].get("kind") == "other"]
+            saved_other_alert = [c for c in calls if c["action"] == "bankAlerts.save" and c["payload"].get("counterparty") == "카드 결제 당첨금"]
+            ok("네이티브 알림: 당첨금 → 기타수입 저장 + 시트 쓰기", len(saved_other) == 1 and len(saved_other_alert) == 1 and saved_other[0]["payload"].get("memberId") == "M00" and saved_other[0]["payload"].get("allocations") == [], saved_other[:1])
+            ok("기타수입 알림 matched·M00", bool(saved_other_alert) and saved_other_alert[0]["payload"].get("status") == "matched" and saved_other_alert[0]["payload"].get("memberId") == "M00", saved_other_alert[:1])
+            pg.click(".tab[data-tab='dues']"); pg.wait_for_timeout(300)
+            dues_connected = pg.evaluate("(() => { const d = window.__bp.store.duesSummary('2026-12'); return {target: d.target, rows: d.rows.map(r => r.member.id)}; })()")
+            ok("연결 모드: 시트의 M00 기타수입은 회비 대상 제외", dues_connected["target"] == 3 and "M00" not in dues_connected["rows"], dues_connected)
 
             # 영수증 OCR + 드라이브 업로드 (mock)
             pg.click(".tab[data-tab='expense']"); pg.wait_for_timeout(250)

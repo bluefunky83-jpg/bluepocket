@@ -10,7 +10,7 @@ export function makeBackupObject(state, computed, now = new Date()) {
     app: 'bluepocket',
     kind: 'treasurer-backup',
     schemaVersion: 3,
-    buildVersion: state?.meta?.buildVersion || 'v0.4.0',
+    buildVersion: state?.meta?.buildVersion || 'v0.4.1',
     exportedAt: now.toISOString(),
     totals: computed ? {
       income: computed.incomeTotal, expense: computed.expenseTotal,
@@ -61,7 +61,7 @@ export function buildCsvFiles(state) {
   const paymentsCsv = toCsv(
     ['입금ID', '날짜', '멤버ID', '이름', '구분', '금액', '배분', '메모'],
     (state.payments || []).slice().sort((a, b) => String(a.paidAt).localeCompare(String(b.paidAt)))
-      .map((p) => [p.id, p.paidAt, p.memberId, nameOf(p.memberId), p.kind === 'special' ? '특별' : '정기', p.amount, allocText(p), p.memo || ''])
+      .map((p) => [p.id, p.paidAt, p.memberId, nameOf(p.memberId), p.kind === 'special' ? '특별' : (p.kind === 'other' ? '기타수입' : '정기'), p.amount, allocText(p), p.memo || ''])
   );
   const expensesCsv = toCsv(
     ['지출ID', '날짜', '집행처', '메모', '합계', '품목', '영수증파일ID', '출처'],

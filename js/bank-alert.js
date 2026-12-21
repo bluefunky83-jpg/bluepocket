@@ -9,6 +9,16 @@
 
 export const BANK_ACCOUNT_LABEL = '입출금통장(8719)';
 
+/** 입금자 이름 대신 설명으로 오는 기타수입(이자·결제 당첨금·캐시백 등) 키워드 */
+export const OTHER_INCOME_KEYWORDS = ['이자', '당첨금', '캐시백', '리워드', '포인트 적립', '포인트적립'];
+
+/** 알림 원문에 기타수입 키워드가 들어 있는지 */
+export function isOtherIncomeText(text) {
+  const s = normalizeText(text);
+  if (!s) return false;
+  return OTHER_INCOME_KEYWORDS.some((k) => s.includes(k));
+}
+
 const ARROW_RE = /(?:→|->|⇒|➔|➡)/;
 const ARROW_GLOBAL = /(?:→|->|⇒|➔|➡)/g;
 
@@ -139,6 +149,7 @@ export function parseBankAlert(input, opts = {}) {
   const balance = balMatch ? toInt(balMatch[1]) : null;
   const date = extractAlertDate(text, opts);
 
+  const otherIncome = type === 'deposit' && isOtherIncomeText(text);
   const signature = `${date}|${type}|${counterparty.replace(/\s+/g, '')}|${amount}|${balance == null ? '' : balance}`;
   return {
     key: alertHash(signature),
@@ -149,6 +160,7 @@ export function parseBankAlert(input, opts = {}) {
     counterparty,
     text,
     account: BANK_ACCOUNT_LABEL,
+    otherIncome,
   };
 }
 
@@ -175,6 +187,6 @@ export function matchMember(counterparty, members) {
 /** 화면 표시용 한 줄 요약 */
 export function describeBankAlert(alert) {
   if (!alert) return '';
-  const kind = alert.type === 'deposit' ? '입금' : '출금';
+  const kind = alert.type === 'deposit' ? (alert.otherIncome ? '기타수입' : '입금') : '출금';
   return `${alert.date} ${kind} ${Number(alert.amount || 0).toLocaleString('ko-KR')}원 · ${alert.counterparty}`;
 }
