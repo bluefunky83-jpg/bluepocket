@@ -21,7 +21,7 @@ import { blockedCopy, annualRows, showWithdrawButton } from './view-model.js';
 
 const store = createStore();
 const CONN = bootConfig();
-const CONNECTED = isConnected(CONN);
+const CONNECTED = isConnected(CONN) && !!CONN.clientId;
 const auth = CONNECTED ? new GoogleAuth(CONN, { onChange: () => {} }) : null;
 const api = CONNECTED ? new ApiClient(CONN, auth, {
   onAuthRequired: () => { try { auth.signOut(); } catch (e) {} toast('로그인이 만료되었습니다. 다시 로그인해 주세요.', true); showGate(); },

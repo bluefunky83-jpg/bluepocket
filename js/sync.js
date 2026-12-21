@@ -8,7 +8,7 @@
  */
 
 export function mapServerState(data, prev) {
-  const base = prev ? JSON.parse(JSON.stringify(prev)) : { meta: {}, settings: {}, members: [], events: [], payments: [], expenses: [], notices: [], rejections: [], handovers: [] };
+  const base = prev ? JSON.parse(JSON.stringify(prev)) : { meta: {}, settings: {}, members: [], events: [], payments: [], expenses: [], notices: [], rejections: [], handovers: [], bankAlerts: [] };
   base.meta = Object.assign({}, base.meta, data.meta || {});
   base.settings = Object.assign({}, base.settings, data.settings || {});
   base.members = data.members || [];
@@ -18,6 +18,8 @@ export function mapServerState(data, prev) {
   base.notices = data.notices || [];
   base.rejections = data.rejections || [];
   base.handovers = data.handovers || [];
+  base.bankAlerts = data.bankAlerts || [];
+  if (data.viewer) base.viewer = data.viewer;
   return base;
 }
 
@@ -72,5 +74,8 @@ export function createSync({ store, api, onError = () => {}, onData = () => {} }
     memberRejected(id, reason) { return this.write('members.reject', { id, reason }); },
     memberLeft(id) { return this.write('members.leave', { id }); },
     receiptUploaded(expenseId, dataUrl, meta) { return this.write('receipts.upload', Object.assign({ expenseId, dataUrl }, meta)); },
+    bankAlertSaved(a) { return this.write('bankAlerts.save', a); },
+    bankAlertDeleted(key) { return this.write('bankAlerts.delete', { key }); },
+    backupSnapshot() { return this.write('backup.snapshot', {}); },
   };
 }

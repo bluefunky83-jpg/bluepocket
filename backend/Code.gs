@@ -21,6 +21,12 @@
 const CFG = (() => {
   const p = PropertiesService.getScriptProperties();
   return {
+    /* 총무 1인 전용 직접 호출: 스크립트 속성에 ACTIVE_SHEET_ID만 넣으면 시트 설정을 읽는다. */
+    ACTIVE_SHEET_ID: p.getProperty('ACTIVE_SHEET_ID') || p.getProperty('SHEET_ID') || '',
+    ACTIVE_RECEIPT_FOLDER_ID: p.getProperty('ACTIVE_RECEIPT_FOLDER_ID') || '',
+    TREASURER_TOKEN: p.getProperty('TREASURER_TOKEN') || '',
+    TREASURER_EMAIL: p.getProperty('TREASURER_EMAIL') || '',
+    YEAR: p.getProperty('YEAR') || '',
     CLIENT_ID: p.getProperty('CLIENT_ID') || '',
     ALLOWED_ORIGIN: p.getProperty('ALLOWED_ORIGIN') || '*',
     GAS_ACCOUNT_EMAIL: p.getProperty('GAS_ACCOUNT_EMAIL') || '',
@@ -36,7 +42,7 @@ const T = {
   members: { name: '멤버', headers: ['멤버ID', '이름', '이메일', '구글SUB', '역할', '상태', '가입일', '탈퇴일', '정기회비면제', '메모', '거절일', '거절사유'] },
   events: { name: '모임', headers: ['ID', '이름', '날짜', '1인당', '참석자', '메모'] },
   payments: { name: '입금', headers: ['ID', '멤버ID', '구분', '모임ID', '입금일', '금액', '배분', '메모', '기록자', '기록시각'] },
-  expenses: { name: '지출', headers: ['ID', '날짜', '집행처', '메모', '합계', '영수증파일ID', '기록자', '기록시각'] },
+  expenses: { name: '지출', headers: ['ID', '날짜', '집행처', '메모', '합계', '영수증파일ID', '기록자', '기록시각', '출처', '세부필요'] },
   items: { name: '지출항목', headers: ['지출ID', '순번', '종류', '부모순번', '이름', '단가', '수량'] },
   notices: { name: '공지', headers: ['ID', '제목', '내용', '고정', '악보', '계좌', '작성시각', '수정시각'] },
   rejections: { name: '거절이력', headers: ['ID', '멤버ID', '이름', '이메일', '거절일', '사유', '처리자'] },
@@ -44,6 +50,7 @@ const T = {
   audit: { name: '감사로그', headers: ['시각', '이메일', '동작', '대상', '내용'] },
   devices: { name: '기기', headers: ['기기토큰', '멤버ID', '등록일', '플랫폼', 'UA'] },
   handovers: { name: '인수인계', headers: ['ID', '시작시각', '진행자', '대상', '상태', '새시트ID', '새폴더ID', '검증', '완료시각'] },
+  bankAlerts: { name: '은행알림', headers: ['KEY', '유형', '날짜', '금액', '잔액', '상대방', '원문', '상태', '멤버ID', '기록ID', '기록시각'] },
 };
 
 const ROLE = { TREASURER: '총무', MEMBER: '멤버' };
@@ -62,10 +69,27 @@ function json_(obj) {
 
 function nowIso_() { return Utilities.formatDate(new Date(), 'Asia/Seoul', "yyyy-MM-dd'T'HH:mm:ss"); }
 function today_() { return Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyyy-MM-dd'); }
+function activeSs_() {
+  if (CFG.ACTIVE_SHEET_ID) return SpreadsheetApp.openById(CFG.ACTIVE_SHEET_ID);
+  const active = SpreadsheetApp.getActiveSpreadsheet();
+  if (active) return active;
+  throw new Error('NO_ACTIVE_SHEET');
+}
 function ss_() {
-  const id = getSetting_('ACTIVE_SHEET_ID');
-  if (!id) throw new Error('NO_ACTIVE_SHEET');
-  return SpreadsheetApp.openById(id);
+  const base = activeSs_();
+  try {
+    const sh = base.getSheetByName(T.settings.name);
+    if (sh && sh.getLastRow() >= 2) {
+      const vals = sh.getRange(1, 1, sh.getLastRow(), 2).getValues();
+      for (let i = 1; i < vals.length; i++) {
+        if (String(vals[i][0]) === 'ACTIVE_SHEET_ID') {
+          const pointer = String(vals[i][1] || '').trim();
+          if (pointer && pointer !== base.getId()) return SpreadsheetApp.openById(pointer);
+        }
+      }
+    }
+  } catch (e) { /* 설정을 읽지 못하면 처음 연 시트를 그대로 쓴다 */ }
+  return base;
 }
 function sheet_(key) {
   const def = T[key];
@@ -106,24 +130,33 @@ function num_(v) { return Math.round(Number(v) || 0); }
 
 /* ---------------------------------------------------------------- 초기 설정 */
 
-/** 최초 1회: 모든 시트와 설정을 만든다. 실행 계정이 첫 총무가 된다. */
+/** 최초 1회: 빠진 시트와 기본 설정을 채운다. 여러 번 실행해도 기존 값은 덮어쓰지 않는다. */
 function setup() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const ss = activeSs_();
   Object.keys(T).forEach((key) => {
     const def = T[key];
     let sh = ss.getSheetByName(def.name);
     if (!sh) sh = ss.insertSheet(def.name);
-    sh.getRange(1, 1, 1, def.headers.length).setValues([def.headers]).setFontWeight('bold');
+    const head = sh.getRange(1, 1, 1, def.headers.length).getValues()[0];
+    if (String(head[0] || '').trim() !== String(def.headers[0])) {
+      sh.getRange(1, 1, 1, def.headers.length).setValues([def.headers]).setFontWeight('bold');
+    }
     sh.setFrozenRows(1);
   });
   if (!getSetting_('ACTIVE_SHEET_ID')) setSetting_('ACTIVE_SHEET_ID', ss.getId());
+  if (CFG.ACTIVE_RECEIPT_FOLDER_ID && !getSetting_('ACTIVE_RECEIPT_FOLDER_ID')) setSetting_('ACTIVE_RECEIPT_FOLDER_ID', CFG.ACTIVE_RECEIPT_FOLDER_ID);
+  if (CFG.TREASURER_TOKEN && !getSetting_('TREASURER_TOKEN')) setSetting_('TREASURER_TOKEN', CFG.TREASURER_TOKEN);
+  if (CFG.TREASURER_EMAIL && !getSetting_('TREASURER_EMAIL')) setSetting_('TREASURER_EMAIL', CFG.TREASURER_EMAIL);
+  if (CFG.YEAR && !getSetting_('YEAR')) setSetting_('YEAR', CFG.YEAR);
+  if (!getSetting_('REGULAR_DUES')) setSetting_('REGULAR_DUES', '20000');
   const me = Session.getActiveUser().getEmail();
   if (me && !rows_('members').some((r) => String(r[2]).toLowerCase() === me.toLowerCase())) {
-    append_('members', ['M01', '총무', me, '', ROLE.TREASURER, STATUS.ACTIVE, today_(), '', '', '', '', '']);
+    const hasTreasurer = rows_('members').some((r) => String(r[4]) === ROLE.TREASURER && String(r[5]) === STATUS.ACTIVE);
+    if (!hasTreasurer) append_('members', ['M01', '총무', me, '', ROLE.TREASURER, STATUS.ACTIVE, today_(), '', '', '', '', '']);
   }
   const acc = PropertiesService.getScriptProperties();
-  if (!acc.getProperty('GAS_ACCOUNT_EMAIL')) acc.setProperty('GAS_ACCOUNT_EMAIL', me);
-  audit_(me, 'setup', '전체', '시트 구조 생성');
+  if (!acc.getProperty('GAS_ACCOUNT_EMAIL') && me) acc.setProperty('GAS_ACCOUNT_EMAIL', me);
+  audit_(me, 'setup', '전체', '시트 구조 확인');
   return 'ok';
 }
 
@@ -189,6 +222,27 @@ function auth_(idToken, needTreasurer) {
 /** 하위 호환: 기존 이름 */
 function auth(whoToken, needTreasurer) { return auth_(whoToken, needTreasurer); }
 
+/** 총무 1인 전용 직접 호출 키. 스크립트 속성 → 설정 시트 순서로 읽는다. */
+function treasurerToken_() {
+  return CFG.TREASURER_TOKEN || getSetting_('TREASURER_TOKEN') || '';
+}
+
+function authToken_(token) {
+  const expected = treasurerToken_();
+  if (!expected) throw new Error('NO_TREASURER_TOKEN');
+  if (String(token || '') !== String(expected)) throw new Error('FORBIDDEN_TOKEN');
+  const email = CFG.TREASURER_EMAIL || getSetting_('TREASURER_EMAIL')
+    || getSetting_('ACTIVE_OWNER_EMAIL') || '';
+  const members = rows_('members');
+  const treasurer = members.find((r) => String(r[4]) === ROLE.TREASURER && String(r[5]) === STATUS.ACTIVE) || null;
+  return {
+    email: email || (treasurer ? String(treasurer[2] || '') : ''),
+    sub: '', known: true, status: STATUS.ACTIVE, allowed: true, isTreasurer: true,
+    memberId: treasurer ? String(treasurer[0]) : 'TREASURER',
+    name: treasurer ? String(treasurer[1]) : '총무', role: ROLE.TREASURER, exemptRegular: false, mode: 'token',
+  };
+}
+
 /* ---------------------------------------------------------------- 읽기 */
 
 function payments_() {
@@ -221,6 +275,8 @@ function expenses_() {
       menus, deliveryFee: 0, discount: 0,
       receipt: r[5] ? { id: String(r[5]), width: null, height: null, bytes: null, capturedAt: null } : null,
       total: num_(r[4]),
+      source: String(r[8] || 'manual'),
+      needsDetails: String(r[9] || '') === 'Y',
     };
   });
 }
@@ -259,10 +315,25 @@ function handovers_() {
   }));
 }
 function settingsPublic_() {
-  return { regularDues: 20000, account: { bank: '신한은행', number: '110-123-456789', holder: '청바지밴드' } };
+  return {
+    regularDues: num_(getSetting_('REGULAR_DUES')) || 20000,
+    account: {
+      bank: getSetting_('ACCOUNT_BANK') || '',
+      number: getSetting_('ACCOUNT_NUMBER') || '',
+      holder: getSetting_('ACCOUNT_HOLDER') || '',
+    },
+  };
 }
 function storage_() {
-  return { sheetId: getSetting_('ACTIVE_SHEET_ID'), receiptFolderId: getSetting_('ACTIVE_RECEIPT_FOLDER_ID'), ownerEmail: getSetting_('ACTIVE_OWNER_EMAIL') };
+  return { sheetId: getSetting_('ACTIVE_SHEET_ID') || CFG.ACTIVE_SHEET_ID, receiptFolderId: getSetting_('ACTIVE_RECEIPT_FOLDER_ID') || CFG.ACTIVE_RECEIPT_FOLDER_ID, ownerEmail: getSetting_('ACTIVE_OWNER_EMAIL') || CFG.TREASURER_EMAIL };
+}
+function bankAlerts_() {
+  return rows_('bankAlerts').map((r) => ({
+    key: String(r[0]), type: String(r[1]) === 'withdraw' ? 'withdraw' : 'deposit',
+    date: dateStr_(r[2]), amount: num_(r[3]), balance: (r[4] === '' || r[4] == null) ? null : num_(r[4]),
+    counterparty: String(r[5] || ''), text: String(r[6] || ''), status: String(r[7] || 'new'),
+    memberId: String(r[8] || ''), recordId: String(r[9] || ''), recordedAt: String(r[10] || ''),
+  }));
 }
 
 function stateFor_(who) {
@@ -271,10 +342,11 @@ function stateFor_(who) {
     meta: {
       band: '청바지밴드', year: Number(getSetting_('YEAR')) || new Date().getFullYear(),
       schemaVersion: 2, version: String(getSetting_('VERSION') || '1'),
-      storage: storage_(), dataMode: 'connected', buildVersion: 'v0.3.0',
+      storage: storage_(), dataMode: 'connected', buildVersion: 'v0.4.0',
     },
     settings: settingsPublic_(), members, events: events_(), payments: payments_(), expenses: expenses_(),
     notices: notices_(), rejections: who.isTreasurer ? rejections_() : [], handovers: who.isTreasurer ? handovers_() : [],
+    bankAlerts: who.isTreasurer ? bankAlerts_() : [],
     viewer: { memberId: who.memberId, isTreasurer: who.isTreasurer, status: who.status },
   };
   /* 개인 누계는 총무에게만 내려 보낸다(멤버 payload에 아예 담지 않는다). */
@@ -381,7 +453,7 @@ function saveExpense_(who, e) {
     let hit = -1;
     let receiptId = '';
     for (let i = 1; i < values.length; i++) if (String(values[i][0]) === id) { hit = i + 1; receiptId = String(values[i][5] || ''); }
-    const row = [id, e.date, e.vendor || '', e.memo || '', total, receiptId, who.email, nowIso_()];
+    const row = [id, e.date, e.vendor || '', e.memo || '', total, receiptId, who.email, nowIso_(), e.source || 'manual', e.needsDetails ? 'Y' : ''];
     const sh2 = sheet_('expenses');
     if (hit > 0) sh2.getRange(hit, 1, 1, row.length).setValues([row]);
     else sh2.appendRow(row);
@@ -398,6 +470,42 @@ function saveExpense_(who, e) {
     bumpVersion_();
     audit_(who.email, hit > 0 ? 'expenses.update' : 'expenses.create', id, { total });
     return { id, total };
+  });
+}
+
+function saveBankAlert_(who, a) {
+  return withLock_(() => {
+    const key = String((a && a.key) || '');
+    if (!key) throw new Error('NO_KEY');
+    const type = a.type === 'withdraw' ? 'withdraw' : 'deposit';
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(a.date || ''))) throw new Error('INVALID_DATE');
+    if (num_(a.amount) <= 0) throw new Error('INVALID_AMOUNT');
+    const row = [key, type, a.date, num_(a.amount), a.balance == null ? '' : num_(a.balance),
+      a.counterparty || '', a.text || '', a.status || 'new', a.memberId || '', a.recordId || '', a.recordedAt || nowIso_()];
+    const sh = sheet_('bankAlerts');
+    const values = sh.getDataRange().getValues();
+    let hit = -1;
+    for (let i = 1; i < values.length; i++) if (String(values[i][0]) === key) hit = i + 1;
+    if (hit > 0) sh.getRange(hit, 1, 1, row.length).setValues([row]); else sh.appendRow(row);
+    bumpVersion_();
+    audit_(who.email, hit > 0 ? 'bankAlerts.update' : 'bankAlerts.create', key, { type: type, amount: row[3] });
+    return { key: key };
+  });
+}
+
+function deleteBankAlert_(who, key) {
+  return withLock_(() => {
+    const sh = sheet_('bankAlerts');
+    const values = sh.getDataRange().getValues();
+    for (let i = values.length - 1; i >= 1; i--) {
+      if (String(values[i][0]) === String(key)) {
+        sh.deleteRow(i + 1);
+        bumpVersion_();
+        audit_(who.email, 'bankAlerts.delete', key, '');
+        return { deleted: true };
+      }
+    }
+    throw new Error('NOT_FOUND');
   });
 }
 
@@ -497,14 +605,16 @@ function saveMember_(who, p) {
 
 function uploadReceipt_(who, payload) {
   return withLock_(() => {
-    const m = /^data:image\/jpeg;base64,(.+)$/.exec(payload.dataUrl || '');
+    const m = /^data:(image\/(?:jpeg|png|webp));base64,(.+)$/.exec(payload.dataUrl || '');
     if (!m) throw new Error('INVALID_IMAGE');
-    const bytes = Utilities.base64Decode(m[1]);
-    if (bytes.length > 400 * 1024) throw new Error('TOO_LARGE');
-    const folderId = getSetting_('ACTIVE_RECEIPT_FOLDER_ID');
+    const mime = m[1];
+    const ext = mime === 'image/png' ? '.png' : (mime === 'image/webp' ? '.webp' : '.jpg');
+    const bytes = Utilities.base64Decode(m[2]);
+    if (bytes.length > 1200 * 1024) throw new Error('TOO_LARGE');
+    const folderId = getSetting_('ACTIVE_RECEIPT_FOLDER_ID') || CFG.ACTIVE_RECEIPT_FOLDER_ID;
     if (!folderId) throw new Error('NO_RECEIPT_FOLDER');
     const folder = DriveApp.getFolderById(folderId);
-    const file = folder.createFile(Utilities.newBlob(bytes, 'image/jpeg', payload.expenseId + '_' + Date.now() + '.jpg'));
+    const file = folder.createFile(Utilities.newBlob(bytes, mime, String(payload.expenseId || 'receipt') + '_' + Date.now() + ext));
     /* 공유 권한은 만들지 않는다(비공개). 열람은 receipts.get으로만. */
     const sh = sheet_('expenses');
     const values = sh.getDataRange().getValues();
@@ -735,9 +845,82 @@ function sendNoticePush_(noticeId, title, body) {
 
 function backupSnapshot_(who) {
   return {
-    app: 'bluepocket', kind: 'full-snapshot', schemaVersion: 2, exportedAt: new Date().toISOString(),
+    app: 'bluepocket', kind: 'full-snapshot', schemaVersion: 3, exportedAt: new Date().toISOString(),
     state: stateFor_(who),
   };
+}
+
+function writeTab_(key, rows) {
+  const def = T[key];
+  const sh = sheet_(key);
+  const last = sh.getLastRow();
+  if (last >= 2) sh.getRange(2, 1, last - 1, Math.max(def.headers.length, sh.getLastColumn())).clearContent();
+  if (rows.length) sh.getRange(2, 1, rows.length, def.headers.length).setValues(rows);
+}
+
+function expenseTotal_(e) {
+  let total = 0;
+  (e.menus || []).forEach((m) => {
+    total += num_(m.unitPrice) * (Number(m.qty) || 0);
+    (m.options || []).forEach((o) => { total += num_(o.unitPrice) * (Number(o.qty) || 0); });
+  });
+  return total + num_(e.deliveryFee) - num_(e.discount);
+}
+
+/** JSON 백업을 이 시트에 복원한다. 설정·토큰·감사로그는 건드리지 않는다. */
+function restoreState_(who, state) {
+  if (!state || !Array.isArray(state.members) || !Array.isArray(state.payments) || !Array.isArray(state.expenses)) {
+    throw new Error('INVALID_BACKUP');
+  }
+  return withLock_(() => {
+    const oldMembers = rows_('members');
+    const statusKo = { active: STATUS.ACTIVE, left: STATUS.LEFT, pending: STATUS.PENDING, rejected: STATUS.REJECTED, blocked: STATUS.BLOCKED };
+    const memberRows = state.members.map((m) => {
+      const cur = oldMembers.find((r) => String(r[0]) === String(m.id) || (m.email && String(r[2]).toLowerCase() === String(m.email).toLowerCase())) || [];
+      return [String(m.id), String(m.name || ''), String(m.email || cur[2] || ''), String(cur[3] || ''),
+        m.treasurer ? ROLE.TREASURER : ROLE.MEMBER, statusKo[m.status] || STATUS.ACTIVE,
+        m.joined ? dateStr_(m.joined) : today_(), m.left ? dateStr_(m.left) : '', m.exemptRegular ? '면제' : '',
+        m.note || '', m.rejectedAt ? dateStr_(m.rejectedAt) : '', m.rejectReason || ''];
+    });
+    const eventRows = (state.events || []).map((e) => [String(e.id), String(e.name || ''), dateStr_(e.date), num_(e.amount),
+      (e.attendees || []).join(','), e.memo || '']);
+    const paymentRows = (state.payments || []).map((p) => [String(p.id), String(p.memberId), p.kind === 'special' ? '특별' : '정기',
+      String(p.eventId || ''), dateStr_(p.paidAt), num_(p.amount), JSON.stringify(p.allocations || []), p.memo || '', who.email, nowIso_()]);
+    const itemRows = [];
+    const expenseRows = (state.expenses || []).map((e) => {
+      const id = String(e.id);
+      let seq = 1;
+      (e.menus || []).forEach((m, mi) => {
+        itemRows.push([id, seq++, 'menu', '', String(m.name || ''), num_(m.unitPrice), Number(m.qty) || 0]);
+        (m.options || []).forEach((o) => {
+          if (!String(o.name || '').trim()) return;
+          itemRows.push([id, seq++, 'option', mi + 1, String(o.name || '').trim(), num_(o.unitPrice), Number(o.qty) || 0]);
+        });
+      });
+      return [id, dateStr_(e.date), String(e.vendor || ''), String(e.memo || ''), expenseTotal_(e),
+        (e.receipt && e.receipt.id) ? String(e.receipt.id) : '', who.email, nowIso_(),
+        String(e.source || 'manual'), e.needsDetails ? 'Y' : ''];
+    });
+    const noticeRows = (state.notices || []).map((n) => [String(n.id), String(n.title || ''), String(n.body || ''),
+      n.pinned ? 'Y' : '', n.music ? 'Y' : '', n.account ? 'Y' : '', String(n.createdAt || nowIso_()), String(n.updatedAt || nowIso_())]);
+    const rejectionRows = (state.rejections || []).map((r) => [String(r.id), String(r.memberId || ''), String(r.name || ''),
+      String(r.email || ''), dateStr_(r.rejectedAt), String(r.reason || ''), String(r.by || '')]);
+    const alertRows = (state.bankAlerts || []).map((a) => [String(a.key || ''), a.type === 'withdraw' ? 'withdraw' : 'deposit',
+      dateStr_(a.date), num_(a.amount), a.balance == null ? '' : num_(a.balance), String(a.counterparty || ''), String(a.text || ''),
+      String(a.status || 'new'), String(a.memberId || ''), String(a.recordId || ''), String(a.recordedAt || '')]);
+
+    writeTab_('members', memberRows);
+    writeTab_('events', eventRows);
+    writeTab_('payments', paymentRows);
+    writeTab_('expenses', expenseRows);
+    writeTab_('items', itemRows);
+    writeTab_('notices', noticeRows);
+    writeTab_('rejections', rejectionRows);
+    writeTab_('bankAlerts', alertRows);
+    const v = bumpVersion_();
+    audit_(who.email, 'backup.restore', '전체', { members: memberRows.length, payments: paymentRows.length, expenses: expenseRows.length });
+    return { restored: true, version: v, members: memberRows.length, payments: paymentRows.length, expenses: expenseRows.length };
+  });
 }
 
 /* ---------------------------------------------------------------- 라우터 */
@@ -749,10 +932,13 @@ function handle_(body) {
 
   if (action === 'ping') return ok({ app: 'bluepocket', time: nowIso_() });
 
-  const who = auth_(idToken, action.indexOf('payments.') === 0 || action.indexOf('expenses.') === 0
+  const needTreasurer = action.indexOf('payments.') === 0 || action.indexOf('expenses.') === 0
     || action.indexOf('events.') === 0 || action.indexOf('notices.') === 0
-    || action.indexOf('members.') === 0 || action === 'receipts.upload'
-    || action.indexOf('handover.') === 0 || action === 'notify.send');
+    || action.indexOf('members.') === 0 || action.indexOf('bankAlerts.') === 0
+    || action.indexOf('backup.') === 0
+    || action === 'receipts.upload' || action.indexOf('handover.') === 0 || action === 'notify.send';
+  const directToken = body && body.token ? String(body.token) : '';
+  const who = directToken ? authToken_(directToken) : auth_(idToken, needTreasurer);
 
   switch (action) {
     case 'me':
@@ -768,6 +954,8 @@ function handle_(body) {
     case 'payments.delete': return ok(deleteById_('payments', p.id, who, 'payments.delete'));
     case 'expenses.save': return ok(saveExpense_(who, p));
     case 'expenses.delete': return ok(deleteById_('expenses', p.id, who, 'expenses.delete'));
+    case 'bankAlerts.save': return ok(saveBankAlert_(who, p));
+    case 'bankAlerts.delete': return ok(deleteBankAlert_(who, p.key));
     case 'events.save': return ok(saveEvent_(who, p));
     case 'events.delete': return ok(deleteById_('events', p.id, who, 'events.delete'));
     case 'notices.save': return ok(saveNotice_(who, p));
@@ -794,6 +982,7 @@ function handle_(body) {
     case 'devices.register': return ok(registerDevice_(who, p));
     case 'devices.unregister': return ok(unregisterDevice_(p));
     case 'backup.snapshot': return ok(backupSnapshot_(who));
+    case 'backup.restore': return ok(restoreState_(who, p));
     case 'notify.send':
       if (!who.isTreasurer) throw new Error('FORBIDDEN_TREASURER');
       return ok(sendNoticePush_(p.noticeId, p.title, p.body));
@@ -814,6 +1003,7 @@ function doPost(e) {
       AUD_MISMATCH: 'TOKEN_AUD', ISS_MISMATCH: 'TOKEN_ISS', NO_SUB: 'TOKEN_SUB',
       FORBIDDEN_PENDING: 'FORBIDDEN_PENDING', FORBIDDEN_ROLE: 'FORBIDDEN_ROLE',
       FORBIDDEN_TREASURER: 'FORBIDDEN_TREASURER', FORBIDDEN_TREASURER_LEAVE: 'FORBIDDEN_TREASURER_LEAVE',
+      FORBIDDEN_TOKEN: 'FORBIDDEN_TOKEN', NO_TREASURER_TOKEN: 'NO_TREASURER_TOKEN', NO_KEY: 'NO_KEY',
       CONFLICT: 'CONFLICT', LOCK_TIMEOUT: 'LOCK_TIMEOUT',
     };
     audit_('', 'error', '', code.slice(0, 160));
@@ -831,7 +1021,9 @@ function doGet(e) {
 /* 검수·자동 점검용(스프레드시트를 건드리지 않는다) */
 function selfCheck() {
   const out = [];
-  out.push(['sheet', !!getSetting_('ACTIVE_SHEET_ID')]);
+  out.push(['sheet', !!(getSetting_('ACTIVE_SHEET_ID') || CFG.ACTIVE_SHEET_ID)]);
+  out.push(['token', !!treasurerToken_()]);
+  out.push(['receiptFolder', !!(getSetting_('ACTIVE_RECEIPT_FOLDER_ID') || CFG.ACTIVE_RECEIPT_FOLDER_ID)]);
   out.push(['clientId', !!CFG.CLIENT_ID]);
   out.push(['fcm', !!CFG.FCM_SA_JSON]);
   return out;

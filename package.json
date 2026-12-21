@@ -1,10 +1,10 @@
 {
   "name": "bluepocket",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
-  "description": "블루포켓 — 청바지밴드 회비·악보 PWA (2차 검수 빌드)",
+  "description": "블루포켓 — 청바지밴드 회비 장부 (총무 1인 전용 · 시트 동기화 · 8719 알림 · 영수증 OCR)",
   "scripts": {
-    "test": "node tools/test-suite.mjs"
+    "test": "python3 tools/run-treasurer-selftest.py"
   }
 }

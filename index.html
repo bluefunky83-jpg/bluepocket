@@ -64,7 +64,7 @@
           검수용 화면에서 역할을 골라 주세요.
         </p>
         <div class="role-list" id="role-list"></div>
-        <p class="gate-foot">블루포켓 <span id="gate-version">v0.3.0</span></p>
+        <p class="gate-foot">블루포켓 <span id="gate-version">v0.4.0</span></p>
       </div>
 
       <p class="gate-tiny">검수 빌드의 이름과 금액은 모두 가상 데이터입니다.</p>
@@ -163,8 +163,8 @@
 
   <div id="toast" class="toast" hidden></div>
 
-  <!-- 배포 설정(선택): 실제 연결 값은 비밀값이 아니며, 비어 있으면 검수 모드로 동작합니다. -->
+  <!-- 배포 설정(선택): 실제 주소·토큰·API 키는 저장소에 넣지 않고 앱 설정(localStorage)에서 입력합니다. -->
   <script>window.BLUEPOCKET_CONFIG = null;</script>
-  <script type="module" src="js/app.js"></script>
+  <script type="module" src="js/boot.js"></script>
 </body>
 </html>

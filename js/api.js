@@ -12,6 +12,11 @@ const CONFIG_KEY = 'bluepocket.connection.v1';
 
 export const DEFAULT_CONFIG = {
   appsScriptUrl: '',
+  /** 총무 1인 전용 직접 호출 키(Apps Script ScriptProperties/설정 시트의 TREASURER_TOKEN) */
+  treasurerToken: '',
+  /** 영수증 OCR용 Gemini API 키 — 이 기기 localStorage에만 저장한다. */
+  geminiApiKey: '',
+  geminiModel: 'gemini-2.5-flash',
   clientId: '',
   gasAccountEmail: '',
   firebase: { apiKey: '', authDomain: '', projectId: '', appId: '', messagingSenderId: '' },
@@ -38,7 +43,7 @@ export function mergeConfig(patch) {
 }
 
 export function isConnectedValues(cfg) {
-  return !!(cfg && cfg.appsScriptUrl && cfg.clientId);
+  return !!(cfg && cfg.appsScriptUrl && (cfg.clientId || cfg.treasurerToken));
 }
 
 export function setConfig(patch) {
@@ -67,6 +72,7 @@ export class ApiError extends Error {
     this.code = code || 'API';
     this.detail = detail || null;
     this.authRequired = /TOKEN|SESSION|AUTH|FORBIDDEN_ROLE/i.test(String(code || ''));
+    this.tokenRejected = /FORBIDDEN_TOKEN|NO_TREASURER_TOKEN/i.test(String(code || ''));
   }
 }
 
@@ -199,11 +205,12 @@ export class ApiClient {
     const url = this.config.appsScriptUrl;
     if (!url) throw new ApiError('서버 주소가 설정되지 않았습니다', 'NO_CONFIG');
     const idToken = this.auth?.idToken || '';
+    const token = this.config.treasurerToken || '';
     const res = await this.fetchImpl(url, {
       method: 'POST',
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
       redirect: 'follow',
-      body: JSON.stringify({ action, idToken, payload }),
+      body: JSON.stringify({ action, idToken, token, payload }),
     });
     return this.parse(await res.text());
   }

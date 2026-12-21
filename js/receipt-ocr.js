@@ -1,0 +1,119 @@
+/**
+ * 영수증 사진에서 가게명·품목 요약·총액·결제일을 읽는 Gemini REST 호출.
+ * API 키는 앱 설정(localStorage)에만 있고, 요청은 사용자의 브라우저에서 Google로 바로 나간다.
+ * 이 파일은 키·실제 영수증 내용을 담지 않는다.
+ */
+
+export const DEFAULT_OCR_MODELS = ['gemini-2.5-flash', 'gemini-2.0-flash'];
+
+const PROMPT = [
+  '이미지에 있는 한국 영수증을 읽고 아래 JSON만 출력하세요. 설명 문장이나 코드 블록은 쓰지 마세요.',
+  '{"vendor":"가게명(없으면 빈 문자열)","itemsSummary":"주요 품목을 짧게 쉼표로 요약(3~6개, 없으면 빈 문자열)","total":숫자만(원 단위 정수, 없으면 0),"date":"YYYY-MM-DD(없으면 빈 문자열)"}',
+  '금액은 합계/결제금액/받을금액을 우선하고, 할인·부가세를 합계에 중복 반영하지 마세요.',
+].join('\n');
+
+function stripFences(raw) {
+  return String(raw || '').trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+}
+
+function normalizeDate(v) {
+  const s = String(v || '').trim();
+  let m = s.match(/(20\d{2})\s*[-./]\s*(\d{1,2})\s*[-./]\s*(\d{1,2})/);
+  if (!m) m = s.match(/(20\d{2})\s*년\s*(\d{1,2})\s*월\s*(\d{1,2})\s*일/);
+  if (!m) {
+    m = s.match(/(?<!\d)(\d{2})\s*[-./]\s*(\d{1,2})\s*[-./]\s*(\d{1,2})/);
+    if (m) return `${2000 + Number(m[1])}-${String(m[2]).padStart(2, '0')}-${String(m[3]).padStart(2, '0')}`;
+    return '';
+  }
+  const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+  if (mo < 1 || mo > 12 || d < 1 || d > 31) return '';
+  return `${y}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+}
+
+export function parseReceiptJson(raw) {
+  const s = stripFences(raw);
+  let obj = null;
+  try { obj = JSON.parse(s); } catch (e) {
+    const start = s.indexOf('{');
+    const end = s.lastIndexOf('}');
+    if (start >= 0 && end > start) {
+      try { obj = JSON.parse(s.slice(start, end + 1)); } catch (e2) { obj = null; }
+    }
+  }
+  if (!obj || typeof obj !== 'object') throw new Error('영수증 응답을 해석하지 못했습니다');
+  const totalRaw = obj.total;
+  const total = Math.round(Number(String(totalRaw == null ? 0 : totalRaw).replace(/[^0-9.-]/g, '')) || 0);
+  return {
+    vendor: String(obj.vendor || '').trim(),
+    itemsSummary: String(obj.itemsSummary || obj.items || '').trim(),
+    total: total > 0 ? total : 0,
+    date: normalizeDate(obj.date),
+  };
+}
+
+function dataUrlParts(dataUrl) {
+  const m = /^data:([^;]+);base64,(.+)$/.exec(String(dataUrl || ''));
+  if (!m) throw new Error('영수증 이미지 형식이 올바르지 않습니다');
+  return { mime: m[1], base64: m[2] };
+}
+
+function friendlyError(status, body) {
+  if (status === 400 || status === 401 || status === 403) return 'Gemini API 키를 확인해 주세요';
+  if (status === 429) return 'Gemini API 사용 한도에 걸렸습니다. 잠시 뒤 다시 시도해 주세요';
+  if (status === 404) return '선택한 Gemini 모델을 사용할 수 없습니다';
+  const detail = String(body || '').slice(0, 120);
+  return detail ? `Gemini 호출에 실패했습니다 (${status})` : `Gemini 호출에 실패했습니다 (${status})`;
+}
+
+/**
+ * @param {{apiKey:string, dataUrl:string, model?:string, models?:string[], fetchImpl?:Function}} opts
+ */
+export async function extractReceiptWithGemini(opts = {}) {
+  const apiKey = String(opts.apiKey || '').trim();
+  if (!apiKey) throw new Error('설정에서 Gemini API 키를 먼저 입력해 주세요');
+  const { mime, base64 } = dataUrlParts(opts.dataUrl);
+  const fetchImpl = opts.fetchImpl || fetch;
+  const models = opts.models || (opts.model ? [opts.model] : DEFAULT_OCR_MODELS);
+  const unique = Array.from(new Set(models.filter(Boolean)));
+  let lastErr = null;
+
+  for (const model of unique) {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const body = {
+      contents: [{
+        role: 'user',
+        parts: [{ text: PROMPT }, { inline_data: { mime_type: mime, data: base64 } }],
+      }],
+      generationConfig: { temperature: 0.1, responseMimeType: 'application/json' },
+    };
+    let res;
+    try {
+      res = await fetchImpl(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+    } catch (e) {
+      throw new Error('Gemini 서버에 연결하지 못했습니다. 인터넷 연결을 확인해 주세요');
+    }
+    const text = await res.text().catch(() => '');
+    if (!res.ok) {
+      lastErr = new Error(friendlyError(res.status, text));
+      lastErr.status = res.status;
+      // 모델이 없거나 그 모델에서 한도에 걸린 경우에만 다음 모델을 시도한다.
+      if (res.status === 404 || res.status === 429 || res.status === 400) continue;
+      throw lastErr;
+    }
+    let payload;
+    try { payload = JSON.parse(text); } catch (e) { throw new Error('Gemini 응답을 읽지 못했습니다'); }
+    const answer = (payload.candidates && payload.candidates[0] && payload.candidates[0].content
+      && payload.candidates[0].content.parts || []).map((p) => p.text || '').join('\n');
+    if (!answer.trim()) throw new Error('영수증에서 글자를 찾지 못했습니다. 사진을 다시 찍어 주세요');
+    const parsed = parseReceiptJson(answer);
+    return Object.assign(parsed, { model, raw: answer });
+  }
+  throw lastErr || new Error('Gemini 호출에 실패했습니다');
+}

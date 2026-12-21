@@ -11,6 +11,7 @@
  */
 
 import { SAMPLE_DATA, YEAR, REGULAR_DUES } from './data.sample.js';
+import { matchMember } from './bank-alert.js';
 
 const STORAGE_KEY = 'bluepocket.state.v2';
 const SETTINGS_KEY = 'bluepocket.settings';
@@ -58,7 +59,16 @@ export function kstDateStr(now = new Date()) {
   return `${t.y}-${pad2(t.m)}-${pad2(t.d)}`;
 }
 
-export function emptyState() { return clone(SAMPLE_DATA); }
+function withStateShape(s) {
+  if (!Array.isArray(s.bankAlerts)) s.bankAlerts = [];
+  if (!Array.isArray(s.events)) s.events = [];
+  if (!Array.isArray(s.notices)) s.notices = [];
+  if (!Array.isArray(s.rejections)) s.rejections = [];
+  if (!Array.isArray(s.handovers)) s.handovers = [];
+  return s;
+}
+
+export function emptyState() { return withStateShape(clone(SAMPLE_DATA)); }
 
 export function createStore(options = {}) {
   const storage = options.storage || (typeof localStorage !== 'undefined' ? localStorage : memoryStorage());
@@ -71,10 +81,10 @@ export function createStore(options = {}) {
       const raw = storage.getItem(STORAGE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
-        if (parsed && Array.isArray(parsed.members) && Array.isArray(parsed.payments) && Array.isArray(parsed.expenses)) return parsed;
+        if (parsed && Array.isArray(parsed.members) && Array.isArray(parsed.payments) && Array.isArray(parsed.expenses)) return withStateShape(parsed);
       }
     } catch (e) { /* 손상된 저장값은 샘플로 되돌린다 */ }
-    return seed();
+    return withStateShape(seed());
   }
 
   /** 저장. 실패하면 PERSIST 오류를 던져 화면이 반드시 알 수 있게 한다. */
@@ -103,6 +113,10 @@ export function createStore(options = {}) {
     musicRefreshAt: {},
     /** 멤버별 알림 권한 안내를 본 시각 */
     pushAskedAt: {},
+    /** 총무 1인 전용 모드(기본). 끄면 기존 로그인·전체 메뉴 모드로 돌아간다. */
+    treasurerOnly: true,
+    /** 숨긴 메뉴(악보함·멤버 승인·공지/알림)를 레거시 화면으로 다시 켤지 여부 */
+    showHiddenMenus: false,
   });
   const settings = {
     get() {
@@ -127,7 +141,11 @@ export function createStore(options = {}) {
   };
 
   /* ---------------- session ---------------- */
-  let session = { role: 'treasurer', memberId: ROLES.treasurer.memberId };
+  function defaultTreasurerId() {
+    const t = (state.members || []).find((m) => m && m.treasurer);
+    return t ? t.id : ROLES.treasurer.memberId;
+  }
+  let session = { role: 'treasurer', memberId: defaultTreasurerId() };
   function setRole(role, memberId) {
     if (!ROLES[role]) role = 'member';
     const treasId = (state.members.find((m) => m.treasurer) || {}).id;
@@ -586,6 +604,8 @@ export function createStore(options = {}) {
       memo: String(input.memo || ''),
       menus, deliveryFee, discount,
       receipt: input.receipt || null,
+      source: String(input.source || 'manual'),
+      needsDetails: !!input.needsDetails,
     };
   }
 
@@ -602,7 +622,12 @@ export function createStore(options = {}) {
     const idx = state.expenses.findIndex((e) => e.id === id);
     if (idx < 0) throw new Error('지출 기록을 찾을 수 없습니다');
     const prev = state.expenses[idx];
-    state.expenses[idx] = Object.assign({ id }, normalizeExpense(input), { receipt: input.receipt === undefined ? prev.receipt : input.receipt });
+    const merged = Object.assign({}, prev, input, {
+      receipt: input.receipt === undefined ? prev.receipt : input.receipt,
+      source: input.source === undefined ? (prev.source || 'manual') : input.source,
+      needsDetails: input.needsDetails === undefined ? !!prev.needsDetails : !!input.needsDetails,
+    });
+    state.expenses[idx] = Object.assign({ id }, normalizeExpense(merged));
     persist();
     return state.expenses[idx];
   }
@@ -614,6 +639,120 @@ export function createStore(options = {}) {
     e.receipt = receipt;
     persist();
     return e;
+  }
+
+  /* ---------------- 8719 은행 알림 ---------------- */
+  function bankAlerts() { return (state.bankAlerts || []).slice(); }
+
+  function normalizeBankAlert(input) {
+    const a = input || {};
+    const type = a.type === 'withdraw' ? 'withdraw' : (a.type === 'deposit' ? 'deposit' : '');
+    if (!type) throw new Error('알림 유형을 읽지 못했습니다');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(a.date || ''))) throw new Error('알림 날짜를 읽지 못했습니다');
+    const amount = won(a.amount);
+    if (amount <= 0) throw new Error('알림 금액을 읽지 못했습니다');
+    const key = String(a.key || '');
+    if (!key) throw new Error('알림 중복 키가 없습니다');
+    return {
+      key, type, date: a.date, amount,
+      balance: a.balance == null || a.balance === '' ? null : won(a.balance),
+      counterparty: String(a.counterparty || '').trim() || '미기재',
+      text: String(a.text || ''), status: String(a.status || 'new'),
+      memberId: String(a.memberId || ''), recordId: String(a.recordId || ''),
+      recordedAt: String(a.recordedAt || ''),
+    };
+  }
+
+  function upsertBankAlert(input) {
+    assertTreasurer('은행 알림 저장');
+    const a = normalizeBankAlert(input);
+    if (!a.recordedAt) a.recordedAt = new Date().toISOString();
+    const idx = state.bankAlerts.findIndex((x) => x.key === a.key);
+    if (idx >= 0) state.bankAlerts[idx] = a; else state.bankAlerts.push(a);
+    persist();
+    return a;
+  }
+
+  /**
+   * 파싱한 알림을 장부에 반영한다.
+   *  - 같은 키가 이미 있으면 duplicate로 끝낸다(원장·잔액 다시 계산 안 함).
+   *  - 입금 + 멤버 이름 일치 → 회비 입금 기록, 불일치 → 미확인 입금.
+   *  - 출금 → 지출 기록(영수증/용도 미입력 표시).
+   */
+  function applyBankAlert(parsed) {
+    assertTreasurer('은행 알림 반영');
+    const a = normalizeBankAlert(parsed);
+    const existing = state.bankAlerts.find((x) => x.key === a.key);
+    if (existing) return { status: 'duplicate', alert: existing };
+
+    let payment = null;
+    let expense = null;
+    if (a.type === 'deposit') {
+      const memberId = a.memberId || (matchMember(a.counterparty, state.members) || {}).id || '';
+      const member = memberId ? memberById(memberId) : null;
+      if (member) {
+        payment = addPayment({
+          memberId: member.id, kind: 'regular', paidAt: a.date, amount: a.amount,
+          allocations: previewAllocation(member.id, a.amount, a.date),
+          memo: `8719 알림 입금 · ${a.counterparty}`,
+        });
+        a.status = 'matched'; a.memberId = member.id; a.recordId = payment.id;
+      } else {
+        a.status = 'unmatched';
+      }
+    } else {
+      expense = addExpense({
+        date: a.date, vendor: a.counterparty,
+        memo: '8719 자동 등록 · 용도 미입력',
+        menus: [{ name: '8719 출금', qty: 1, unitPrice: a.amount, options: [] }],
+        deliveryFee: 0, discount: 0, source: 'bank-alert', needsDetails: true,
+      });
+      a.status = 'recorded'; a.recordId = expense.id;
+    }
+    a.recordedAt = new Date().toISOString();
+    state.bankAlerts.push(a);
+    persist();
+    return {
+      status: a.type === 'deposit' ? (a.status === 'matched' ? 'matched-deposit' : 'unmatched-deposit') : 'withdraw',
+      alert: a, payment, expense,
+    };
+  }
+
+  /** 미확인 입금에 총무가 멤버를 지정해 회비 입금으로 연결한다. */
+  function linkBankAlert(key, memberId) {
+    assertTreasurer('미확인 입금 연결');
+    const a = state.bankAlerts.find((x) => x.key === key);
+    if (!a) throw new Error('알림을 찾을 수 없습니다');
+    if (a.type !== 'deposit' || a.status !== 'unmatched') throw new Error('미확인 입금만 연결할 수 있습니다');
+    const member = memberById(memberId);
+    if (!member) throw new Error('멤버를 선택하세요');
+    const payment = addPayment({
+      memberId: member.id, kind: 'regular', paidAt: a.date, amount: a.amount,
+      allocations: previewAllocation(member.id, a.amount, a.date),
+      memo: `8719 알림 입금 · ${a.counterparty}`,
+    });
+    a.status = 'matched'; a.memberId = member.id; a.recordId = payment.id;
+    a.recordedAt = new Date().toISOString();
+    persist();
+    return { alert: a, payment };
+  }
+
+  function ignoreBankAlert(key) {
+    assertTreasurer('알림 무시');
+    const a = state.bankAlerts.find((x) => x.key === key);
+    if (!a) throw new Error('알림을 찾을 수 없습니다');
+    a.status = 'ignored';
+    a.recordedAt = new Date().toISOString();
+    persist();
+    return a;
+  }
+
+  function removeBankAlert(key) {
+    assertTreasurer('알림 삭제');
+    const idx = state.bankAlerts.findIndex((x) => x.key === key);
+    if (idx < 0) throw new Error('알림을 찾을 수 없습니다');
+    state.bankAlerts.splice(idx, 1);
+    persist();
   }
 
   function removeExpense(id) {
@@ -868,7 +1007,7 @@ export function createStore(options = {}) {
       throw new Error('복원할 데이터 형식이 올바르지 않습니다');
     }
     const backup = state;
-    state = clone(nextState);
+    state = withStateShape(clone(nextState));
     try {
       persist();
     } catch (e) {
@@ -879,7 +1018,7 @@ export function createStore(options = {}) {
   }
 
   function reset() {
-    state = seed();
+    state = withStateShape(seed());
     persist();
     return state;
   }
@@ -898,6 +1037,7 @@ export function createStore(options = {}) {
     previewAllocation, duesForMember, duesSummary, memberDuesMonths, memberDuesSummary,
     specialStatus, memberSpecialStatuses, memberHistory,
     expenses, addExpense, updateExpense, removeExpense, attachReceipt, expenseTotal: expenseTotalOf, menuTotal,
+    bankAlerts, upsertBankAlert, applyBankAlert, linkBankAlert, ignoreBankAlert, removeBankAlert,
     notices, noticeById, addNotice, updateNotice, toggleNoticePin, removeNotice,
     compute, musicNoticeFor, checks, snapshot, switchStorage, reset, persist, getLastError, replaceState,
   };
