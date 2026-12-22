@@ -229,6 +229,29 @@ function receiptStateAll_() {
 function setReceiptState_(all) {
   setSetting_('RECEIPT_STATE', JSON.stringify(all || {}));
 }
+/* v0.4.11 2차 보완: 영수증 교체 때 옛 파일 정리가 실패한 항목을 후속 업로드와 무관하게 누적 보존한다.
+   (이전 형식의 cleanupFailed + replacedFileId도 같은 대기 목록으로 읽는다.) */
+function receiptCleanupList_(st) {
+  var out = [];
+  var add = function (id) { var s = String(id || ''); if (s && out.indexOf(s) < 0) out.push(s); };
+  if (st && Array.isArray(st.pendingCleanup)) {
+    /* 새 형식: pendingCleanup이 정본. replacedFileId는 호환용일 뿐이므로 중복으로 더하지 않는다. */
+    st.pendingCleanup.forEach(add);
+  } else if (st && st.cleanupFailed && st.replacedFileId && String(st.replacedFileId) !== String(st.fileId)) {
+    add(st.replacedFileId);
+  }
+  return out;
+}
+/* 구 영수증 파일 하나를 휴지통으로 보낸다. 결과: 'trashed' | 'gone' | 'failed' */
+function trashObsoleteFile_(fid) {
+  var f;
+  try { f = DriveApp.getFileById(fid); } catch (e) { return 'gone'; }
+  try {
+    if (!f || f.isTrashed()) return 'gone';
+    f.setTrashed(true);
+    return 'trashed';
+  } catch (e2) { return 'failed'; }
+}
 /* 지출 구분(수입 구분과 별개). 빈 값은 미분류 기존 기록으로 보존한다. */
 const EXPENSE_CATEGORY = { regular: '정기', irregular: '비정기', general: '일반지출' };
 const EXPENSE_CATEGORY_ALIASES = { '정기모임': 'regular', '비정기모임': 'irregular', '일반': 'general' };
@@ -1111,35 +1134,46 @@ function uploadReceipt_(who, payload) {
     };
     const stateAll = receiptStateAll_();
     const st = stateAll[expenseId] || null;
+    /* v0.4.11 2차 보완: 수동 재시도가 증명된 전임 작업(A)의 커밋만 조회(reconcile)한다.
+       현재 RECEIPT_STATE.opId와 시트의 활성 영수증 참조가 모두 그 작업의 파일일 때만 커밋이 증명된다.
+       다른 기기가 다른 작업으로 교체한 경우에는 거절해 덮어쓰지 않는다. */
+    if (payload && payload.reconcile) {
+      if (!opId) throw new Error('RECEIPT_PREDECESSOR_NOT_FOUND');
+      if (!st || String(st.opId || '') !== opId || !st.fileId) throw new Error('RECEIPT_PREDECESSOR_NOT_FOUND');
+      if (String(st.fileId) !== String(existingId || '')) throw new Error('RECEIPT_PREDECESSOR_NOT_FOUND');
+      if (!fileAlive_(st.fileId)) throw new Error('RECEIPT_PREDECESSOR_NOT_FOUND');
+      const pend = receiptCleanupList_(st);
+      return {
+        fileId: String(st.fileId), opId: opId, reused: true,
+        replacedFileId: st.replacedFileId && String(st.replacedFileId) !== String(st.fileId) ? String(st.replacedFileId) : '',
+        cleanupFailed: pend.length > 0, pendingCleanup: pend,
+      };
+    }
     /* v0.4.11 보완: 같은 영수증 작업(receiptOpId) 재시도는 이미 만든 파일을 그대로 돌려준다(응답 유실·중복 방지).
-       앞선 교체에서 옛 파일 정리(cleanupFailed)만 남았다면 새로 업로드하지 않고 구 파일 정리만 재시도한다. */
+       앞선 교체에서 옛 파일 정리(cleanupFailed)가 남았다면 새로 업로드하지 않고 구 파일 정리만 재시도한다. */
     if (opId && st && st.opId === opId && st.fileId) {
       if (fileAlive_(st.fileId)) {
         if (existingId !== st.fileId) { try { sh.getRange(rowIdx, 6).setValue(st.fileId); existingId = st.fileId; } catch (e) {} }
         const oldReplaced = String(st.replacedFileId || '');
+        const pendingList = receiptCleanupList_(st);
+        const remaining = [];
         let trashOld = false;
-        let cleanupFailed = !!st.cleanupFailed;
-        if (oldReplaced && oldReplaced !== st.fileId) {
-          if (fileAlive_(oldReplaced)) {
-            try {
-              const old = DriveApp.getFileById(oldReplaced);
-              if (old && !old.isTrashed()) { old.setTrashed(true); trashOld = true; }
-              cleanupFailed = false;
-            } catch (e) { cleanupFailed = true; }
-          } else {
-            cleanupFailed = false;
-          }
-        } else {
-          cleanupFailed = false;
-        }
-        if (cleanupFailed !== !!st.cleanupFailed || trashOld) {
-          stateAll[expenseId] = Object.assign({}, st, { cleanupFailed: cleanupFailed, cleanupAt: nowIso_() });
+        pendingList.forEach(function (fid) {
+          const id = String(fid || '');
+          if (!id || id === String(st.fileId)) return;
+          const r = trashObsoleteFile_(id);
+          if (r === 'failed') remaining.push(id);
+          else if (r === 'trashed') trashOld = true;
+        });
+        const cleanupFailed = remaining.length > 0;
+        if (cleanupFailed !== !!st.cleanupFailed || trashOld || JSON.stringify(remaining) !== JSON.stringify(st.pendingCleanup || [])) {
+          stateAll[expenseId] = Object.assign({}, st, { pendingCleanup: remaining, cleanupFailed: cleanupFailed, cleanupAt: nowIso_() });
           try { setReceiptState_(stateAll); } catch (e) {}
         }
         return {
           fileId: st.fileId, opId: opId, reused: true,
           replacedFileId: oldReplaced && oldReplaced !== st.fileId ? oldReplaced : '',
-          trashOld: trashOld, cleanupFailed: cleanupFailed,
+          trashOld: trashOld, cleanupFailed: cleanupFailed, pendingCleanup: remaining,
         };
       }
     }
@@ -1175,9 +1209,11 @@ function uploadReceipt_(who, payload) {
       throw err;
     }
     const oldReplaced = existingId && existingId !== newId ? existingId : '';
+    /* v0.4.11 2차 보완: 이전 교체에서 미뤄진 정리 대기 목록(pendingCleanup)을 후속 업로드가 덮어쓰지 않는다. */
+    const priorPending = receiptCleanupList_(st).filter(function (id) { return id && id !== existingId && id !== newId; });
     stateAll[expenseId] = {
       opId: opId || '', fileId: newId, baseFileId: hasBase ? baseFileId : (existingId || ''),
-      replacedFileId: oldReplaced, cleanupFailed: false, at: nowIso_(),
+      replacedFileId: oldReplaced, cleanupFailed: priorPending.length > 0, pendingCleanup: priorPending.slice(), at: nowIso_(),
     };
     /* v0.4.11 보완: 시트 F열에 새 파일을 연결한 뒤 RECEIPT_STATE 저장이 실패하면
        시트 참조를 이전 값으로 되돌리고 새 파일을 휴지통으로 보내 시트/상태를 일관되게 복구한다.
@@ -1190,17 +1226,17 @@ function uploadReceipt_(who, payload) {
       throw stateErr;
     }
     /* 새 파일·시트 참조·상태가 확정된 뒤에만 옛 Drive 파일을 휴지통으로 옮긴다(별도 아카이브 없음).
-       실패해도 교체 자체는 성공이며 cleanupFailed=true와 옛 파일 ID를 상태에 남겨 재시도 때 정리만 다시 한다. */
+       실패해도 교체 자체는 성공이며, 옛 파일 ID를 pendingCleanup 목록에 남겨 별도 수동 정리로 다시 시도한다. */
+    const pending = priorPending.slice();
     let trashOld = false;
-    let cleanupFailed = false;
     if (oldReplaced) {
-      try {
-        const old = DriveApp.getFileById(oldReplaced);
-        if (old && !old.isTrashed()) { old.setTrashed(true); trashOld = true; }
-      } catch (e) { cleanupFailed = true; }
+      const r = trashObsoleteFile_(oldReplaced);
+      if (r === 'trashed') trashOld = true;
+      else if (r === 'failed' && pending.indexOf(oldReplaced) < 0) pending.push(oldReplaced);
     }
+    const cleanupFailed = pending.length > 0;
     if (cleanupFailed) {
-      stateAll[expenseId] = Object.assign({}, stateAll[expenseId], { cleanupFailed: true });
+      stateAll[expenseId] = Object.assign({}, stateAll[expenseId], { cleanupFailed: true, pendingCleanup: pending });
       try { setReceiptState_(stateAll); } catch (e) {}
     }
     bumpVersion_();
@@ -1208,8 +1244,45 @@ function uploadReceipt_(who, payload) {
     return {
       fileId: newId, opId: opId, reused: false,
       replacedFileId: oldReplaced,
-      trashOld: trashOld, cleanupFailed: cleanupFailed,
+      trashOld: trashOld, cleanupFailed: cleanupFailed, pendingCleanup: pending,
     };
+  });
+}
+
+/* v0.4.11 2차 보완: 구(대체된) 영수증 파일만 휴지통으로 보내는 수동 정리 재시도.
+   재업로드하지 않고, 현재 시트·다른 지출이 참조하는 활성 파일은 절대 건드리지 않는다. */
+function cleanupReceipt_(who, payload) {
+  return withLock_(() => {
+    const expenseId = String((payload && payload.expenseId) || '');
+    if (!expenseId) throw new Error('INVALID_EXPENSE');
+    const stateAll = receiptStateAll_();
+    const st = stateAll[expenseId] || null;
+    if (!st) return { cleaned: [], remaining: [], cleanupFailed: false };
+    const expSh = sheet_('expenses');
+    const values = expSh.getDataRange().getValues();
+    const activeRefs = {};
+    for (let i = 1; i < values.length; i++) { const v = String(values[i][5] || ''); if (v) activeRefs[v] = true; }
+    const activeFile = String(st.fileId || '');
+    const pendingList = receiptCleanupList_(st);
+    const cleaned = [];
+    const remaining = [];
+    pendingList.forEach(function (fid) {
+      const id = String(fid || '');
+      if (!id) return;
+      /* 활성 참조(현재 영수증·다른 지출이 참조하는 파일)는 절대 지우지 않는다. */
+      if (id === activeFile || activeRefs[id]) return;
+      const r = trashObsoleteFile_(id);
+      if (r === 'failed') remaining.push(id); else cleaned.push(id);
+    });
+    stateAll[expenseId] = Object.assign({}, st, {
+      pendingCleanup: remaining, cleanupFailed: remaining.length > 0,
+      replacedFileId: (st.replacedFileId && remaining.indexOf(String(st.replacedFileId)) >= 0) ? st.replacedFileId : '',
+      cleanupAt: nowIso_(),
+    });
+    setReceiptState_(stateAll);
+    if (cleaned.length || remaining.length !== pendingList.length) bumpVersion_();
+    audit_(who.email, 'receipts.cleanup', expenseId, { cleaned: cleaned.length, remaining: remaining.length });
+    return { cleaned: cleaned, remaining: remaining, cleanupFailed: remaining.length > 0 };
   });
 }
 
@@ -1540,7 +1613,7 @@ function handle_(body) {
     || action.indexOf('events.') === 0 || action.indexOf('notices.') === 0
     || action.indexOf('members.') === 0 || action.indexOf('bankAlerts.') === 0
     || action.indexOf('dues.') === 0 || action.indexOf('backup.') === 0
-    || action === 'receipts.upload' || action.indexOf('handover.') === 0 || action === 'notify.send';
+    || action === 'receipts.upload' || action === 'receipts.cleanup' || action.indexOf('handover.') === 0 || action === 'notify.send';
   const directToken = body && body.token ? String(body.token) : '';
   const who = directToken ? authToken_(directToken) : auth_(idToken, needTreasurer);
 
@@ -1571,6 +1644,7 @@ function handle_(body) {
     case 'members.reject': return ok(setMemberStatus_(who, p.id, 'rejected', { reason: p.reason }));
     case 'members.leave': return ok(setMemberStatus_(who, p.id, 'left'));
     case 'receipts.upload': return ok(uploadReceipt_(who, p));
+    case 'receipts.cleanup': return ok(cleanupReceipt_(who, p));
     case 'handover.begin': return ok(handoverBegin_(who, p));
     case 'handover.verify': return ok(handoverVerify_(who, p));
     case 'handover.commit': return ok(handoverCommit_(who, p));

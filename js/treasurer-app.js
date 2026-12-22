@@ -27,6 +27,8 @@ let CONN = bootConfig();
 let CONNECTED = isConnected(CONN);
 let api = CONNECTED ? new ApiClient(CONN, null, {}) : null;
 const OUTBOX_KEY = 'bluepocket.outbox.v1';
+/* v0.4.11 2차 보완: 오프라인 신규 회원의 임시 ID → 서버 할당 ID 매핑을 재시작 후에도 유지한다. */
+const IDMAP_KEY = 'bluepocket.idmap.v1';
 
 const app = document.getElementById('app');
 const view = document.getElementById('view');
@@ -444,6 +446,7 @@ function outboxActionMeta(action, payload) {
   if (action === 'expenses.save') return { kind: 'expense', kindLabel: '지출', amount: p.total != null ? Number(p.total) : (p.totalOnly != null ? Number(p.totalOnly) : null), summary: p.vendor || p.id || '' };
   if (action === 'expenses.delete') return { kind: 'expense', kindLabel: '지출 삭제', amount: null, summary: p.id || '' };
   if (action === 'receipts.upload') return { kind: 'receipt', kindLabel: '영수증', amount: p.amount != null ? Number(p.amount) : null, summary: p.summary || p.expenseId || '' };
+  if (action === 'receipts.cleanup') return { kind: 'receipt', kindLabel: '영수증 정리', amount: null, summary: p.summary || p.expenseId || '' };
   if (action === 'events.save' || action === 'events.delete') return { kind: 'other', kindLabel: '특별 행사', amount: p.amount != null ? Number(p.amount) : null, summary: p.name || p.id || '' };
   if (action === 'members.save' || action === 'members.v2.save' || action === 'members.leave' || action === 'members.approve') return { kind: 'other', kindLabel: '회원', amount: null, summary: p.name || p.id || '' };
   if (action === 'dues.save') return { kind: 'other', kindLabel: '회비 규칙', amount: null, summary: '' };
@@ -479,6 +482,115 @@ function syncOpRevs(opState) {
   if (changed) writeOpRevs(map);
 }
 
+/* ------------------------------------------------------------------ */
+/* v0.4.11 2차 보완: 오프라인 신규 회원 임시ID → 서버ID 영속 매핑·참조 치환 */
+/* ------------------------------------------------------------------ */
+
+function readIdMap() {
+  try { const v = JSON.parse(localStorage.getItem(IDMAP_KEY) || '{}'); return v && typeof v === 'object' && !Array.isArray(v) ? v : {}; } catch (e) { return {}; }
+}
+function writeIdMap(map) {
+  try { localStorage.setItem(IDMAP_KEY, JSON.stringify(map)); return true; } catch (e) { return false; }
+}
+/**
+ * 회원 신규 생성의 서버 할당 ID를 받은 모든 성공 경로(재시도·중복 응답 포함)에서 호출한다.
+ * - 임시ID → 서버ID 매핑을 localStorage에 먼저 영속화
+ * - 로컬 상태(회원·입금·행사 참석자·은행알림·거절이력·로그 키)와 대기 중인 큐의 참조를
+ *   이름 매칭 없이 ID로만 일괄 치환한다.
+ * - 이 함수는 멱등하며 재시작 뒤 reconcileStoredIdMaps()가 다시 적용한다.
+ */
+function applyMemberIdentityMapping(tempId, serverId, meta = {}) {
+  const from = String(tempId || '');
+  const to = String(serverId || '');
+  if (!from || !to || from === to) return false;
+  const map = readIdMap();
+  const prev = map[from];
+  if (!prev || prev.serverId !== to) {
+    map[from] = { serverId: to, kind: 'member', opId: meta.opId ? String(meta.opId) : '', at: new Date().toISOString() };
+    writeIdMap(map);
+  }
+  /* 1) 로컬 상태의 참조 일괄 치환 */
+  let stateChanged = false;
+  try {
+    const st = store.state;
+    if (st) {
+      (st.members || []).forEach((m) => { if (m && m.id === from) { m.id = to; stateChanged = true; } });
+      (st.payments || []).forEach((p) => { if (p && p.memberId === from) { p.memberId = to; stateChanged = true; } });
+      (st.events || []).forEach((ev) => {
+        if (ev && Array.isArray(ev.attendees) && ev.attendees.indexOf(from) >= 0) {
+          ev.attendees = ev.attendees.map((x) => (x === from ? to : x));
+          stateChanged = true;
+        }
+      });
+      (st.bankAlerts || []).forEach((a) => { if (a && a.memberId === from) { a.memberId = to; stateChanged = true; } });
+      (st.rejections || []).forEach((r) => { if (r && r.memberId === from) { r.memberId = to; stateChanged = true; } });
+      (st.handovers || []).forEach((h) => {
+        if (!h) return;
+        if (h.from === from) { h.from = to; stateChanged = true; }
+        if (h.to === from) { h.to = to; stateChanged = true; }
+      });
+      if (st.settings && st.settings.memberLogs && Object.prototype.hasOwnProperty.call(st.settings.memberLogs, from)) {
+        st.settings.memberLogs[to] = st.settings.memberLogs[from];
+        delete st.settings.memberLogs[from];
+        stateChanged = true;
+      }
+      if (stateChanged) store.persist();
+      try {
+        if (store.session && store.session.memberId === from) store.setRole(store.session.role, to);
+      } catch (e) { /* 세션 참조는 선택적 */ }
+    }
+  } catch (e) { /* 상태 저장에 실패해도 매핑·큐 치환은 유지 */ }
+  /* 2) 대기 중인 큐의 후속 쓰기(입금·회원 편집·은행알림·행사 등) 참조도 함께 치환 */
+  try {
+    const list = readOutbox();
+    let changed = false;
+    const next = list.map((x) => {
+      const p = x.payload || {};
+      const memberAction = x.action === 'members.save' || x.action === 'members.v2.save' || x.action === 'members.leave'
+        || x.action === 'members.approve' || x.action === 'members.reject';
+      if (memberAction && p.id === from) {
+        x.payload = Object.assign({}, p, { id: to });
+        changed = true;
+      } else if (x.action === 'payments.save' && p.memberId === from) {
+        x.payload = Object.assign({}, p, { memberId: to });
+        changed = true;
+      } else if (x.action === 'bankAlerts.save' && p.memberId === from) {
+        x.payload = Object.assign({}, p, { memberId: to });
+        changed = true;
+      } else if (x.action === 'events.save' && Array.isArray(p.attendees) && p.attendees.indexOf(from) >= 0) {
+        x.payload = Object.assign({}, p, { attendees: p.attendees.map((v) => (v === from ? to : v)) });
+        changed = true;
+      } else if (x.action === 'backup.restore' && p && typeof p === 'object') {
+        try {
+          const deep = JSON.parse(JSON.stringify(p));
+          let hit = false;
+          (deep.members || []).forEach((m) => { if (m && m.id === from) { m.id = to; hit = true; } });
+          (deep.payments || []).forEach((y) => { if (y && y.memberId === from) { y.memberId = to; hit = true; } });
+          (deep.events || []).forEach((ev) => {
+            if (ev && Array.isArray(ev.attendees) && ev.attendees.indexOf(from) >= 0) {
+              ev.attendees = ev.attendees.map((v) => (v === from ? to : v)); hit = true;
+            }
+          });
+          (deep.bankAlerts || []).forEach((a) => { if (a && a.memberId === from) { a.memberId = to; hit = true; } });
+          if (hit) { x.payload = deep; changed = true; }
+        } catch (e) { /* 복원 스냅샷은 치환 실패해도 큐를 막지 않는다 */ }
+      }
+      return x;
+    });
+    if (changed) writeOutbox(next);
+  } catch (e) { /* 큐 쓰기 실패 시에도 매핑은 남아 다음 시도에 다시 적용된다 */ }
+  return true;
+}
+/** 저장된 임시ID→서버ID 매핑을 재시작 뒤에도 상태·큐에 다시 적용한다(멱등). */
+function reconcileStoredIdMaps() {
+  let map;
+  try { map = readIdMap(); } catch (e) { return; }
+  Object.keys(map || {}).forEach((tempId) => {
+    const m = map[tempId];
+    if (m && m.kind === 'member' && m.serverId) applyMemberIdentityMapping(tempId, m.serverId, { opId: m.opId });
+  });
+}
+
 /** 예전(v0.4.9~v0.4.10) pending 항목 호환: opId가 없으면 고정된 legacy opId·rev 1을 부여한다. */
 function normalizeOutboxEntry(x, i = 0) {
   const m = outboxActionMeta(x.action, x.payload || {});
@@ -508,6 +620,9 @@ function normalizeOutboxEntry(x, i = 0) {
     conflict: !!x.conflict,
     conflictAt: x.conflictAt || '',
     imageKey: x.imageKey || (x.action === 'receipts.upload' ? pendingReceiptImageKey(x.payload && x.payload.expenseId, legacy ? '' : opId) : ''),
+    /* v0.4.11 2차 보완: 아직 확인되지 않은 앞선 영수증 작업 사슬과 대체된 pending 이미지 키를 보존한다. */
+    predecessorOpIds: Array.isArray(x.predecessorOpIds) ? x.predecessorOpIds.map(String).filter(Boolean) : [],
+    supersededImageKeys: Array.isArray(x.supersededImageKeys) ? x.supersededImageKeys.map(String).filter(Boolean) : [],
   };
 }
 function readOutbox() {
@@ -559,9 +674,14 @@ function guardOutboxSpace() {
 }
 function outboxKeyOf(action, payload) {
   const p = payload || {};
-  if (action === 'receipts.upload') return `${action}:${p.expenseId || ''}`;
+  if (action === 'receipts.upload' || action === 'receipts.cleanup') return `${action}:${p.expenseId || ''}`;
   const id = p.id || p.key || '';
-  return id ? `${action}:${id}` : `${action}:`;
+  if (id) return `${action}:${id}`;
+  /* v0.4.11 2차 보완: ID 없는 신규 생성(회원 추가)은 임시 식별자로 구분해
+     서로 다른 두 신규 회원이 같은 키로 합쳐지지 않게 한다. */
+  const temp = p.tempId || '';
+  if (temp) return `${action}:temp:${String(temp)}`;
+  return `${action}:`;
 }
 /**
  * v0.4.11: 전송 전 영속화(write-ahead). 새 작업은 항상 먼저 outbox에 기록한다.
@@ -587,6 +707,8 @@ function enqueueOutbox(action, payload, opts = {}) {
     at: now, attempts: 0, lastError: opts.lastError || '', lastAttemptAt: opts.lastError ? now : '',
     conflict: false,
     imageKey: opts.imageKey || (action === 'receipts.upload' ? pendingReceiptImageKey(payload && payload.expenseId, opts.legacy ? '' : opId) : ''),
+    predecessorOpIds: [],
+    supersededImageKeys: [],
   };
   /* v0.4.11 보완: 같은 레코드의 대기 중 save(새 지출·신규 입금)가 아직 전송 전이면 삭제와 병합한다.
      삭제(rev 2)만 보내고 save(rev 1)가 뒤따라 행을 다시 만들지 않게 하며, 지출이면 딸린 영수증 대기 항목도 정리한다. */
@@ -599,22 +721,52 @@ function enqueueOutbox(action, payload, opts = {}) {
       const saveHit = x.action === prefix + '.save' && String(x.payload.id || '') === targetId;
       const recHit = action === 'expenses.delete' && x.action === 'receipts.upload' && String(x.payload.expenseId || '') === targetId;
       if (saveHit || recHit) {
-        if (recHit && x.imageKey) dropKeys.push(x.imageKey);
+        if (recHit) {
+          if (x.imageKey) dropKeys.push(x.imageKey);
+          (x.supersededImageKeys || []).forEach((k) => { if (k) dropKeys.push(k); });
+        }
         return false;
       }
       return true;
     });
     dropKeys.forEach((k) => { try { idb.del(k).catch(() => {}); } catch (e) {} });
   }
-  const replaceable = /^(payments\.(save|delete)|expenses\.(save|delete)|events\.(save|delete)|members\.(save|v2\.save|leave|approve)|notices\.(save|delete)|bankAlerts\.(save|delete)|dues\.save|receipts\.upload)$/.test(action);
+  const replaceable = /^(payments\.(save|delete)|expenses\.(save|delete)|events\.(save|delete)|members\.(save|v2\.save|leave|approve|reject)|notices\.(save|delete)|bankAlerts\.(save|delete)|dues\.save|receipts\.upload|receipts\.cleanup)$/.test(action);
   const idx = replaceable ? list.findIndex((x) => outboxKeyOf(x.action, x.payload) === key) : -1;
   if (idx >= 0) {
     /* 항목 id·최초 시각은 유지하되 opId·rev·payload는 새 작업으로 바꾼다. */
-    entry.id = list[idx].id || entry.id;
-    entry.at = list[idx].at || now;
-    if (opts.legacy == null) entry.legacy = list[idx].legacy && opts.opId ? false : list[idx].legacy;
+    const prev = list[idx];
+    entry.id = prev.id || entry.id;
+    entry.at = prev.at || now;
+    if (opts.legacy == null) entry.legacy = prev.legacy && opts.opId ? false : prev.legacy;
+    if (action === 'receipts.upload') {
+      /* v0.4.11 2차 보완: 앞선 미확정 영수증 작업(A)을 증명 가능한 전임 작업(opId) 사슬로 보존하고,
+         더 앞서 대체된 pending 이미지 키도 물려받아 B 성공 뒤 함께 지운다. */
+      const preds = [];
+      const addPred = (v) => { const s = String(v || ''); if (s && s !== opId && preds.indexOf(s) < 0) preds.push(s); };
+      if (prev.action === 'receipts.upload') {
+        addPred(prev.opId);
+        (prev.predecessorOpIds || []).forEach(addPred);
+      }
+      if (payload && payload.predecessorOpId) addPred(payload.predecessorOpId);
+      entry.predecessorOpIds = preds;
+      const sup = [];
+      const addSup = (k) => { const s = String(k || ''); if (s && s !== entry.imageKey && sup.indexOf(s) < 0) sup.push(s); };
+      if (prev.action === 'receipts.upload') {
+        (prev.supersededImageKeys || []).forEach(addSup);
+        if (prev.imageKey) addSup(prev.imageKey);
+      }
+      entry.supersededImageKeys = sup;
+    } else if (action === 'receipts.cleanup') {
+      entry.predecessorOpIds = prev.predecessorOpIds || [];
+      entry.supersededImageKeys = prev.supersededImageKeys || [];
+    }
     list[idx] = entry;
   } else {
+    if (action === 'receipts.upload' && payload && payload.predecessorOpId) {
+      const s = String(payload.predecessorOpId);
+      if (s && s !== opId) entry.predecessorOpIds = [s];
+    }
     list.push(entry);
   }
   try { writeOutbox(list); } catch (e) { outboxError = e.message; ui.sync.outboxError = outboxError; throw e; }
@@ -666,12 +818,14 @@ function runInBackground(task) { return runInBackgroundTask(task).then(() => und
  */
 async function transmitOutboxEntry(entryId, opId, opts = {}) {
   if (!CONNECTED || !api) return { ok: false, error: '연결 설정이 없습니다' };
+  /* 재시작 등으로 상태·큐 치환이 남아 있으면 보낼 기록을 읽기 전에 영속 매핑을 다시 적용한다. */
+  reconcileStoredIdMaps();
   const list = readOutbox();
   const entry = list.find((x) => x.id === entryId);
   if (!entry) return { ok: true, gone: true };
   if (opId && entry.opId !== opId) return { ok: true, supersededLocal: true };
   try {
-    const res = await postOutboxEntry(entry);
+    const res = await postOutboxEntry(entry, { manual: !!opts.manual });
     /* 서버 성공 확인 후에만 제거한다. 도중에 더 새 작업으로 바뀌었으면 남겨 둔다. */
     const cur = readOutbox();
     const still = cur.find((x) => x.id === entryId);
@@ -805,20 +959,89 @@ function reconcileReceiptSuccessor(expenseId, completedOpId, newFileId, prevIds)
     if (x.action !== 'receipts.upload' || x.opId === completedOpId) return x;
     if (String((x.payload && x.payload.expenseId) || '') !== String(expenseId)) return x;
     const base = x.payload.baseFileId != null ? String(x.payload.baseFileId) : '';
-    if (base === String(newFileId)) return x;
+    if (base === String(newFileId)) {
+      if (Array.isArray(x.predecessorOpIds) && x.predecessorOpIds.indexOf(completedOpId) >= 0) {
+        x.predecessorOpIds = x.predecessorOpIds.filter((o) => o !== completedOpId);
+        changed = true;
+      }
+      return x;
+    }
     if (base === '' || prevSet.has(base)) {
       x.payload = Object.assign({}, x.payload, { baseFileId: newFileId, mode: 'replace' });
+      /* 앞선 작업 A가 정상 확인됐으니 B의 전임 사슬은 해소됐다. */
+      if (Array.isArray(x.predecessorOpIds) && x.predecessorOpIds.length) x.predecessorOpIds = [];
       changed = true;
     }
     return x;
   });
   if (changed) { try { writeOutbox(next); } catch (e) {} }
 }
+/**
+ * v0.4.11 2차 보완: B 재시도가 RECEIPT_BASE_MISMATCH로 막혔을 때, 보존한 전임 작업(A) 중
+ * 서버에서 커밋이 증명되는 opId 하나만 조회(reconcile)해 새 fileId를 받아온다.
+ * 다른 기기가 다른 작업으로 교체한 경우 서버는 증명을 거절하므로 덮어쓰지 않는다.
+ */
+async function reconcileReceiptPredecessor(entry, expenseId) {
+  const preds = Array.isArray(entry.predecessorOpIds) ? entry.predecessorOpIds.slice() : [];
+  for (const predOp of preds) {
+    try {
+      const r = await api.post('receipts.upload', { expenseId, opId: predOp, reconcile: true });
+      if (!r || !r.fileId) continue;
+      const newBase = String(r.fileId);
+      const cur = readOutbox();
+      const hit = cur.find((x) => x.id === entry.id);
+      if (hit && hit.opId === entry.opId) {
+        hit.payload = Object.assign({}, hit.payload, { baseFileId: newBase, mode: 'replace' });
+        hit.predecessorOpIds = [];
+        try { writeOutbox(cur); } catch (e) {}
+        entry.payload = hit.payload;
+        entry.predecessorOpIds = [];
+      }
+      /* 로컬 기기의 유효 서버 참조도 A의 새 파일로 이어 두되 B pending 이미지·플래그는 보존한다. */
+      const curExp = store.expenses().find((e) => e.id === expenseId);
+      if (curExp && curExp.receipt && curExp.receipt.pending && String(curExp.receipt.pendingOpId) === String(entry.opId)) {
+        store.attachReceipt(expenseId, Object.assign({}, curExp.receipt, { id: newBase, uploaded: true, localOnly: false, prevFileId: newBase }));
+      }
+      return newBase;
+    } catch (e) { /* 이 전임 후보는 서버 현재 커밋과 다름 → 다음 후보 확인 */ }
+  }
+  return '';
+}
+/** v0.4.11 2차 보완: 교체 성공 뒤 구 파일 정리가 남았으면(cleanupFailed) 업로드와 독립된 정리 대기 작업을 둔다. */
+function ensureReceiptCleanupTask(expenseId, summary) {
+  if (!CONNECTED || !api || !expenseId) return;
+  try {
+    const list = readOutbox();
+    const key = outboxKeyOf('receipts.cleanup', { expenseId: String(expenseId) });
+    if (list.some((x) => x.action === 'receipts.cleanup' && outboxKeyOf(x.action, x.payload) === key)) return;
+    enqueueOutbox('receipts.cleanup', { expenseId: String(expenseId), summary: summary || '' }, {});
+    updateSyncStatus();
+  } catch (e) { /* 정리 작업 큐잉 실패는 서버 pendingCleanup에 남아 새로고침 뒤 다시 안내된다 */ }
+}
+function clearReceiptCleanupTask(expenseId) {
+  try {
+    const list = readOutbox();
+    const next = list.filter((x) => !(x.action === 'receipts.cleanup' && String(x.payload && x.payload.expenseId) === String(expenseId)));
+    if (next.length !== list.length) { writeOutbox(next); updateSyncStatus(); }
+  } catch (e) {}
+}
 /** 대기 기록 하나를 서버로 보낸다. 성공 확인 뒤에만 호출부가 목록에서 지운다. */
-async function postOutboxEntry(entry) {
+async function postOutboxEntry(entry, opts = {}) {
   const payload = entry.payload || {};
   let sendPayload;
   let receiptBlob = null;
+  if (entry.action === 'receipts.cleanup') {
+    /* 구 파일만 휴지통으로 보내는 수동 정리 재시도: 재업로드·활성 참조 변경은 하지 않는다. */
+    const expenseId = String(payload.expenseId || '');
+    const cres = await api.post('receipts.cleanup', { expenseId });
+    const remaining = cres && Array.isArray(cres.remaining) ? cres.remaining : [];
+    if (remaining.length || (cres && cres.cleanupFailed)) {
+      const err = new Error('구 영수증 파일이 아직 정리되지 않았습니다. 다시 시도할 수 있습니다.');
+      err.code = 'RECEIPT_CLEANUP_PENDING';
+      throw err;
+    }
+    return { ok: true, result: cres, cleaned: cres && cres.cleaned };
+  }
   if (entry.action === 'receipts.upload') {
     const expenseId = payload.expenseId;
     receiptBlob = await ensureReceiptBlobForEntry(entry);
@@ -847,7 +1070,26 @@ async function postOutboxEntry(entry) {
     if (/\.delete$/.test(String(entry.action)) && e && (e.code === 'NOT_FOUND' || /NOT_FOUND/.test(String(e.message || '')))) {
       return { ok: true, alreadyDone: true };
     }
-    throw e;
+    const code = String((e && e.code) || '');
+    if (entry.action === 'receipts.upload' && opts.manual && code === 'RECEIPT_BASE_MISMATCH'
+      && Array.isArray(entry.predecessorOpIds) && entry.predecessorOpIds.length) {
+      /* 수동 재시도에서만, 증명된 전임 작업 A의 커밋을 조회해 B의 baseFileId를 갱신한 뒤 B를 한 번만 올린다. */
+      const newBase = await reconcileReceiptPredecessor(entry, payload.expenseId);
+      if (!newBase) {
+        const err = new Error('영수증 기준 파일이 서버와 다릅니다(이전 작업 확인 실패). 다른 기기에서 변경됐을 수 있습니다.');
+        err.code = 'RECEIPT_BASE_MISMATCH';
+        throw err;
+      }
+      sendPayload = Object.assign({}, sendPayload, { baseFileId: newBase, mode: 'replace', opId: entry.opId });
+      res = await api.post(entry.action, sendPayload);
+    } else {
+      throw e;
+    }
+  }
+  /* v0.4.11 2차 보완: ID 없는 회원 신규 생성의 성공(중복 응답·재시도 포함)은 임시ID→서버ID를 영속·치환한다. */
+  if ((entry.action === 'members.save' || entry.action === 'members.v2.save') && !(payload && payload.id) && res && res.id) {
+    const tempId = payload && payload.tempId ? String(payload.tempId) : '';
+    if (tempId) applyMemberIdentityMapping(tempId, String(res.id), { opId: entry.opId });
   }
   if (entry.action === 'receipts.upload') {
     /* 응답을 검증하기 전에는 메타·캐시·pending 상태를 절대 바꾸지 않는다. */
@@ -879,8 +1121,11 @@ async function postOutboxEntry(entry) {
       reconcileReceiptSuccessor(expenseId, entry.opId, res.fileId, prevIds);
     }
     try { await idb.put(receiptCacheKey(expenseId, { id: res.fileId }), receiptBlob); } catch (e) {}
-    /* 이 작업이 소유한 대기 이미지만 지운다(다른 opId의 이미지는 보존). */
-    try { await idb.del(entry.imageKey || pendingReceiptImageKey(expenseId, entry.opId)); } catch (e) {}
+    /* 이 작업이 소유한 대기 이미지와, 이 작업이 대체해 온 앞선 pending 이미지들을 정리한다. */
+    const dropKeys = new Set();
+    dropKeys.add(entry.imageKey || pendingReceiptImageKey(expenseId, entry.opId));
+    (entry.supersededImageKeys || []).forEach((k) => { if (k) dropKeys.add(k); });
+    for (const k of dropKeys) { try { await idb.del(k); } catch (e) {} }
     if (!newerPending) { try { await idb.del(pendingReceiptImageKey(expenseId)); } catch (e) {} }
     /* 교체 확정: 구 파일 캐시(파일ID 포함 키)를 무효화한다. 다른 기기는 새 fileId 키로 받는다. */
     const oldIds = new Set();
@@ -891,6 +1136,13 @@ async function postOutboxEntry(entry) {
       try { await idb.del(receiptCacheKey(expenseId, { id: oid })); } catch (e) {}
     }
     if (oldIds.size) { try { await idb.del(String(expenseId)); } catch (e) {} }
+    /* v0.4.11 2차 보완: 구 파일 정리 실패는 업로드 성공과 분리해 수동 정리 대기 작업으로 보존한다. */
+    const pendingCleanup = res && Array.isArray(res.pendingCleanup) ? res.pendingCleanup : [];
+    if (res && (res.cleanupFailed || pendingCleanup.length)) {
+      ensureReceiptCleanupTask(expenseId, cur ? (cur.vendor || '') : (payload.summary || ''));
+    } else {
+      clearReceiptCleanupTask(expenseId);
+    }
     if (sheet.hidden && ui.tab === 'expense') render();
   }
   return { ok: true, result: res, fileId: res && res.fileId };
@@ -928,7 +1180,7 @@ async function flushOutbox() {
         const dep = list.find((x) => x.action === 'expenses.save' && String(x.payload && x.payload.id) === String(entry.payload.expenseId));
         if (dep) continue;
       }
-      const res = await transmitOutboxEntry(entry.id, entry.opId);
+      const res = await transmitOutboxEntry(entry.id, entry.opId, { manual: true });
       if (res && res.ok) { done += 1; continue; }
       if (res && res.conflict) continue; /* 충돌 보존·성공 건수 제외 */
       break;
@@ -948,14 +1200,14 @@ async function retryOutboxEntry(id) {
     if (entry.action === 'receipts.upload') {
       const dep = list.find((x) => x.action === 'expenses.save' && String(x.payload && x.payload.id) === String(entry.payload.expenseId));
       if (dep) {
-        const dres = await transmitOutboxEntry(dep.id, dep.opId);
+        const dres = await transmitOutboxEntry(dep.id, dep.opId, { manual: true });
         if (!dres || !dres.ok) return { ok: false, error: (dres && dres.error) || '전송 실패' };
         list = readOutbox();
         entry = list.find((x) => x.id === id);
         if (!entry) return { ok: true };
       }
     }
-    const res = await transmitOutboxEntry(entry.id, entry.opId);
+    const res = await transmitOutboxEntry(entry.id, entry.opId, { manual: true });
     if (res && res.ok) return Object.assign({ ok: true }, res);
     return { ok: false, conflict: !!(res && res.conflict), stale: !!(res && res.stale), error: (res && res.error) || '전송 실패' };
   });
@@ -3471,10 +3723,15 @@ document.addEventListener('submit', async (e) => {
       let outboxEntries = [];
       let receiptOpId = '';
       let receiptImageKey = '';
+      let predecessorOpId = '';
       try {
         saved = existing ? store.updateExpense(existing.id, payload) : store.addExpense(payload);
         if (pendingReceipt) {
           receiptOpId = pendingReceipt.receiptOpId || newOpId();
+          /* v0.4.11 2차 보완: 아직 확인되지 않은 앞선 교체 작업(A)의 opId를 B에 보존해
+             A 응답 유실로 B가 RECEIPT_BASE_MISMATCH에 막혔을 때 수동 재시도가 증명된 A 커밋만 조회하게 한다. */
+          predecessorOpId = oldReceipt && oldReceipt.pending && oldReceipt.pendingOpId && String(oldReceipt.pendingOpId) !== String(receiptOpId)
+            ? String(oldReceipt.pendingOpId) : '';
           /* v0.4.11 보완: 대기 이미지를 opId별 키에 저장해 뒤따르는 교체가 앞 작업의 이미지를 덮지 않게 한다. */
           receiptImageKey = pendingReceiptImageKey(saved.id, receiptOpId);
           if (CONNECTED && api) {
@@ -3486,6 +3743,7 @@ document.addEventListener('submit', async (e) => {
               uploaded: !!oldId, localOnly: !oldId, pending: true,
               pendingOpId: receiptOpId,
             });
+            if (predecessorOpId) nextReceipt.predecessorOpId = predecessorOpId; else delete nextReceipt.predecessorOpId;
             if (oldId) nextReceipt.prevFileId = oldId; else { delete nextReceipt.id; delete nextReceipt.prevFileId; }
             store.attachReceipt(saved.id, nextReceipt);
           } else {
@@ -3511,6 +3769,7 @@ document.addEventListener('submit', async (e) => {
                 amount: store.expenseTotal(expNow), summary: expNow.vendor,
                 mode: pendingReceipt.mode || (pendingReceipt.baseFileId ? 'replace' : 'initial'),
                 baseFileId: pendingReceipt.baseFileId != null ? pendingReceipt.baseFileId : '',
+                predecessorOpId: predecessorOpId || undefined,
               }, { opId: receiptOpId, rev: null, legacy: false, imageKey: receiptImageKey });
               outboxEntries.push(recEntry);
             }
@@ -3565,8 +3824,11 @@ document.addEventListener('submit', async (e) => {
       closeSheet();
       toast('회원을 추가했습니다');
       render();
-      /* 서버가 새 ID를 발급하므로 반영 뒤 조용히 다시 읽어 맞춘다. */
+      /* 서버가 새 ID를 발급하므로 반영 뒤 조용히 다시 읽어 맞춘다.
+         v0.4.11 2차 보완: tempId를 함께 보내 이 신규 회원만의 고유 outbox 항목으로 구분하고,
+         서버 할당 ID가 오면(tempId→서버ID) 로컬·큐 참조를 일괄 치환한다. */
       serverWriteInBackground('members.save', {
+        tempId: added.id,
         name: added.name, joined: added.joined, role: added.role || '멤버', note: added.note || '',
         exemptRegular: false, exemptFrom: null, exemptTo: null, exemptPeriods: [], exemptCell: store.exemptionCell(added),
       }, { after: () => { setTimeout(() => { if (CONNECTED) refreshFromServer({ quiet: true }); }, 60); } });
@@ -3711,6 +3973,8 @@ async function boot() {
   blocked.hidden = true;
   app.hidden = false;
   checkNativeStatus();
+  /* v0.4.11 2차 보완: 재시작 뒤 남아 있는 임시회원 ID 매핑을 상태·큐에 다시 적용한다. */
+  reconcileStoredIdMaps();
   render();
   try { if (!history.state || history.state.bp !== 'back-guard') history.pushState({ bp: 'back-guard' }, ''); } catch (e) {}
 
@@ -3740,6 +4004,9 @@ window.__bp = {
   readOutbox,
   writeOutbox,
   enqueueOutbox,
+  readIdMap,
+  applyMemberIdentityMapping,
+  reconcileStoredIdMaps,
   flushOutbox,
   retryOutboxEntry,
   outboxKeyOf,

@@ -583,6 +583,43 @@ async function run() {
   const stC3 = receiptStateAll_()['E620'];
   check('12 같은 opId 정리 재시도 → 재업로드 없이 구 파일만 휴지통·cleanupFailed 해제', c3.reused === true && c3.fileId === c2.fileId && c3.trashOld === true && c3.cleanupFailed === false && Object.keys(MOCK.files).length === filesBeforeReplay && MOCK.files[c1.fileId].trashed === true && stC3.cleanupFailed === false, { c3, stC3, files: Object.keys(MOCK.files).length, before: filesBeforeReplay });
 
+  /* 13. v0.4.11 2차 보완: 전임 작업 reconcile — 증명된 직전 커밋만 조회·다른 작업/기기 변경은 거절 */
+  resetBackend();
+  seedExpense('E700', { receiptId: '', total: 5000 });
+  const ra0 = uploadReceipt_(WHO, { expenseId: 'E700', dataUrl: JPEG, opId: 'rop-a0', baseFileId: '' });
+  const raA = uploadReceipt_(WHO, { expenseId: 'E700', dataUrl: JPEG2, opId: 'rop-a1', baseFileId: ra0.fileId });
+  const recA = uploadReceipt_(WHO, { expenseId: 'E700', opId: 'rop-a1', reconcile: true });
+  check('13 reconcile: 현재 RECEIPT_STATE·시트가 일치하는 전임 작업(op-a1)의 fileId만 반환(재업로드 0)', recA.reused === true && recA.fileId === raA.fileId && String(MOCK.sheets['지출'].values[1][5]) === raA.fileId && Object.keys(MOCK.files).length === 2, recA);
+  let recBad = '';
+  try { uploadReceipt_(WHO, { expenseId: 'E700', opId: 'rop-unrelated', reconcile: true }); } catch (e) { recBad = String(e.message || e); }
+  check('13 다른 작업 opId는 reconcile 거절(다른 기기 변경 보호)', recBad === 'RECEIPT_PREDECESSOR_NOT_FOUND', recBad);
+  let staleBaseErr = '';
+  try { uploadReceipt_(WHO, { expenseId: 'E700', dataUrl: JPEG, opId: 'rop-b1', baseFileId: ra0.fileId }); } catch (e) { staleBaseErr = String(e.message || e); }
+  check('13 응답 유실 A 뒤 B가 옛 base(ra0)로 올리면 RECEIPT_BASE_MISMATCH', staleBaseErr === 'RECEIPT_BASE_MISMATCH' && Object.keys(MOCK.files).length === 2, staleBaseErr);
+  const rb = uploadReceipt_(WHO, { expenseId: 'E700', dataUrl: JPEG, opId: 'rop-b1', baseFileId: recA.fileId });
+  check('13 reconcile 뒤 B는 새 base로 정확히 1회 업로드(F3)·시트 갱신·옛 F2 정리', rb.reused === false && rb.fileId !== raA.fileId && String(MOCK.sheets['지출'].values[1][5]) === rb.fileId && Object.keys(MOCK.files).length === 3 && MOCK.files[raA.fileId].trashed === true && MOCK.files[rb.fileId].trashed === false, rb);
+  let recOld = '';
+  try { uploadReceipt_(WHO, { expenseId: 'E700', opId: 'rop-a1', reconcile: true }); } catch (e) { recOld = String(e.message || e); }
+  check('13 다른 기기(B)가 커밋한 뒤 이전 opId reconcile은 거절', recOld === 'RECEIPT_PREDECESSOR_NOT_FOUND', recOld);
+
+  /* 14. v0.4.11 2차 보완: pendingCleanup 누적 보존 + 수동 정리(receipts.cleanup) */
+  resetBackend();
+  seedExpense('E710', { receiptId: '', total: 5000 });
+  const rc1 = uploadReceipt_(WHO, { expenseId: 'E710', dataUrl: JPEG, opId: 'rop-c1', baseFileId: '' });
+  MOCK.faults.trashThrows = 1;
+  const rc2 = uploadReceipt_(WHO, { expenseId: 'E710', dataUrl: JPEG2, opId: 'rop-c2', baseFileId: rc1.fileId });
+  check('14 F1→F2 정리 실패: cleanupFailed·pendingCleanup=[F1]', rc2.cleanupFailed === true && Array.isArray(rc2.pendingCleanup) && rc2.pendingCleanup.length === 1 && rc2.pendingCleanup[0] === rc1.fileId && MOCK.files[rc1.fileId].trashed === false, rc2);
+  const rc3 = uploadReceipt_(WHO, { expenseId: 'E710', dataUrl: JPEG, opId: 'rop-c3', baseFileId: rc2.fileId });
+  const stC3b = receiptStateAll_()['E710'];
+  check('14 F2→F3 성공 뒤에도 F1 정리 대기 보존(F2는 휴지통)·cleanupFailed 유지', rc3.fileId !== rc2.fileId && MOCK.files[rc2.fileId].trashed === true && MOCK.files[rc1.fileId].trashed === false && rc3.cleanupFailed === true && stC3b && Array.isArray(stC3b.pendingCleanup) && stC3b.pendingCleanup.length === 1 && stC3b.pendingCleanup[0] === rc1.fileId && String(MOCK.sheets['지출'].values[1][5]) === rc3.fileId, { rc3, stC3b });
+  const filesBeforeCleanup = Object.keys(MOCK.files).length;
+  const cl1 = cleanupReceipt_(WHO, { expenseId: 'E710' });
+  const stCl = receiptStateAll_()['E710'];
+  check('14 수동 정리: 구 파일 F1만 휴지통·활성 F3 유지·재업로드 0·시트 참조 유지', cl1.cleaned.length === 1 && cl1.cleaned[0] === rc1.fileId && cl1.remaining.length === 0 && cl1.cleanupFailed === false && MOCK.files[rc1.fileId].trashed === true && MOCK.files[rc3.fileId].trashed === false && Object.keys(MOCK.files).length === filesBeforeCleanup && String(MOCK.sheets['지출'].values[1][5]) === rc3.fileId && stCl.cleanupFailed === false && (stCl.pendingCleanup || []).length === 0, { cl1, stCl });
+  check('14 최종 현재 파일 1개만 생존', Object.keys(MOCK.files).filter((id) => !MOCK.files[id].trashed).length === 1 && !MOCK.files[rc3.fileId].trashed, Object.keys(MOCK.files).filter((id) => !MOCK.files[id].trashed));
+  const clAgain = cleanupReceipt_(WHO, { expenseId: 'E710' });
+  check('14 정리 재요청은 멱등(정리할 것 없음·활성 파일 그대로)', clAgain.cleaned.length === 0 && clAgain.remaining.length === 0 && !MOCK.files[rc3.fileId].trashed, clAgain);
+
   /* 8. stateFor_ opState 노출·비총무 미노출 */
   check('stateFor_(총무) settings.opState에 expenses:E300 없음(리셋 후)·형식 객체', typeof stateFor_(WHO).settings.opState === 'object');
   const nonT = stateFor_({ email: 'member@example.com', isTreasurer: false, memberId: 'M02', status: 'active' });

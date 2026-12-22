@@ -226,6 +226,21 @@ class MockApi:
     def alive_file(self, fid):
         return bool(fid) and fid in self.files and not self.files[fid]["trashed"]
 
+    def cleanup_list(self, st):
+        out = []
+        if not st:
+            return out
+        if "pendingCleanup" in st:
+            for fid in (st.get("pendingCleanup") or []):
+                fid = str(fid or "")
+                if fid and fid not in out:
+                    out.append(fid)
+            return out
+        rep = str(st.get("replacedFileId") or "")
+        if st.get("cleanupFailed") and rep and rep != str(st.get("fileId") or ""):
+            out.append(rep)
+        return out
+
     def apply(self, action, payload):
         if action == "state":
             settings = copy.deepcopy(self.settings)
@@ -318,28 +333,37 @@ class MockApi:
                 self.uploads_by_expense.setdefault(eid, []).append(fid)
                 return {"fileId": fid}
             st = self.receipt_ops.get(eid)
+            # v0.4.11 2차 보완 mock 계약: 증명된 전임 작업 커밋 조회(reconcile)
+            if payload.get("reconcile"):
+                if not op_id or not st or st.get("opId") != op_id or not st.get("fileId"):
+                    raise ValueError("RECEIPT_PREDECESSOR_NOT_FOUND")
+                if str(st.get("fileId")) != cur_id or not self.alive_file(st.get("fileId")):
+                    raise ValueError("RECEIPT_PREDECESSOR_NOT_FOUND")
+                pend = self.cleanup_list(st)
+                return {"fileId": st["fileId"], "opId": op_id, "reused": True,
+                        "replacedFileId": st.get("replacedFileId") if str(st.get("replacedFileId") or "") != str(st.get("fileId")) else "",
+                        "cleanupFailed": len(pend) > 0, "pendingCleanup": pend}
             if op_id and st and st.get("opId") == op_id and self.alive_file(st.get("fileId")):
                 if cur_id != st["fileId"]:
                     row["receipt_id"] = st["fileId"]
                     cur_id = st["fileId"]
                 old_replaced = str(st.get("replacedFileId") or "")
                 trash_old = False
-                cleanup_failed = bool(st.get("cleanupFailed"))
-                if old_replaced and old_replaced != st["fileId"]:
-                    if self.alive_file(old_replaced):
-                        if self.fail_trash:
-                            cleanup_failed = True
-                        else:
-                            self.files[old_replaced]["trashed"] = True
-                            trash_old = True
-                            cleanup_failed = False
-                    else:
-                        cleanup_failed = False
-                else:
-                    cleanup_failed = False
+                remaining = []
+                for fid in self.cleanup_list(st):
+                    if not fid or fid == st["fileId"]:
+                        continue
+                    if self.fail_trash:
+                        remaining.append(fid)
+                    elif self.alive_file(fid):
+                        self.files[fid]["trashed"] = True
+                        trash_old = True
+                cleanup_failed = len(remaining) > 0
+                st["pendingCleanup"] = remaining
                 st["cleanupFailed"] = cleanup_failed
                 return {"fileId": st["fileId"], "opId": op_id, "reused": True,
-                        "replacedFileId": old_replaced, "trashOld": trash_old, "cleanupFailed": cleanup_failed}
+                        "replacedFileId": old_replaced, "trashOld": trash_old,
+                        "cleanupFailed": cleanup_failed, "pendingCleanup": remaining}
             cur_alive = self.alive_file(cur_id)
             if op_id:
                 if cur_alive and has_base and base != cur_id:
@@ -347,24 +371,52 @@ class MockApi:
             elif cur_alive:
                 return {"fileId": cur_id, "reused": True}
             old_id = cur_id if cur_alive else ""
+            prior = [p for p in self.cleanup_list(st) if p != cur_id]
             self.upload_created += 1
             fid = "FILE%d" % (100 + self.upload_created)
             self.files[fid] = {"dataUrl": payload.get("dataUrl") or "", "trashed": False}
             row["receipt_id"] = fid
             self.uploads_by_expense.setdefault(eid, []).append(fid)
-            self.receipt_ops[eid] = {"opId": op_id, "fileId": fid, "replacedFileId": old_id if old_id and old_id != fid else "", "cleanupFailed": False}
+            pending = [p for p in prior if p != fid]
+            self.receipt_ops[eid] = {"opId": op_id, "fileId": fid,
+                                     "replacedFileId": old_id if old_id and old_id != fid else "",
+                                     "cleanupFailed": len(pending) > 0, "pendingCleanup": pending}
             trash_old = False
-            cleanup_failed = False
             if old_id and old_id != fid:
                 if self.fail_trash:
-                    cleanup_failed = True
-                else:
+                    if old_id not in pending:
+                        pending.append(old_id)
+                elif self.alive_file(old_id):
                     self.files[old_id]["trashed"] = True
                     trash_old = True
-            self.receipt_ops[eid]["cleanupFailed"] = cleanup_failed
+            self.receipt_ops[eid]["pendingCleanup"] = pending
+            self.receipt_ops[eid]["cleanupFailed"] = len(pending) > 0
             return {"fileId": fid, "opId": op_id, "reused": False,
                     "replacedFileId": old_id if old_id and old_id != fid else "",
-                    "trashOld": trash_old, "cleanupFailed": cleanup_failed}
+                    "trashOld": trash_old, "cleanupFailed": len(pending) > 0, "pendingCleanup": pending}
+        if action == "receipts.cleanup":
+            eid = str(payload.get("expenseId") or "")
+            st = self.receipt_ops.get(eid)
+            if not st:
+                return {"cleaned": [], "remaining": [], "cleanupFailed": False}
+            active_refs = {str(r.get("receipt_id") or "") for r in self.expense_rows.values()}
+            active = str(st.get("fileId") or "")
+            cleaned = []
+            remaining = []
+            for fid in self.cleanup_list(st):
+                if not fid or fid == active or fid in active_refs:
+                    continue
+                if self.fail_trash:
+                    remaining.append(fid)
+                else:
+                    if self.alive_file(fid):
+                        self.files[fid]["trashed"] = True
+                    cleaned.append(fid)
+            st["pendingCleanup"] = remaining
+            st["cleanupFailed"] = len(remaining) > 0
+            if str(st.get("replacedFileId") or "") not in remaining:
+                st["replacedFileId"] = ""
+            return {"cleaned": cleaned, "remaining": remaining, "cleanupFailed": len(remaining) > 0}
         if action == "receipts.get":
             eid = str(payload.get("expenseId") or "")
             row = self.expense_rows.get(eid)
@@ -570,6 +622,26 @@ def wait_synced(page, timeout=8.0):
 
 def wait_boot(page, timeout=10.0):
     page.wait_for_function("window.__bp && !document.getElementById('app').hidden", timeout=int(timeout * 1000))
+
+
+def set_expense_month_open(page, exp_id):
+    """지출 탭·2026-12·해당 지출 카드 펼침까지 맞춘다."""
+    open_tab(page, "expense")
+    page.evaluate("window.__bp.ui.expensePeriod = '2026-12'; window.__bp.render();")
+    page.wait_for_timeout(120)
+    page.evaluate("(id) => window.__bp.setExpenseCardOpen(id, true)", exp_id)
+    page.wait_for_timeout(80)
+
+
+def save_expense_receipt(page, exp_id, file_path):
+    """지출 수정 모달에서 영수증 사진을 첨부해 저장한다."""
+    page.click('[data-action="edit-expense"][data-id="%s"]' % exp_id)
+    page.wait_for_timeout(160)
+    page.locator("input[data-receipt-input]").first.set_input_files(str(file_path))
+    wait_until(lambda: page.evaluate("(() => { const st = document.getElementById('ocr-status'); return st && /사진은 첨부|영수증에서 읽음|읽지 못|키를 설정/.test(st.textContent); })()"), 6)
+    page.wait_for_timeout(80)
+    page.evaluate("document.querySelector('form[data-form=\"expense\"]').requestSubmit()")
+    wait_until(lambda: page.evaluate("document.getElementById('sheet').hidden"), 2)
 
 
 def load_app(page, base, mock_port, token="test-token", fresh=True):
@@ -1115,12 +1187,23 @@ def main():
             page.wait_for_timeout(150)
             page.evaluate("document.querySelector('form[data-form=\"expense\"]').requestSubmit()")
             wait_until(lambda: page.evaluate("document.getElementById('sheet').hidden"), 2)
-            wait_until(lambda: page.evaluate("window.__bp.readOutbox().length === 0 && window.__bp.bgState.inflight === 0"), 6)
+            clean9d = wait_until(lambda: page.evaluate("window.__bp.readOutbox().find(x => x.action === 'receipts.cleanup' && x.payload.expenseId === 'E002')"), 5)
+            wait_until(lambda: page.evaluate("window.__bp.readOutbox().length === 1 && window.__bp.bgState.inflight === 0"), 6)
             wait_inflight_done(page, 4)
             mock.fail_trash = False
             rep3 = page.evaluate("window.__bp.store.expenses().find(x => x.id === 'E002').receipt")
             chk.ok("9 구 파일 정리 실패해도 새 파일 교체·시트 갱신은 성공(cleanupFailed)", rep3 and rep3.get("id") != cur_fid and rep3.get("pending") is False and mock.expense_rows["E002"]["receipt_id"] == rep3.get("id") and mock.files[cur_fid]["trashed"] is False, (rep3, mock.files.get(cur_fid)))
+            chk.ok("9d 정리 실패는 업로드와 분리된 수동 정리 대기 작업으로 보존", bool(clean9d) and clean9d.get("kindLabel") == "영수증 정리" and (clean9d.get("lastError") or "") == "", clean9d)
+            open_tab(page, "settings")
+            page.evaluate("document.querySelector('details.acc-outbox').open = true"); page.wait_for_timeout(120)
+            page.click('[data-action="retry-outbox"][data-id="%s"]' % clean9d["id"])
+            wait_until(lambda: page.evaluate("window.__bp.readOutbox().length === 0 && window.__bp.bgState.inflight === 0"), 5)
+            wait_inflight_done(page, 4)
+            chk.ok("9d 수동 정리 재시도 → 구 파일만 휴지통·활성 파일 유지·재업로드 없음", mock.files[cur_fid]["trashed"] is True and mock.files[rep3["id"]]["trashed"] is False and mock.expense_rows["E002"]["receipt_id"] == rep3["id"] and page.evaluate("window.__bp.readOutbox().length") == 0)
             cur_fid = rep3.get("id")
+            open_tab(page, "expense")
+            page.evaluate("window.__bp.ui.expensePeriod = '2026-12'; window.__bp.render();"); page.wait_for_timeout(120)
+            page.evaluate("window.__bp.setExpenseCardOpen('E002', true)"); page.wait_for_timeout(80)
 
             # ---------- 9e. 구버전 교체 재시도(base 불일치) 차단 ----------
             mock.offline_all = True
@@ -1621,6 +1704,379 @@ def main():
             }""")
             chk.ok("15 장부 연도 미제공: 달력 월 그대로 명시 반환·라벨은 기간 연도로 표시(undefined 없음)", miss["explicit"] == "2027-01" and miss["undef"] == "2027-01" and miss["none"] == "2027-01" and miss["ly"] is None and "undefined" not in miss["label"] and "2027년 2월" in miss["label"] and miss["persisted"] is False, miss)
             ctx3.close()
+
+            # =========================================================
+            # 보완 2-1 (#8) 두 오프라인 신규 회원 생성 — 재시작·응답 유실 포함 정확히 1회씩
+            # =========================================================
+            ctx4 = browser.new_context(viewport={"width": 390, "height": 844}, service_workers="block")
+            page4 = ctx4.new_page(); page4.on("pageerror", lambda e: errors.append("ctx4:" + str(e)))
+            load_app(page4, base, mock_port)
+            wait_synced(page4, 6)
+            mock.offline_all = True
+            open_tab(page4, "members")
+            for nm in ["오프라인신규A", "오프라인신규B"]:
+                page4.click('[data-action="add-member"]'); page4.wait_for_timeout(160)
+                page4.fill("#new-member-name", nm)
+                page4.evaluate("document.querySelector('form[data-form=\"member-add\"]').requestSubmit()")
+                wait_until(lambda: page4.evaluate("document.getElementById('sheet').hidden"), 2)
+                page4.wait_for_timeout(120)
+            wait_until(lambda: page4.evaluate("window.__bp.readOutbox().filter(x => x.action === 'members.save').length >= 2"), 4)
+            wait_inflight_done(page4, 4)
+            out4 = page4.evaluate("window.__bp.readOutbox().filter(x => x.action === 'members.save')")
+            chk.ok("16 두 오프라인 신규 회원: 서로 다른 outbox 항목·opId·tempId로 분리(합쳐지지 않음)",
+                   len(out4) == 2 and out4[0]["opId"] != out4[1]["opId"] and out4[0]["id"] != out4[1]["id"]
+                   and bool(out4[0]["payload"].get("tempId")) and bool(out4[1]["payload"].get("tempId"))
+                   and out4[0]["payload"]["tempId"] != out4[1]["payload"]["tempId"]
+                   and "id" not in out4[0]["payload"] and "id" not in out4[1]["payload"], out4)
+            tempA4, tempB4 = out4[0]["payload"]["tempId"], out4[1]["payload"]["tempId"]
+            opA4, opB4 = out4[0]["opId"], out4[1]["opId"]
+            page4.reload(); wait_boot(page4); page4.wait_for_timeout(450)
+            after4 = page4.evaluate("window.__bp.readOutbox().filter(x => x.action === 'members.save')")
+            chk.ok("16 앱 재시작 뒤에도 두 신규 회원 대기 항목·opId·tempId 유지",
+                   len(after4) == 2 and sorted(x["opId"] for x in after4) == sorted([opA4, opB4])
+                   and sorted(x["payload"]["tempId"] for x in after4) == sorted([tempA4, tempB4]), after4)
+            mock.offline_all = False
+            mock.response_lost_pred = lambda action, payload: action == "members.save" and not payload.get("id") and payload.get("name") == "오프라인신규B"
+            open_tab(page4, "settings")
+            page4.evaluate("document.querySelector('details.acc-outbox').open = true"); page4.wait_for_timeout(120)
+            page4.click("#outbox-flush-all")
+            wait_until(lambda: page4.evaluate("window.__bp.readOutbox().some(x => x.action === 'members.save' && x.lastError)"), 5)
+            wait_inflight_done(page4, 4)
+            mid4 = page4.evaluate("window.__bp.readOutbox()")
+            chk.ok("16 전체 재시도 중 응답 유실: 서버엔 B 1명 생성·클라이언트는 B 항목 유지(A는 전송 완료)",
+                   len([m for m in mock.members if m["name"] == "오프라인신규A"]) == 1
+                   and len([m for m in mock.members if m["name"] == "오프라인신규B"]) == 1
+                   and len(mid4) == 1 and mid4[0]["payload"].get("name") == "오프라인신규B" and mid4[0]["opId"] == opB4,
+                   (mid4, [m["name"] for m in mock.members][-4:]))
+            mock.response_lost_pred = None
+            page4.evaluate("document.querySelector('details.acc-outbox').open = true"); page4.wait_for_timeout(100)
+            page4.click("#outbox-flush-all")
+            wait_until(lambda: page4.evaluate("window.__bp.readOutbox().length === 0 && window.__bp.bgState.inflight === 0"), 6)
+            wait_inflight_done(page4, 4)
+            page4.wait_for_timeout(250)
+            srvA4 = [m for m in mock.members if m["name"] == "오프라인신규A"]
+            srvB4 = [m for m in mock.members if m["name"] == "오프라인신규B"]
+            local4 = page4.evaluate("window.__bp.store.members().filter(m => m.name === '오프라인신규A' || m.name === '오프라인신규B').map(m => ({id: m.id, name: m.name}))")
+            chk.ok("16 응답 유실 뒤 같은 opId 재시도 → 서로 다른 2명 정확히 1회씩 생성·큐 비움",
+                   len(srvA4) == 1 and len(srvB4) == 1 and srvA4[0]["id"] != srvB4[0]["id"]
+                   and page4.evaluate("window.__bp.readOutbox().length") == 0
+                   and sorted(m["id"] for m in local4) == sorted([srvA4[0]["id"], srvB4[0]["id"]]), (srvA4, srvB4, local4))
+            ctx4.close()
+
+            # =========================================================
+            # 보완 2-2 (#8) 개별 재시도 시 서버 할당 ID 유실·후속 입금 UNKNOWN_MEMBER 방지
+            # =========================================================
+            ctx5 = browser.new_context(viewport={"width": 390, "height": 844}, service_workers="block")
+            page5 = ctx5.new_page(); page5.on("pageerror", lambda e: errors.append("ctx5:" + str(e)))
+            load_app(page5, base, mock_port)
+            wait_synced(page5, 6)
+            mock.offline_all = True
+            open_tab(page5, "members")
+            page5.click('[data-action="add-member"]'); page5.wait_for_timeout(160)
+            page5.fill("#new-member-name", "개별재시도회원")
+            page5.evaluate("document.querySelector('form[data-form=\"member-add\"]').requestSubmit()")
+            wait_until(lambda: page5.evaluate("document.getElementById('sheet').hidden"), 2)
+            wait_until(lambda: page5.evaluate("window.__bp.readOutbox().some(x => x.action === 'members.save' && x.payload.name === '개별재시도회원')"), 4)
+            wait_inflight_done(page5, 4)
+            temp5 = page5.evaluate("window.__bp.store.members().find(m => m.name === '개별재시도회원').id")
+            create5 = page5.evaluate("window.__bp.readOutbox().find(x => x.action === 'members.save' && x.payload.name === '개별재시도회원')")
+            chk.ok("17a 오프라인 신규 회원: outbox 생성 항목에 tempId·opId, payload에 서버 id 없음",
+                   bool(create5) and create5["payload"].get("tempId") == temp5 and "id" not in create5["payload"] and bool(create5["opId"]), (temp5, create5))
+            open_tab(page5, "members")
+            page5.click('.member-row[data-id="%s"] .member-main' % temp5); page5.wait_for_timeout(180)
+            page5.fill("#mem-name", "개별재시도회원수정")
+            page5.evaluate("document.querySelector('form[data-form=\"member-edit\"]').requestSubmit()")
+            wait_until(lambda: page5.evaluate("document.getElementById('sheet').hidden"), 2)
+            page5.wait_for_timeout(120)
+            open_tab(page5, "dues")
+            page5.evaluate("window.__bp.ui.duesPeriod = '2026-12'; window.__bp.render();"); page5.wait_for_timeout(120)
+            page5.click('[data-action="add-payment"]'); page5.wait_for_timeout(160)
+            page5.click('.member-chip[data-id="%s"]' % temp5)
+            page5.fill("#pay-paid-at", "2026-12-22"); page5.fill("#pay-amount", "2222"); page5.fill("#pay-memo", "재시도전입금")
+            page5.evaluate("document.querySelector('form[data-form=\"payment\"]').requestSubmit()")
+            wait_until(lambda: page5.evaluate("document.getElementById('sheet').hidden"), 2); page5.wait_for_timeout(120)
+            page5.click('[data-action="add-payment"]'); page5.wait_for_timeout(160)
+            page5.click('.member-chip[data-id="M02"]')
+            page5.fill("#pay-paid-at", "2026-12-22"); page5.fill("#pay-amount", "1234"); page5.fill("#pay-memo", "무관대기입금")
+            page5.evaluate("document.querySelector('form[data-form=\"payment\"]').requestSubmit()")
+            wait_until(lambda: page5.evaluate("document.getElementById('sheet').hidden"), 2)
+            wait_until(lambda: page5.evaluate("window.__bp.readOutbox().length >= 4"), 4)
+            wait_inflight_done(page5, 4)
+            pre5 = page5.evaluate("window.__bp.readOutbox().map(x => ({id:x.id, action:x.action, opId:x.opId, payload:x.payload}))")
+            payBefore5 = next((x for x in pre5 if x["action"] == "payments.save" and x["payload"].get("memo") == "재시도전입금"), None)
+            editBefore5 = next((x for x in pre5 if x["action"] == "members.save" and x["payload"].get("id") == temp5), None)
+            chk.ok("17b 오프라인 대기: 생성 + 회원 편집(id=tempId) + 후속 입금(memberId=tempId) + 무관 입금이 큐에 공존",
+                   len(pre5) == 4 and payBefore5 is not None and payBefore5["payload"].get("memberId") == temp5
+                   and editBefore5 is not None and editBefore5["payload"].get("name") == "개별재시도회원수정", pre5)
+            page5.reload(); wait_boot(page5); page5.wait_for_timeout(450)
+            after5 = page5.evaluate("window.__bp.readOutbox().map(x => ({id:x.id, action:x.action, payload:x.payload}))")
+            chk.ok("17c 재시작 뒤에도 생성·편집·입금 대기 유지(임시ID 참조 그대로)",
+                   len(after5) == 4 and any(x["action"] == "members.save" and not x["payload"].get("id") and x["payload"].get("tempId") == temp5 for x in after5)
+                   and any(x["action"] == "payments.save" and x["payload"].get("memo") == "재시도전입금" and x["payload"].get("memberId") == temp5 for x in after5), after5)
+            mock.offline_all = False
+            open_tab(page5, "settings")
+            page5.evaluate("document.querySelector('details.acc-outbox').open = true"); page5.wait_for_timeout(120)
+            page5.click('[data-action="retry-outbox"][data-id="%s"]' % create5["id"])
+            wait_until(lambda: page5.evaluate("(id) => !window.__bp.readOutbox().some(x => x.id === id)", create5["id"]), 5)
+            wait_inflight_done(page5, 4)
+            srvMem5 = [m for m in mock.members if m["name"] in ("개별재시도회원", "개별재시도회원수정")]
+            map5 = page5.evaluate("window.__bp.readIdMap()")
+            mid5 = page5.evaluate("window.__bp.readOutbox().map(x => ({id:x.id, action:x.action, payload:x.payload}))")
+            editMid5 = next((x for x in mid5 if x["action"] == "members.save" and x["payload"].get("name") == "개별재시도회원수정"), None)
+            payMid5 = next((x for x in mid5 if x["action"] == "payments.save" and x["payload"].get("memo") == "재시도전입금"), None)
+            chk.ok("17d 개별 재시도 성공 → tempId→서버ID 매핑 영속화·서버에 회원 1명",
+                   len(srvMem5) == 1 and bool(map5.get(temp5)) and map5[temp5]["serverId"] == srvMem5[0]["id"], (srvMem5, map5.get(temp5)))
+            chk.ok("17e 재시도 직후 로컬 참조·대기 편집·대기 입금·무관 입금이 서버 ID로 일괄 치환(이름 매칭 아님)",
+                   page5.evaluate("(tid) => !window.__bp.store.members().some(m => m.id === tid)", temp5)
+                   and page5.evaluate("(sid) => window.__bp.store.members().some(m => m.id === sid && m.name === '개별재시도회원수정')", srvMem5[0]["id"])
+                   and editMid5 is not None and editMid5["payload"].get("id") == srvMem5[0]["id"]
+                   and payMid5 is not None and payMid5["payload"].get("memberId") == srvMem5[0]["id"]
+                   and any(x["action"] == "payments.save" and x["payload"].get("memo") == "무관대기입금" and x["payload"].get("memberId") == "M02" for x in mid5), (editMid5, payMid5, mid5))
+            open_tab(page5, "settings")
+            page5.evaluate("document.querySelector('details.acc-outbox').open = true"); page5.wait_for_timeout(120)
+            page5.click('[data-action="retry-outbox"][data-id="%s"]' % payMid5["id"])
+            wait_until(lambda: page5.evaluate("(id) => !window.__bp.readOutbox().some(x => x.id === id)", payMid5["id"]), 5)
+            wait_inflight_done(page5, 4)
+            srvPay5 = [p for p in mock.payments.values() if p.get("memo") == "재시도전입금"]
+            chk.ok("17f 개별 재시도 후 후속 입금(재시도 전 입력)이 UNKNOWN_MEMBER 없이 서버 반영",
+                   len(srvPay5) == 1 and srvPay5[0]["memberId"] == srvMem5[0]["id"] and srvPay5[0]["amount"] == 2222, srvPay5)
+            open_tab(page5, "dues")
+            page5.evaluate("window.__bp.ui.duesPeriod = '2026-12'; window.__bp.render();"); page5.wait_for_timeout(120)
+            page5.click('[data-action="add-payment"]'); page5.wait_for_timeout(160)
+            page5.click('.member-chip[data-id="%s"]' % srvMem5[0]["id"])
+            page5.fill("#pay-paid-at", "2026-12-22"); page5.fill("#pay-amount", "3333"); page5.fill("#pay-memo", "재시도후입금")
+            page5.evaluate("document.querySelector('form[data-form=\"payment\"]').requestSubmit()")
+            wait_until(lambda: page5.evaluate("document.getElementById('sheet').hidden"), 2)
+            wait_until(lambda: any(p.get("memo") == "재시도후입금" for p in mock.payments.values()), 5)
+            wait_inflight_done(page5, 5)
+            srvPay5b = [p for p in mock.payments.values() if p.get("memo") == "재시도후입금"]
+            chk.ok("17g 개별 재시도 후 새로 입력한 입금도 서버 ID로 정상 반영",
+                   len(srvPay5b) == 1 and srvPay5b[0]["memberId"] == srvMem5[0]["id"]
+                   and any(c for c in mock.calls_of("payments.save") if c[2].get("memo") == "재시도후입금" and c[2].get("memberId") == srvMem5[0]["id"])
+                   and page5.evaluate("!window.__bp.readOutbox().some(x => x.payload && x.payload.memo === '재시도후입금')"), srvPay5b)
+            open_tab(page5, "settings")
+            page5.evaluate("document.querySelector('details.acc-outbox').open = true"); page5.wait_for_timeout(120)
+            page5.click("#outbox-flush-all")
+            wait_until(lambda: page5.evaluate("window.__bp.readOutbox().length === 0 && window.__bp.bgState.inflight === 0"), 6)
+            wait_inflight_done(page5, 4)
+            srvMem5b = next(m for m in mock.members if m["id"] == srvMem5[0]["id"])
+            chk.ok("17h 남은 대기 편집·무관 입금까지 전체 재시도 → 편집 반영·큐 비움·UNKNOWN_MEMBER 오류 없음",
+                   srvMem5b["name"] == "개별재시도회원수정"
+                   and any(p.get("memo") == "무관대기입금" for p in mock.payments.values())
+                   and page5.evaluate("window.__bp.readOutbox().length") == 0, (srvMem5b, page5.evaluate("window.__bp.readOutbox()")))
+            ctx5.close()
+
+            # =========================================================
+            # 보완 2-3 (#9) 연속 영수증 교체 A 응답 유실 → B 개별/전체 재시도
+            # =========================================================
+            with mock.lock:
+                mock.meta["year"] = 2026
+            ctx6 = browser.new_context(viewport={"width": 390, "height": 844}, service_workers="block")
+            page6 = ctx6.new_page(); page6.on("pageerror", lambda e: errors.append("ctx6:" + str(e)))
+            load_app(page6, base, mock_port)
+            wait_synced(page6, 6)
+            f1_18 = mock.expense_rows["E002"]["receipt_id"]
+            mock.response_lost_pred = lambda action, payload: action == "receipts.upload" and payload.get("baseFileId") == f1_18
+            set_expense_month_open(page6, "E002")
+            save_expense_receipt(page6, "E002", r1)
+            aFail18 = wait_until(lambda: page6.evaluate("window.__bp.readOutbox().find(x => x.action === 'receipts.upload' && x.lastError)"), 5)
+            wait_inflight_done(page6, 5)
+            mock.response_lost_pred = None
+            f2_18 = mock.expense_rows["E002"]["receipt_id"]
+            opA18 = aFail18["opId"] if aFail18 else ""
+            chk.ok("18a A 커밋 뒤 응답 유실: 서버 파일은 F2로 바뀌었지만 클라이언트는 A 대기·기준 F1 유지",
+                   bool(aFail18) and f2_18 != f1_18 and mock.files[f2_18]["trashed"] is False
+                   and page6.evaluate("window.__bp.readOutbox().length") == 1, (opA18, f1_18, f2_18))
+            set_expense_month_open(page6, "E002")
+            save_expense_receipt(page6, "E002", r2)
+            bFail18 = wait_until(lambda: page6.evaluate("window.__bp.readOutbox().find(x => x.action === 'receipts.upload' && x.lastError)"), 5)
+            wait_inflight_done(page6, 5)
+            opB18 = bFail18["opId"] if bFail18 else ""
+            blobsBefore18 = page6.evaluate("""async (ops) => { const o = {}; for (const op of ops) { const b = await window.__bp.idb.get(window.__bp.pendingReceiptImageKey('E002', op)); o[op] = b ? b.size : 0; } return o; }""", [opA18, opB18])
+            chk.ok("18b A 대체 후 B 대기: B가 A의 opId 사슬(predecessorOpIds)·대체 이미지 키를 보존하고 F1 기준으로 막힘",
+                   bool(bFail18) and opB18 != opA18 and bFail18["payload"].get("baseFileId") == f1_18
+                   and opA18 in (bFail18.get("predecessorOpIds") or []) and len(bFail18.get("supersededImageKeys") or []) >= 1
+                   and blobsBefore18.get(opA18, 0) > 0 and blobsBefore18.get(opB18, 0) > 0,
+                   (bFail18 and {k: bFail18.get(k) for k in ("opId", "predecessorOpIds", "supersededImageKeys")}, blobsBefore18))
+            upBeforeRetry18 = len(mock.uploads_by_expense.get("E002", []))
+            page6.reload(); wait_boot(page6); page6.wait_for_timeout(500)
+            persist18 = page6.evaluate("window.__bp.readOutbox().find(x => x.action === 'receipts.upload')")
+            chk.ok("18c 재시작 뒤에도 B의 predecessorOpIds·baseFileId(F1)·pending 이미지 유지",
+                   bool(persist18) and persist18["opId"] == opB18 and persist18["payload"].get("baseFileId") == f1_18
+                   and opA18 in (persist18.get("predecessorOpIds") or []),
+                   persist18 and {k: persist18.get(k) for k in ("opId", "predecessorOpIds", "baseFileId")})
+            open_tab(page6, "settings")
+            page6.evaluate("document.querySelector('details.acc-outbox').open = true"); page6.wait_for_timeout(120)
+            page6.click('[data-action="retry-outbox"][data-id="%s"]' % persist18["id"])
+            wait_until(lambda: page6.evaluate("window.__bp.readOutbox().length === 0 && window.__bp.bgState.inflight === 0"), 7)
+            wait_inflight_done(page6, 5)
+            fin18 = page6.evaluate("window.__bp.store.expenses().find(x => x.id === 'E002').receipt")
+            f3_18 = mock.expense_rows["E002"]["receipt_id"]
+            recCalls18 = [c for c in mock.calls_of("receipts.upload") if "reconcile" in (c[2] or {}) and c[2].get("opId") == opA18]
+            upAfter18 = len(mock.uploads_by_expense.get("E002", []))
+            blobsAfter18 = page6.evaluate("""async (ops) => { const o = {}; for (const op of ops) { const b = await window.__bp.idb.get(window.__bp.pendingReceiptImageKey('E002', op)); o[op] = b ? b.size : 0; } return o; }""", [opA18, opB18])
+            chk.ok("18d 개별 재시도: 증명된 A만 reconcile → B를 정확히 1회 업로드(F3)·시트/로컬 일치",
+                   len(recCalls18) == 1 and upAfter18 == upBeforeRetry18 + 1 and f3_18 != f2_18 and f3_18 != f1_18
+                   and bool(fin18) and fin18.get("id") == f3_18 and fin18.get("pending") is False and fin18.get("uploaded") is True
+                   and mock.files[f3_18]["trashed"] is False, (len(recCalls18), upBeforeRetry18, upAfter18, fin18))
+            chk.ok("18e B 성공 뒤 대체된 A·B pending blob 모두 제거(잔류 0)·구 F2 정리·대기 정리 작업 없음",
+                   blobsAfter18.get(opA18, 0) == 0 and blobsAfter18.get(opB18, 0) == 0
+                   and mock.files[f2_18]["trashed"] is True and page6.evaluate("window.__bp.readOutbox().length") == 0,
+                   (blobsAfter18, mock.files[f2_18]["trashed"]))
+
+            # ---------- 18f. 전체 재시도 경로 ----------
+            fbase18f = f3_18
+            up0_18f = len(mock.uploads_by_expense.get("E002", []))
+            mock.response_lost_pred = lambda action, payload: action == "receipts.upload" and payload.get("baseFileId") == fbase18f
+            set_expense_month_open(page6, "E002")
+            save_expense_receipt(page6, "E002", r3)
+            aFail18f = wait_until(lambda: page6.evaluate("window.__bp.readOutbox().find(x => x.action === 'receipts.upload' && x.lastError)"), 5)
+            wait_inflight_done(page6, 5)
+            mock.response_lost_pred = None
+            fmid18f = mock.expense_rows["E002"]["receipt_id"]
+            opA18f = aFail18f["opId"] if aFail18f else ""
+            set_expense_month_open(page6, "E002")
+            save_expense_receipt(page6, "E002", r4)
+            bFail18f = wait_until(lambda: page6.evaluate("window.__bp.readOutbox().find(x => x.action === 'receipts.upload' && x.lastError)"), 5)
+            wait_inflight_done(page6, 5)
+            page6.reload(); wait_boot(page6); page6.wait_for_timeout(500)
+            open_tab(page6, "settings")
+            page6.evaluate("document.querySelector('details.acc-outbox').open = true"); page6.wait_for_timeout(120)
+            page6.click("#outbox-flush-all")
+            wait_until(lambda: page6.evaluate("window.__bp.readOutbox().length === 0 && window.__bp.bgState.inflight === 0"), 7)
+            wait_inflight_done(page6, 5)
+            fin18f = page6.evaluate("window.__bp.store.expenses().find(x => x.id === 'E002').receipt")
+            fend18f = mock.expense_rows["E002"]["receipt_id"]
+            recCalls18f = [c for c in mock.calls_of("receipts.upload") if "reconcile" in (c[2] or {}) and c[2].get("opId") == opA18f]
+            chk.ok("18f 전체 재시도 경로도 A reconcile 후 B를 정확히 1회 업로드(F4)·시트/로컬 일치",
+                   bool(bFail18f) and fmid18f != fbase18f and len(recCalls18f) == 1
+                   and len(mock.uploads_by_expense.get("E002", [])) == up0_18f + 2
+                   and fend18f != fmid18f and bool(fin18f) and fin18f.get("id") == fend18f and fin18f.get("pending") in (False, None)
+                   and page6.evaluate("window.__bp.readOutbox().length") == 0,
+                   (len(recCalls18f), up0_18f, len(mock.uploads_by_expense.get("E002", [])), fin18f))
+
+            # ---------- 18g. 다른 기기 변경에 대한 보호 유지 ----------
+            fbase18g = fend18f
+            mock.response_lost_pred = lambda action, payload: action == "receipts.upload" and payload.get("baseFileId") == fbase18g
+            set_expense_month_open(page6, "E002")
+            save_expense_receipt(page6, "E002", r1)
+            aFail18g = wait_until(lambda: page6.evaluate("window.__bp.readOutbox().find(x => x.action === 'receipts.upload' && x.lastError)"), 5)
+            wait_inflight_done(page6, 5)
+            mock.response_lost_pred = None
+            set_expense_month_open(page6, "E002")
+            save_expense_receipt(page6, "E002", r2)
+            bFail18g = wait_until(lambda: page6.evaluate("window.__bp.readOutbox().find(x => x.action === 'receipts.upload' && x.lastError)"), 5)
+            wait_inflight_done(page6, 5)
+            mock.files["OTHERFILE2"] = {"dataUrl": jpeg_data_url((5, 5, 5)), "trashed": False}
+            mock.expense_rows["E002"]["receipt_id"] = "OTHERFILE2"
+            mock.receipt_ops["E002"] = {"opId": "other-device-op2", "fileId": "OTHERFILE2", "replacedFileId": "", "cleanupFailed": False, "pendingCleanup": []}
+            upBefore18g = len(mock.uploads_by_expense.get("E002", []))
+            page6.reload(); wait_boot(page6); page6.wait_for_timeout(500)
+            open_tab(page6, "settings")
+            page6.evaluate("document.querySelector('details.acc-outbox').open = true"); page6.wait_for_timeout(120)
+            retry18g = page6.evaluate("window.__bp.readOutbox().find(x => x.action === 'receipts.upload')")
+            page6.click('[data-action="retry-outbox"][data-id="%s"]' % retry18g["id"])
+            wait_until(lambda: page6.evaluate("window.__bp.readOutbox().some(x => x.action === 'receipts.upload' && /다릅니다/.test(x.lastError || ''))"), 6)
+            wait_inflight_done(page6, 5)
+            out18g = page6.evaluate("window.__bp.readOutbox()")
+            chk.ok("18g 다른 기기 변경 보호: 증명 안 되는 전임 작업은 reconcile 거절·B 덮어쓰기 없음·최신 파일 유지",
+                   mock.expense_rows["E002"]["receipt_id"] == "OTHERFILE2" and mock.files["OTHERFILE2"]["trashed"] is False
+                   and len(mock.uploads_by_expense.get("E002", [])) == upBefore18g
+                   and any(x["action"] == "receipts.upload" for x in out18g),
+                   (mock.expense_rows["E002"]["receipt_id"], upBefore18g, len(mock.uploads_by_expense.get("E002", [])), [x.get("lastError") for x in out18g]))
+            page6.evaluate("window.__bp.writeOutbox([]); window.__bp.updateSyncStatus();")
+            page6.evaluate("window.__bp.refreshFromServer({quiet:true})"); page6.wait_for_timeout(400)
+            ctx6.close()
+
+            # =========================================================
+            # 보완 2-4 (#9) 대체된 구 사진 정리 대기·수동 정리·오프라인 pending blob 제거
+            # =========================================================
+            ctx7 = browser.new_context(viewport={"width": 390, "height": 844}, service_workers="block")
+            page7 = ctx7.new_page(); page7.on("pageerror", lambda e: errors.append("ctx7:" + str(e)))
+            load_app(page7, base, mock_port)
+            wait_synced(page7, 6)
+            set_expense_month_open(page7, "E003")
+            save_expense_receipt(page7, "E003", r1)
+            wait_until(lambda: page7.evaluate("window.__bp.readOutbox().length === 0 && window.__bp.bgState.inflight === 0"), 6)
+            wait_inflight_done(page7, 4)
+            e3_1 = mock.expense_rows["E003"]["receipt_id"]
+            chk.ok("19a 사전: E003 초기 영수증 F1 업로드", bool(e3_1) and mock.files[e3_1]["trashed"] is False, e3_1)
+            mock.fail_trash = True
+            set_expense_month_open(page7, "E003")
+            save_expense_receipt(page7, "E003", r2)
+            cleanTask19 = wait_until(lambda: page7.evaluate("window.__bp.readOutbox().find(x => x.action === 'receipts.cleanup' && x.payload.expenseId === 'E003')"), 5)
+            wait_until(lambda: page7.evaluate("window.__bp.readOutbox().length === 1 && window.__bp.bgState.inflight === 0"), 6)
+            wait_inflight_done(page7, 4)
+            e3_2 = mock.expense_rows["E003"]["receipt_id"]
+            chk.ok("19b F1→F2 구 파일 휴지통 실패: 새 파일 F2 확정·업로드 성공, 구 F1 잔존",
+                   e3_2 != e3_1 and mock.files[e3_2]["trashed"] is False and mock.files[e3_1]["trashed"] is False
+                   and page7.evaluate("window.__bp.store.expenses().find(x => x.id === 'E003').receipt.pending") is False, (e3_1, e3_2))
+            chk.ok("19c 정리 실패가 업로드와 분리된 수동 정리 대기 작업으로 보존",
+                   bool(cleanTask19) and cleanTask19.get("kindLabel") == "영수증 정리" and (cleanTask19.get("lastError") or "") == ""
+                   and page7.evaluate("window.__bp.readOutbox().length") == 1
+                   and page7.evaluate("window.__bp.store.expenses().find(x => x.id === 'E003').receipt.id") == e3_2, cleanTask19)
+            open_tab(page7, "settings")
+            page7.evaluate("document.querySelector('details.acc-outbox').open = true"); page7.wait_for_timeout(120)
+            chk.ok("19d 설정 미전송 목록에 '영수증 정리' 대기·재시도 버튼 표시",
+                   "영수증 정리" in page7.inner_text("details.acc-outbox") and page7.locator('[data-action="retry-outbox"][data-id="%s"]' % cleanTask19["id"]).count() == 1,
+                   page7.inner_text("details.acc-outbox")[:180].replace("\n", " | "))
+            mock.fail_trash = False
+            set_expense_month_open(page7, "E003")
+            save_expense_receipt(page7, "E003", r3)
+            wait_until(lambda: page7.evaluate("window.__bp.readOutbox().filter(x => x.action === 'receipts.cleanup').length === 1 && window.__bp.readOutbox().length === 1 && window.__bp.bgState.inflight === 0"), 6)
+            wait_inflight_done(page7, 4)
+            e3_3 = mock.expense_rows["E003"]["receipt_id"]
+            st19 = mock.receipt_ops.get("E003", {})
+            chk.ok("19e F2→F3 성공 뒤에도 F1 정리 대기 유지(F2는 휴지통)·현재 파일 F3",
+                   e3_3 != e3_2 and mock.files[e3_3]["trashed"] is False and mock.files[e3_2]["trashed"] is True
+                   and mock.files[e3_1]["trashed"] is False and e3_1 in (st19.get("pendingCleanup") or [])
+                   and st19.get("cleanupFailed") is True, (e3_1, e3_2, e3_3, st19))
+            upBefore19 = len(mock.uploads_by_expense.get("E003", []))
+            open_tab(page7, "settings")
+            page7.evaluate("document.querySelector('details.acc-outbox').open = true"); page7.wait_for_timeout(120)
+            page7.click('[data-action="retry-outbox"][data-id="%s"]' % cleanTask19["id"])
+            wait_until(lambda: page7.evaluate("window.__bp.readOutbox().length === 0 && window.__bp.bgState.inflight === 0"), 6)
+            wait_inflight_done(page7, 4)
+            alive19 = [fid for fid in (e3_1, e3_2, e3_3) if not mock.files[fid]["trashed"]]
+            clCalls19 = mock.calls_of("receipts.cleanup")
+            fin19 = page7.evaluate("window.__bp.store.expenses().find(x => x.id === 'E003').receipt")
+            chk.ok("19f 수동 정리 재시도: 구 F1만 휴지통·활성 F3 유지·시트/로컬 참조 그대로·재업로드 0",
+                   mock.files[e3_1]["trashed"] is True and mock.files[e3_3]["trashed"] is False and alive19 == [e3_3]
+                   and mock.expense_rows["E003"]["receipt_id"] == e3_3 and bool(fin19) and fin19.get("id") == e3_3
+                   and len(mock.uploads_by_expense.get("E003", [])) == upBefore19
+                   and len(clCalls19) >= 1 and page7.evaluate("window.__bp.readOutbox().length") == 0, (alive19, len(clCalls19), upBefore19))
+
+            # ---------- 19g. 오프라인 A→B 대기 후 B 성공 시 대체된 A blob 제거 ----------
+            mock.offline_all = True
+            set_expense_month_open(page7, "E003")
+            save_expense_receipt(page7, "E003", r1)
+            aOff19 = wait_until(lambda: page7.evaluate("window.__bp.readOutbox().find(x => x.action === 'receipts.upload')"), 5)
+            wait_inflight_done(page7, 4)
+            opA19 = aOff19["opId"] if aOff19 else ""
+            set_expense_month_open(page7, "E003")
+            save_expense_receipt(page7, "E003", r2)
+            bOff19 = wait_until(lambda: page7.evaluate("(opA) => window.__bp.readOutbox().find(x => x.action === 'receipts.upload' && x.opId !== opA)", opA19), 5)
+            wait_inflight_done(page7, 4)
+            opB19 = bOff19["opId"] if bOff19 else ""
+            blobsOff = page7.evaluate("""async (ops) => { const o = {}; for (const op of ops) { const b = await window.__bp.idb.get(window.__bp.pendingReceiptImageKey('E003', op)); o[op] = b ? b.size : 0; } return o; }""", [opA19, opB19])
+            chk.ok("19g 오프라인 A→B 교체 대기: B가 A opId 사슬·대체 이미지 키 보존, 두 이미지 blob 공존",
+                   bool(bOff19) and opB19 != opA19 and opA19 in (bOff19.get("predecessorOpIds") or [])
+                   and len(bOff19.get("supersededImageKeys") or []) >= 1 and blobsOff.get(opA19, 0) > 0 and blobsOff.get(opB19, 0) > 0
+                   and bOff19["payload"].get("baseFileId") == e3_3,
+                   (bOff19 and {k: bOff19.get(k) for k in ("opId", "predecessorOpIds", "supersededImageKeys")}, blobsOff))
+            mock.offline_all = False
+            open_tab(page7, "settings")
+            page7.evaluate("document.querySelector('details.acc-outbox').open = true"); page7.wait_for_timeout(120)
+            page7.click('[data-action="retry-outbox"][data-id="%s"]' % bOff19["id"])
+            wait_until(lambda: page7.evaluate("window.__bp.readOutbox().length === 0 && window.__bp.bgState.inflight === 0"), 6)
+            wait_inflight_done(page7, 4)
+            e3_4 = mock.expense_rows["E003"]["receipt_id"]
+            blobsOffAfter = page7.evaluate("""async (ops) => { const o = {}; for (const op of ops) { const b = await window.__bp.idb.get(window.__bp.pendingReceiptImageKey('E003', op)); o[op] = b ? b.size : 0; } return o; }""", [opA19, opB19])
+            chk.ok("19h B 성공 뒤 대체된 A blob 포함 orphan pending blob 0·서버 파일 F4 확정",
+                   e3_4 != e3_3 and mock.files[e3_4]["trashed"] is False and mock.files[e3_3]["trashed"] is True
+                   and blobsOffAfter.get(opA19, 0) == 0 and blobsOffAfter.get(opB19, 0) == 0
+                   and page7.evaluate("window.__bp.readOutbox().length") == 0, (e3_4, blobsOffAfter))
+            ctx7.close()
 
             # =========================================================
             # 회귀: 화면 넘침·페이지 오류
