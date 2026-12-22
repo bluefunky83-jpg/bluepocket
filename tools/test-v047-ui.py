@@ -465,6 +465,9 @@ def main():
             # 재전송(설정 탭 버튼)
             page.click('.tab[data-tab="settings"]')
             page.wait_for_timeout(150)
+            # v0.4.8: 시트 연결은 기본 접힘 아코디언이라 펼친 뒤 버튼을 누른다.
+            page.click('details[data-acc="conn"] > summary')
+            page.wait_for_timeout(120)
             flushed = page.click("#outbox-flush-btn")
             emptied = wait_until(lambda: page.evaluate("window.__bp.readOutbox().length") == 0, 4)
             chk.ok("T5 대기 쓰기 재전송 후 outbox 비워짐", emptied, page.evaluate("window.__bp.readOutbox()"))

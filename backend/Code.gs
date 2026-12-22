@@ -136,6 +136,55 @@ function dateStr_(v) {
 }
 function num_(v) { return Math.round(Number(v) || 0); }
 
+/* ---------------------------------------------------------------- 회비 규칙·면제 (v0.4.8) */
+
+/** 정기회비면제 열 문자열 해석: '' | '면제' | '면제:YYYY-MM'(부터 계속) | '면제:YYYY-MM~YYYY-MM' */
+function exemptionOfCell_(v) {
+  const s = String(v == null ? '' : v).trim();
+  if (!s) return { exemptRegular: false, exemptFrom: null, exemptTo: null };
+  if (s === '면제') return { exemptRegular: true, exemptFrom: null, exemptTo: null };
+  const m = /^면제\s*:\s*(\d{4}-\d{2})(?:\s*~\s*(\d{4}-\d{2})?)?$/.exec(s);
+  if (m) return { exemptRegular: false, exemptFrom: m[1], exemptTo: m[2] || null };
+  return s.indexOf('면제') === 0
+    ? { exemptRegular: true, exemptFrom: null, exemptTo: null }
+    : { exemptRegular: false, exemptFrom: null, exemptTo: null };
+}
+/** 저장할 면제 문자열. 면제 관련 필드가 없는 요청은 기존 값(fallback)을 유지한다. */
+function exemptionCellFrom_(p, fallback) {
+  if (!p || (!('exemptRegular' in p) && !('exemptFrom' in p) && !('exemptTo' in p) && !('exemptCell' in p))) return fallback || '';
+  const from = /^\d{4}-\d{2}$/.test(String(p.exemptFrom || '')) ? String(p.exemptFrom) : '';
+  const to = from && /^\d{4}-\d{2}$/.test(String(p.exemptTo || '')) ? String(p.exemptTo) : '';
+  if (from) return '면제:' + from + (to ? '~' + to : '');
+  return p.exemptRegular ? '면제' : '';
+}
+function parseJsonSetting_(key, fallback) {
+  try {
+    const raw = getSetting_(key);
+    if (!raw) return fallback;
+    const v = JSON.parse(raw);
+    return v == null ? fallback : v;
+  } catch (e) { return fallback; }
+}
+function normalizeDuesHistory_(list) {
+  const byFrom = {};
+  (Array.isArray(list) ? list : []).forEach((r) => {
+    if (!r || !/^\d{4}-\d{2}$/.test(String(r.from || '')) || !(num_(r.amount) > 0)) return;
+    byFrom[String(r.from)] = { from: String(r.from), amount: num_(r.amount), at: String(r.at || ''), note: String(r.note || '') };
+  });
+  return Object.keys(byFrom).sort().map((k) => byFrom[k]);
+}
+function duesHistory_() { return normalizeDuesHistory_(parseJsonSetting_('DUES_HISTORY', [])); }
+function duesLog_() { const l = parseJsonSetting_('DUES_LOG', []); return Array.isArray(l) ? l : []; }
+/** 해당 월에 적용되는 정기회비. 이력이 없으면 REGULAR_DUES 설정을 쓴다. */
+function duesForPeriod_(period) {
+  const hist = duesHistory_();
+  const base = num_(getSetting_('REGULAR_DUES')) || 20000;
+  if (!hist.length) return base;
+  let hit = hist[0];
+  hist.forEach((r) => { if (r.from <= String(period)) hit = r; });
+  return hit.amount;
+}
+
 /* ---------------------------------------------------------------- 초기 설정 */
 
 /** 최초 1회: 빠진 시트와 기본 설정을 채운다. 여러 번 실행해도 기존 값은 덮어쓰지 않는다. */
@@ -264,7 +313,7 @@ function payments_() {
     try { alloc = JSON.parse(String(r[6] || '[]')); } catch (e) { alloc = []; }
     return {
       id: String(r[0]), memberId: String(r[1]),
-      kind: String(r[2]) === '특별' ? 'special' : ((String(r[2]) === '기타' || String(r[2]) === '기타수입') ? 'other' : 'regular'),
+      kind: String(r[2]) === '특별' ? 'special' : ((String(r[2]) === '기타' || String(r[2]) === '기타수입' || String(r[2]) === '비정기') ? 'other' : 'regular'),
       eventId: String(r[3] || ''), paidAt: dateStr_(r[4]), amount: num_(r[5]),
       allocations: alloc, memo: String(r[7] || ''),
     };
@@ -301,13 +350,18 @@ function expenses_() {
   });
 }
 function members_() {
-  return rows_('members').map((r) => ({
-    id: String(r[0]), name: String(r[1]), email: String(r[2] || ''),
-    role: String(r[4]), status: ({ [STATUS.ACTIVE]: 'active', [STATUS.LEFT]: 'left', [STATUS.PENDING]: 'pending', [STATUS.REJECTED]: 'rejected', [STATUS.BLOCKED]: 'blocked', [STATUS.SYSTEM]: 'system' })[String(r[5])] || 'active',
-    joined: dateStr_(r[6]), left: dateStr_(r[7]) || null,
-    exemptRegular: String(r[8]).indexOf('면제') === 0, exemptFrom: (String(r[8]).match(/^면제:(\d{4}-\d{2})$/) || [])[1] || null, treasurer: String(r[4]) === ROLE.TREASURER && String(r[5]) === STATUS.ACTIVE,
-    rejectedAt: dateStr_(r[10]) || null, rejectReason: String(r[11] || ''),
-  }));
+  return rows_('members').map((r) => {
+    const ex = exemptionOfCell_(r[8]);
+    return {
+      id: String(r[0]), name: String(r[1]), email: String(r[2] || ''),
+      role: String(r[4]), status: ({ [STATUS.ACTIVE]: 'active', [STATUS.LEFT]: 'left', [STATUS.PENDING]: 'pending', [STATUS.REJECTED]: 'rejected', [STATUS.BLOCKED]: 'blocked', [STATUS.SYSTEM]: 'system' })[String(r[5])] || 'active',
+      joined: dateStr_(r[6]), left: dateStr_(r[7]) || null,
+      exemptRegular: ex.exemptRegular, exemptFrom: ex.exemptFrom, exemptTo: ex.exemptTo,
+      treasurer: String(r[4]) === ROLE.TREASURER && String(r[5]) === STATUS.ACTIVE,
+      rejectedAt: dateStr_(r[10]) || null, rejectReason: String(r[11] || ''),
+      note: String(r[9] || ''),
+    };
+  });
 }
 function notices_() {
   return rows_('notices').map((r) => ({
@@ -336,7 +390,9 @@ function handovers_() {
 }
 function settingsPublic_() {
   return {
-    regularDues: num_(getSetting_('REGULAR_DUES')) || 20000,
+    regularDues: duesForPeriod_(today_().slice(0, 7)),
+    duesHistory: duesHistory_(),
+    duesChangeLog: duesLog_(),
     account: {
       bank: getSetting_('ACCOUNT_BANK') || '',
       number: getSetting_('ACCOUNT_NUMBER') || '',
@@ -362,7 +418,7 @@ function stateFor_(who) {
     meta: {
       band: '청바지밴드', year: Number(getSetting_('YEAR')) || new Date().getFullYear(),
       schemaVersion: 2, version: String(getSetting_('VERSION') || '1'),
-      storage: storage_(), dataMode: 'connected', buildVersion: 'v0.4.7',
+      storage: storage_(), dataMode: 'connected', buildVersion: 'v0.4.8',
     },
     settings: settingsPublic_(), members, events: events_(), payments: payments_(), expenses: expenses_(),
     notices: notices_(), rejections: who.isTreasurer ? rejections_() : [], handovers: who.isTreasurer ? handovers_() : [],
@@ -406,7 +462,7 @@ function savePayment_(who, p) {
     if (!findMember_(p.memberId)) throw new Error('UNKNOWN_MEMBER');
     if (!/^\d{4}-\d{2}-\d{2}$/.test(String(p.paidAt))) throw new Error('INVALID_DATE');
     if (num_(p.amount) <= 0) throw new Error('INVALID_AMOUNT');
-    const kind = p.kind === 'special' ? '특별' : (p.kind === 'other' ? '기타' : '정기');
+    const kind = p.kind === 'special' ? '특별' : (p.kind === 'other' ? (String(p.memberId) === 'M00' ? '기타수입' : '비정기') : '정기');
     if (kind === '특별') {
       const ev = events_().find((e) => e.id === p.eventId);
       if (!ev) throw new Error('UNKNOWN_EVENT');
@@ -415,9 +471,9 @@ function savePayment_(who, p) {
       const sum = (p.allocations || []).reduce((s, a) => s + num_(a.amount), 0);
       if (sum !== num_(p.amount)) throw new Error('ALLOC_MISMATCH');
     } else if ((p.allocations || []).length) {
-      throw new Error('OTHER_INCOME_NO_ALLOC'); /* 기타수입은 월 배분 없음 */
+      throw new Error('OTHER_INCOME_NO_ALLOC'); /* 비정기·기타수입은 월 배분 없음 */
     }
-    const row = [id, p.memberId, kind, p.eventId || '', p.paidAt, num_(p.amount), JSON.stringify(kind === '기타' ? [] : (p.allocations || [])), p.memo || '', who.email, nowIso_()];
+    const row = [id, p.memberId, kind, p.eventId || '', p.paidAt, num_(p.amount), JSON.stringify(kind === '정기' ? (p.allocations || []) : []), p.memo || '', who.email, nowIso_()];
     const sh = sheet_('payments');
     const values = sh.getDataRange().getValues();
     let hit = -1;
@@ -619,6 +675,7 @@ function setMemberStatus_(who, id, statusEn, extra) {
 function saveMember_(who, p) {
   return withLock_(() => {
     const id = String(p.id || '');
+    if (p.joined && !/^\d{4}-\d{2}-\d{2}$/.test(String(p.joined))) throw new Error('INVALID_DATE');
     if (id) {
       const idx = memberRowIndex_(id);
       if (idx < 1) throw new Error('NOT_FOUND');
@@ -627,7 +684,8 @@ function saveMember_(who, p) {
       const cur = values[idx - 1];
       sh.getRange(idx, 1, 1, 12).setValues([[
         cur[0], p.name != null ? p.name : cur[1], cur[2], cur[3], cur[4], cur[5],
-        p.joined || cur[6], cur[7], p.exemptRegular ? '면제' : '', p.note || cur[9], cur[10], cur[11],
+        p.joined || cur[6], cur[7], exemptionCellFrom_(p, cur[8] == null ? '' : cur[8]),
+        p.note != null ? p.note : cur[9], cur[10], cur[11],
       ]]);
       bumpVersion_();
       audit_(who.email, 'members.update', id, p.name || '');
@@ -636,10 +694,24 @@ function saveMember_(who, p) {
     if (!String(p.name || '').trim()) throw new Error('NO_NAME');
     const newId = nextId_('M');
     append_('members', [newId, p.name, String(p.email || '').toLowerCase(), '', ROLE.MEMBER,
-      p.status === 'pending' ? STATUS.PENDING : STATUS.ACTIVE, p.joined || today_(), '', p.exemptRegular ? '면제' : '', p.note || '', '', '']);
+      p.status === 'pending' ? STATUS.PENDING : STATUS.ACTIVE, p.joined || today_(), '', exemptionCellFrom_(p, ''), p.note || '', '', '']);
     bumpVersion_();
     audit_(who.email, 'members.add', newId, p.name);
     return { id: newId };
+  });
+}
+
+/** 정기회비 규칙(duesHistory)과 변경 로그(duesChangeLog)를 설정 시트에 저장한다. */
+function saveDues_(who, p) {
+  return withLock_(() => {
+    const hist = normalizeDuesHistory_(p && p.duesHistory);
+    if (!hist.length) throw new Error('INVALID_DUES');
+    const log = Array.isArray(p && p.duesChangeLog) ? p.duesChangeLog.slice(-200) : duesLog_();
+    setSetting_('DUES_HISTORY', JSON.stringify(hist));
+    setSetting_('DUES_LOG', JSON.stringify(log));
+    bumpVersion_();
+    audit_(who.email, 'dues.update', 'DUES_HISTORY', { count: hist.length, last: hist[hist.length - 1].amount });
+    return { duesHistory: hist, duesChangeLog: log };
   });
 }
 
@@ -925,13 +997,13 @@ function restoreState_(who, state) {
       const cur = oldMembers.find((r) => String(r[0]) === String(m.id) || (m.email && String(r[2]).toLowerCase() === String(m.email).toLowerCase())) || [];
       return [String(m.id), String(m.name || ''), String(m.email || cur[2] || ''), String(cur[3] || ''),
         m.treasurer ? ROLE.TREASURER : (m.status === 'system' ? '시스템' : ROLE.MEMBER), statusKo[m.status] || STATUS.ACTIVE,
-        m.joined ? dateStr_(m.joined) : today_(), m.left ? dateStr_(m.left) : '', m.exemptRegular ? '면제' : '',
+        m.joined ? dateStr_(m.joined) : today_(), m.left ? dateStr_(m.left) : '', exemptionCellFrom_(m, ''),
         m.note || '', m.rejectedAt ? dateStr_(m.rejectedAt) : '', m.rejectReason || ''];
     });
     const eventRows = (state.events || []).map((e) => [String(e.id), String(e.name || ''), dateStr_(e.date), num_(e.amount),
       (e.attendees || []).join(','), e.memo || '']);
-    const paymentRows = (state.payments || []).map((p) => [String(p.id), String(p.memberId), p.kind === 'special' ? '특별' : (p.kind === 'other' ? '기타' : '정기'),
-      String(p.eventId || ''), dateStr_(p.paidAt), num_(p.amount), JSON.stringify(p.kind === 'other' ? [] : (p.allocations || [])), p.memo || '', who.email, nowIso_()]);
+    const paymentRows = (state.payments || []).map((p) => [String(p.id), String(p.memberId), p.kind === 'special' ? '특별' : (p.kind === 'other' ? (String(p.memberId) === 'M00' ? '기타수입' : '비정기') : '정기'),
+      String(p.eventId || ''), dateStr_(p.paidAt), num_(p.amount), JSON.stringify(p.kind === 'regular' ? (p.allocations || []) : []), p.memo || '', who.email, nowIso_()]);
     const itemRows = [];
     const expenseRows = (state.expenses || []).map((e) => {
       const id = String(e.id);
@@ -987,7 +1059,7 @@ function handle_(body) {
   const needTreasurer = action.indexOf('payments.') === 0 || action.indexOf('expenses.') === 0
     || action.indexOf('events.') === 0 || action.indexOf('notices.') === 0
     || action.indexOf('members.') === 0 || action.indexOf('bankAlerts.') === 0
-    || action.indexOf('backup.') === 0
+    || action.indexOf('dues.') === 0 || action.indexOf('backup.') === 0
     || action === 'receipts.upload' || action.indexOf('handover.') === 0 || action === 'notify.send';
   const directToken = body && body.token ? String(body.token) : '';
   const who = directToken ? authToken_(directToken) : auth_(idToken, needTreasurer);
@@ -1006,6 +1078,7 @@ function handle_(body) {
     case 'payments.delete': return ok(deleteById_('payments', p.id, who, 'payments.delete'));
     case 'expenses.save': return ok(saveExpense_(who, p));
     case 'expenses.delete': return ok(deleteById_('expenses', p.id, who, 'expenses.delete'));
+    case 'dues.save': return ok(saveDues_(who, p));
     case 'bankAlerts.save': return ok(saveBankAlert_(who, p));
     case 'bankAlerts.delete': return ok(deleteBankAlert_(who, p.key));
     case 'events.save': return ok(saveEvent_(who, p));
@@ -1013,6 +1086,7 @@ function handle_(body) {
     case 'notices.save': return ok(saveNotice_(who, p));
     case 'notices.delete': return ok(deleteById_('notices', p.id, who, 'notices.delete'));
     case 'members.save': return ok(saveMember_(who, p));
+    case 'members.v2.save': return ok(saveMember_(who, p));
     case 'members.approve': return ok(setMemberStatus_(who, p.id, 'active'));
     case 'members.reject': return ok(setMemberStatus_(who, p.id, 'rejected', { reason: p.reason }));
     case 'members.leave': return ok(setMemberStatus_(who, p.id, 'left'));

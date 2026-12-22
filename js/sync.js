@@ -79,9 +79,9 @@ export function mapServerState(data, prev) {
   const base = prev ? JSON.parse(JSON.stringify(prev)) : { meta: {}, settings: {}, members: [], events: [], payments: [], expenses: [], notices: [], rejections: [], handovers: [], bankAlerts: [] };
   base.meta = Object.assign({}, base.meta, data.meta || {});
   base.settings = Object.assign({}, base.settings, data.settings || {});
-  base.members = data.members || [];
+  base.members = mergeMembers(data.members || [], base.members || []);
   base.events = data.events || [];
-  base.payments = data.payments || [];
+  base.payments = (data.payments || []).map(normalizeServerPayment);
   base.expenses = mergeExpenses(data.expenses || [], base.expenses || []);
   base.notices = data.notices || [];
   base.rejections = data.rejections || [];
@@ -89,6 +89,34 @@ export function mapServerState(data, prev) {
   base.bankAlerts = data.bankAlerts || [];
   if (data.viewer) base.viewer = data.viewer;
   return base;
+}
+
+/**
+ * 구버전 Apps Script는 입금 구분 '비정기'를 '정기'로 오해해서 내려준다.
+ * 정기 입금은 배분 합계가 입금액과 같아야 하므로, 배분이 비어 있는 정기 입금은 비정기(other)로 바로잡는다.
+ */
+export function normalizeServerPayment(p) {
+  if (p && p.kind === 'regular' && !((p.allocations || []).length)) return Object.assign({}, p, { kind: 'other' });
+  return p;
+}
+
+/**
+ * 구버전 Apps Script는 면제 기간(exemptFrom/exemptTo)을 내려주지 않는다.
+ * 서버 응답에 exemptFrom 필드 자체가 없으면 기기에 남아 있는 면제 기간을 보존한다
+ * (새 백엔드는 exemptFrom을 항상 내려주므로 그 때는 서버 값이 기준이다).
+ */
+export function mergeMembers(serverList, localList) {
+  const localById = new Map((localList || []).map((m) => [String(m.id), m]));
+  return (serverList || []).map((sm) => {
+    const m = Object.assign({}, sm);
+    const local = localById.get(String(m.id));
+    if (!hasOwn(m, 'exemptFrom') && local && local.exemptFrom) {
+      m.exemptFrom = local.exemptFrom;
+      m.exemptTo = local.exemptTo || null;
+      m.exemptRegular = false;
+    }
+    return m;
+  });
 }
 
 export function createSync({ store, api, onError = () => {}, onData = () => {} }) {

@@ -1,8 +1,10 @@
 /**
- * 블루포켓 v0.4.7 — 총무 1인 전용 화면.
+ * 블루포켓 v0.4.8 — 총무 1인 전용 화면.
  *
  * - 로그인 없이 바로 총무 대시보드로 들어간다(설정에서 기존 로그인·전체 메뉴 모드로 전환 가능).
- * - 악보함·멤버 승인·공지/알림 탭은 기본 숨김. 하단 메뉴는 홈·회비·지출·설정 4개.
+ * - 하단 메뉴는 홈·회원명단·회비·지출·설정 5개.
+ * - 회원명단: 멤버 추가·비활성화, 가입일, 기간 면제, 멤버별 납부 총액·로그.
+ * - 회비: 정기회비 규칙(적용 시작월별 금액)·변경 로그, 특별 행사 관리.
  * - 연결 설정(localStorage)에 Apps Script 주소와 총무 토큰을 넣으면 구글 시트와 양방향 동기화한다.
  * - 입출금통장(8719) 알림은 네이티브 브리지 또는 수동 붙여넣기로 받아 회비/지출에 자동 반영한다.
  * - 영수증 사진은 Gemini API로 읽고, Apps Script를 통해 비공개 드라이브 폴더에 올린다.
@@ -17,6 +19,7 @@ import { mapServerState } from './sync.js';
 import { parseBankAlert, matchMember, describeBankAlert } from './bank-alert.js';
 import { extractReceiptWithGemini } from './receipt-ocr.js';
 import { backupJsonText, parseBackupJson, buildCsvZip } from './treasurer-backup.js';
+import { buildOriginalWorkbook } from './xlsx.js';
 
 const store = createStore();
 let CONN = bootConfig();
@@ -36,7 +39,7 @@ const toastEl = document.getElementById('toast');
 const actionBar = document.getElementById('action-bar');
 const tabbar = document.getElementById('tabbar');
 
-const TABS = ['home', 'dues', 'expense', 'settings'];
+const TABS = ['home', 'members', 'dues', 'expense', 'settings'];
 const Y = store.year();
 const TODAY = kstPeriod();
 const NOW_PERIOD = TODAY.slice(0, 4) === String(Y) ? TODAY : `${Y}-12`;
@@ -46,6 +49,8 @@ const ui = {
   homePeriod: NOW_PERIOD,
   duesPeriod: NOW_PERIOD,
   expensePeriod: NOW_PERIOD,
+  /** 설정 탭 접힘 아코디언의 펼침 상태(기본은 모두 접힘) */
+  acc: {},
   bankText: '',
   bankPreview: null,
   bankPreviewError: '',
@@ -103,6 +108,8 @@ const I = {
   empty: '<path d="M4 7h16v13H4V7Z"/><path d="M4 7l3-3h10l3 3"/><path d="M9 13h6"/>',
   zoomIn: '<circle cx="11" cy="11" r="6.5"/><path d="M16 16l4 4"/><path d="M11 8.5v5M8.5 11h5"/>',
   calendar: '<rect x="3.5" y="5" width="17" height="15.5" rx="2.5"/><path d="M3.5 9.5h17M8 3v4M16 3v4"/>',
+  users: '<circle cx="9" cy="8.5" r="3"/><path d="M3 19a6 6 0 0 1 12 0"/><circle cx="17" cy="9.5" r="2.3"/><path d="M15.6 19a4.6 4.6 0 0 1 5.4 0"/>',
+  event: '<path d="M4 8.5 12 4l8 4.5v10a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-10Z"/><path d="M4 9.5h16"/><path d="M9 13.5v3M15 13.5v3"/>',
 };
 
 function toast(msg, bad = false) {
@@ -379,14 +386,15 @@ function noteServerSuccess() {
 }
 
 /** 서버 쓰기 하나를 백그라운드 체인에 넣는다. 실패하면 outbox에 보존한다. */
-function serverWriteInBackground(action, payload) {
+function serverWriteInBackground(action, payload, opts = {}) {
   if (!CONNECTED || !api) return Promise.resolve();
   const copy = JSON.parse(JSON.stringify(payload || {}));
   return runInBackground(async () => {
     if (!CONNECTED || !api) return;
     try {
-      await api.post(action, copy);
+      const res = await api.post(action, copy);
       noteServerSuccess();
+      if (typeof opts.after === 'function') { try { await opts.after(res); } catch (e2) {} }
     } catch (e) {
       enqueueOutbox(action, copy);
       if (e && e.tokenRejected) ui.sync.error = '총무 토큰이 맞지 않습니다. 설정을 확인해 주세요.';
@@ -646,6 +654,263 @@ function renderBanners() {
   return bits.join('');
 }
 
+/* ------------------------------------------------------------------ */
+/* v0.4.8: 서버 백엔드 버전·회원명단·정기회비 규칙·특별 행사            */
+/* ------------------------------------------------------------------ */
+
+/** 구버전 Apps Script(0.4.8 미만)가 아직 배포되어 있는지. meta.buildVersion으로 판단한다. */
+function serverIsLegacy() {
+  if (!CONNECTED) return false;
+  const bv = String((store.state.meta && store.state.meta.buildVersion) || '');
+  const m = /^v?(\d+)\.(\d+)\.(\d+)/.exec(bv);
+  if (!m) return false;
+  const v = Number(m[1]) * 10000 + Number(m[2]) * 100 + Number(m[3]);
+  return v > 0 && v < 408;
+}
+
+function fmtStamp(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return String(iso);
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Seoul', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false,
+    }).formatToParts(d);
+    const g = (t) => (parts.find((p) => p.type === t) || {}).value;
+    return `${g('year')}.${g('month')}.${g('day')} ${g('hour')}:${g('minute')}`;
+  } catch (e) { return d.toLocaleString('ko-KR'); }
+}
+
+function memberExemptionBadge(m) {
+  const e = store.exemptionOf(m);
+  if (e.type === 'always') return '<span class="badge badge-muted">면제</span>';
+  if (e.type === 'from') return `<span class="badge badge-muted">${esc(e.from)}~ 면제</span>`;
+  if (e.type === 'range') return `<span class="badge badge-muted">${esc(e.from)}~${esc(e.to)} 면제</span>`;
+  return '';
+}
+
+function rosterMembers() {
+  return store.members()
+    .filter((m) => !store.isSystemMember(m) && (m.status === 'active' || m.status === 'left' || m.status === 'pending'))
+    .sort((a, b) => (a.status === 'left' ? 1 : 0) - (b.status === 'left' ? 1 : 0) || String(a.id).localeCompare(String(b.id)));
+}
+
+function renderMembers() {
+  const list = rosterMembers();
+  const active = list.filter((m) => m.status === 'active');
+  const exemptNow = active.filter((m) => store.isExemptForPeriod(m, NOW_PERIOD));
+  const legacy = serverIsLegacy();
+  return `
+    ${renderBanners()}
+    <section class="section">
+      <div class="stat-grid">
+        <div class="stat"><div class="stat-label">활동 회원</div><div class="stat-value num">${active.length}명</div></div>
+        <div class="stat"><div class="stat-label">이번 달 면제</div><div class="stat-value num">${exemptNow.length}명</div></div>
+        <div class="stat"><div class="stat-label">이번 달 회비</div><div class="stat-value num">${money(store.duesForPeriod(NOW_PERIOD))}</div></div>
+      </div>
+    </section>
+    ${legacy ? `<div class="callout warn status-banner">${ic(I.info)}<div>새 백엔드(v0.4.8) 배포 전까지 면제 기간·회비 변경은 이 기기에 보관되고, 배포 후 시트로 전송됩니다.</div></div>` : ''}
+    <section class="section">
+      <div class="section-head"><h2>회원명단</h2><span class="hint">눌러서 가입일·면제·납부 기록</span></div>
+      <div class="card">
+        ${list.length ? list.map((m) => {
+          const sum = store.memberPaymentSummary(m.id);
+          const left = m.status === 'left';
+          return `<button type="button" class="row row-btn member-row" data-action="member-detail" data-id="${esc(m.id)}">
+            <span class="row-main">
+              <span class="row-title">${esc(m.name)}${m.treasurer ? '<span class="badge badge-accent">총무</span>' : ''}${left ? '<span class="badge badge-muted">비활성</span>' : ''}${m.status === 'pending' ? '<span class="badge badge-warn">승인 대기</span>' : ''}${memberExemptionBadge(m)}</span>
+              <span class="row-sub"><span>가입 ${fmtDate(m.joined)}</span><span>납부 ${money(sum.total)}</span></span>
+            </span>
+            ${ic(I.chevR, 'row-chev')}
+          </button>`;
+        }).join('') : '<div class="empty">등록된 회원이 없습니다.</div>'}
+      </div>
+    </section>`;
+}
+
+function exemptionFieldsHtml(m) {
+  const e = store.exemptionOf(m);
+  return `
+    <div class="field">
+      <label for="mem-exempt-type">정기회비 면제</label>
+      <select name="exemptType" id="mem-exempt-type">
+        <option value="none" ${e.type === 'none' ? 'selected' : ''}>면제 없음</option>
+        <option value="always" ${e.type === 'always' ? 'selected' : ''}>전체 면제(상시)</option>
+        <option value="from" ${e.type === 'from' ? 'selected' : ''}>시작월부터 계속 면제</option>
+        <option value="range" ${e.type === 'range' ? 'selected' : ''}>기간 면제(시작월~종료월)</option>
+      </select>
+      <span class="hint">면제한 달은 정기회비 대상에서 빠집니다. 예전에 낸 기록은 그대로 남습니다.</span>
+    </div>
+    <div class="field-row" id="mem-exempt-months" ${e.type === 'from' || e.type === 'range' ? '' : 'hidden'}>
+      <div class="field"><label for="mem-exempt-from">면제 시작월</label><input type="month" id="mem-exempt-from" name="exemptFrom" value="${esc(e.from || '')}"></div>
+      <div class="field" id="mem-exempt-to-field" ${e.type === 'range' ? '' : 'hidden'}><label for="mem-exempt-to">면제 종료월</label><input type="month" id="mem-exempt-to" name="exemptTo" value="${esc(e.to || '')}"></div>
+    </div>`;
+}
+
+function openMemberDetailSheet(memberId) {
+  const m = store.memberById(memberId);
+  if (!m) return;
+  const sum = store.memberPaymentSummary(memberId);
+  const legacy = serverIsLegacy();
+  const logs = sum.logs.length ? sum.logs.map((g) => `<div class="hist-row">
+      <span class="hist-label">${fmtDate(g.date)}</span>
+      <span class="hist-date"><span class="badge badge-muted">${esc(g.kindLabel)}</span>${g.eventName || g.memo ? ' · ' + esc(g.eventName ? (g.eventName + (g.memo ? ' · ' + g.memo : '')) : g.memo) : ''}</span>
+      <span class="hist-amt num">+${fmtWon(g.amount)}</span>
+    </div>`).join('') : '<div class="empty">입금 기록이 없습니다.</div>';
+  const html = `
+    <form data-form="member-edit" data-id="${esc(m.id)}">
+      <div class="member-sum">
+        <div class="ms-row"><span>정기</span><b class="num">${money(sum.regular)}</b></div>
+        <div class="ms-row"><span>비정기</span><b class="num">${money(sum.irregular)}</b></div>
+        <div class="ms-row ms-total"><span>납부 총액</span><b class="num">${money(sum.total)}</b></div>
+      </div>
+      <div class="field-row">
+        <div class="field"><label for="mem-name">이름</label><input type="text" id="mem-name" name="name" value="${esc(m.name)}" required></div>
+        <div class="field"><label for="mem-joined">가입일</label><input type="date" id="mem-joined" name="joined" value="${esc(String(m.joined || '').slice(0, 10))}" required></div>
+      </div>
+      ${exemptionFieldsHtml(m)}
+      ${legacy && (m.exemptFrom || m.treasurer) ? '<p class="hint" style="margin:-4px 0 8px">새 백엔드 배포 전까지 이 회원의 면제 설정 저장은 이 기기에 보관됩니다.</p>' : ''}
+      <div class="btn-row">
+        <button type="submit" class="btn btn-primary btn-sm">정보 저장</button>
+        ${m.status === 'active' && !m.treasurer ? `<button type="button" class="btn btn-danger btn-sm" data-action="deactivate-member" data-id="${esc(m.id)}">비활성화</button>` : ''}
+        ${m.status === 'left' ? `<button type="button" class="btn btn-ghost btn-sm" data-action="reactivate-member" data-id="${esc(m.id)}">다시 활성화</button>` : ''}
+      </div>
+    </form>
+    <div class="divider"></div>
+    <div class="hist-head"><div class="hist-title-row"><b>입금 로그</b><span class="hist-total num">${sum.count}건</span></div></div>
+    <div class="hist-list">${logs}</div>
+    <button type="button" class="btn btn-ghost btn-block" data-action="close-sheet" style="margin-top:14px">닫기</button>`;
+  openSheet(`${m.name}`, html, { kind: 'member-detail', id: m.id });
+}
+
+function openMemberAddSheet() {
+  const html = `
+    <form data-form="member-add">
+      <div class="field"><label for="new-member-name">이름</label><input type="text" id="new-member-name" name="name" required></div>
+      <div class="field"><label for="new-member-joined">가입일</label><input type="date" id="new-member-joined" name="joined" value="${NOW_PERIOD}-01" required>
+        <span class="hint">가입일이 속한 달부터 정기회비 대상이 됩니다.</span></div>
+      <div class="field"><label for="new-member-memo">메모</label><input type="text" id="new-member-memo" name="note"></div>
+      <div class="btn-row"><button type="submit" class="btn btn-primary">회원 추가</button><button type="button" class="btn btn-ghost" data-action="close-sheet">취소</button></div>
+    </form>`;
+  openSheet('회원 추가', html, { kind: 'member-add' });
+}
+
+/** 서버 members.save(members.v2.save)에 보낼 멤버 모양 */
+function memberServerPayload(m) {
+  return {
+    id: m.id, name: m.name, joined: m.joined, role: m.role || '멤버', note: m.note || '',
+    exemptRegular: !!m.exemptRegular, exemptFrom: m.exemptFrom || null, exemptTo: m.exemptTo || null,
+    exemptCell: store.exemptionCell(m),
+  };
+}
+
+function openDuesChangeSheet() {
+  const rules = store.duesRules();
+  const last = rules[rules.length - 1];
+  const cur = store.duesForPeriod(NOW_PERIOD);
+  const html = `
+    <form data-form="dues-change">
+      <div class="kv"><dt>지금 정기회비</dt><dd class="num">${money(cur)}</dd></div>
+      <div class="kv"><dt>이미 예정된 변경</dt><dd>${last && last.from > NOW_PERIOD ? `${esc(last.from)}부터 ${money(last.amount)}` : '없음'}</dd></div>
+      <div class="divider"></div>
+      <div class="field-row">
+        <div class="field"><label for="dues-amount">새 정기회비(원)</label><input type="number" id="dues-amount" name="amount" min="1" step="1" inputmode="numeric" value="${cur}" required></div>
+        <div class="field"><label for="dues-from">적용 시작월</label><input type="month" id="dues-from" name="from" value="${esc((last && last.from > NOW_PERIOD) ? last.from : NOW_PERIOD)}${''}" required></div>
+      </div>
+      <p class="hint" style="margin:-4px 0 10px">지정한 달부터 새 금액이 적용되고, 그 전 달 계산은 그대로입니다. 이미 예정된 변경이 있으면 그 달 이후나 같은 달을 골라 주세요.</p>
+      <div class="btn-row">
+        <button type="submit" class="btn btn-primary">금액 변경</button>
+        <button type="button" class="btn btn-ghost" data-action="close-sheet">취소</button>
+      </div>
+    </form>`;
+  openSheet('정기회비 변경', html, { kind: 'dues-change' });
+}
+
+function renderDuesRulesSection() {
+  const rules = store.duesRules();
+  const logs = store.duesChangeLog();
+  const ruleRows = rules.map((r) => `<div class="row dues-rule">
+      <span class="row-main"><span class="row-title">${esc(r.from.slice(0, 4))}년 ${Number(r.from.slice(5))}월부터</span></span>
+      <span class="row-amount num">${money(r.amount)}</span>
+    </div>`).join('');
+  const logRows = logs.length ? logs.map((g) => `<div class="row dues-log">
+      <span class="row-main">
+        <span class="row-title">${esc(fmtStamp(g.at))}</span>
+        <span class="row-sub"><span>${fmtWon(g.prevAmount)}원 → ${fmtWon(g.newAmount)}원</span><span>${esc(g.from)}부터 적용</span></span>
+      </span>
+    </div>`).join('') : '<div class="empty">정기회비를 변경한 기록이 없습니다.</div>';
+  return `<section class="section">
+    <div class="section-head"><h2>정기회비</h2><button type="button" class="btn btn-soft btn-sm" data-action="edit-dues">금액 변경</button></div>
+    <div class="card">
+      <div class="dues-rule-head"><span>적용 시작월</span><span>월 정기회비</span></div>
+      ${ruleRows}
+      <div class="divider"></div>
+      <div class="dues-subhead">변경 로그</div>
+      ${logRows}
+    </div>
+  </section>`;
+}
+
+function renderEventsSection() {
+  const list = store.events().slice().sort((a, b) => String(b.date).localeCompare(String(a.date)));
+  const rows = list.map((ev) => {
+    const att = ev.attendees || [];
+    const paidCnt = att.filter((id) => (store.specialStatus(ev.id, id) || {}).status === 'full').length;
+    const paidSum = att.reduce((s, id) => s + ((store.specialStatus(ev.id, id) || {}).paid || 0), 0);
+    return `<button type="button" class="row row-btn" data-action="event-detail" data-id="${esc(ev.id)}">
+      <span class="row-main">
+        <span class="row-title">${esc(ev.name)} <span class="badge badge-muted">특별</span></span>
+        <span class="row-sub"><span>${fmtDate(ev.date)}</span><span>참석 ${att.length}명 · 완납 ${paidCnt}명</span><span>${money(paidSum)} / ${money((Number(ev.amount) || 0) * att.length)}</span></span>
+      </span>
+      ${ic(I.chevR, 'row-chev')}
+    </button>`;
+  }).join('');
+  return `<section class="section">
+    <div class="section-head"><h2>특별 행사</h2><button type="button" class="btn btn-soft btn-sm" data-action="add-event">${ic(I.plus)}행사 추가</button></div>
+    <div class="card">${rows || '<div class="empty">등록된 특별 행사가 없습니다.</div>'}</div>
+  </section>`;
+}
+
+function openEventDetailSheet(eventId) {
+  const ev = eventId ? store.eventById(eventId) : null;
+  const list = store.members().filter((m) => (m.status === 'active' || m.status === 'left') && !store.isSystemMember(m));
+  const e = ev || { name: '', date: kstDateStr(), amount: '', attendees: [], memo: '' };
+  const attendeeRows = ev ? (ev.attendees || []).map((id) => {
+    const m = store.memberById(id);
+    const st = store.specialStatus(ev.id, id) || { paid: 0, charge: 0, status: 'unpaid' };
+    const cls = st.status === 'full' ? 'badge-pos' : (st.status === 'partial' ? 'badge-warn' : 'badge-neg');
+    const label = st.status === 'full' ? '완납' : (st.status === 'partial' ? '부분' : '미납');
+    return `<div class="attend-row">
+      <span class="attend-name">${esc(m ? m.name : id)}${m && m.status === 'left' ? ' <small>비활성</small>' : ''}</span>
+      <span class="badge ${cls}">${label}</span>
+      <span class="num attend-amt">${money(st.paid)} / ${money(st.charge)}</span>
+      <button type="button" class="icon-btn icon-btn-sm" data-action="add-event-payment" data-event="${esc(ev.id)}" data-member="${esc(id)}" aria-label="특별회비 입금 기록">${ic(I.plus)}</button>
+    </div>`;
+  }).join('') : '';
+  const html = `
+    <form data-form="event" data-id="${ev ? esc(ev.id) : ''}">
+      <div class="field"><label for="ev-name">행사 이름</label><input type="text" id="ev-name" name="name" value="${esc(e.name)}" required></div>
+      <div class="field-row">
+        <div class="field"><label for="ev-date">행사 날짜</label><input type="date" id="ev-date" name="date" value="${esc(String(e.date).slice(0, 10))}" required></div>
+        <div class="field"><label for="ev-amount">1인당 금액(원)</label><input type="number" id="ev-amount" name="amount" min="1" step="1" inputmode="numeric" value="${e.amount === '' ? '' : Number(e.amount)}" required></div>
+      </div>
+      <div class="field">
+        <label>참석자 <span class="hint">참석자만 특별회비를 냅니다</span></label>
+        <div class="check-list">
+          ${list.map((m) => `<label class="check"><input type="checkbox" name="attendee" value="${esc(m.id)}" ${(e.attendees || []).includes(m.id) ? 'checked' : ''}><span>${esc(m.name)}${m.status === 'left' ? ' <small>비활성</small>' : ''}</span></label>`).join('')}
+        </div>
+      </div>
+      <div class="field"><label for="ev-memo">메모</label><input type="text" id="ev-memo" name="memo" value="${esc(e.memo || '')}"></div>
+      <div class="btn-row">
+        <button type="submit" class="btn btn-primary btn-sm">${ev ? '행사 수정 저장' : '행사 추가'}</button>
+        ${ev ? `<button type="button" class="btn btn-danger btn-sm" data-action="delete-event" data-id="${esc(ev.id)}">삭제</button>` : ''}
+      </div>
+    </form>
+    ${ev ? `<div class="divider"></div><div class="field"><label>참석자 납부 현황</label>${attendeeRows || '<div class="empty">참석자가 없습니다.</div>'}</div>` : ''}
+    <button type="button" class="btn btn-ghost btn-block" data-action="close-sheet" style="margin-top:8px">닫기</button>`;
+  openSheet(ev ? '특별 행사' : '특별 행사 추가', html, { kind: 'event', id: ev ? ev.id : null });
+}
+
 function render() {
   ensureTreasurerSession();
   gate.hidden = true;
@@ -655,9 +920,14 @@ function render() {
   document.getElementById('topbar-role').textContent = '총무 전용';
   document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.tab === ui.tab));
   const fn = {
-    home: renderHome, dues: renderDues, expense: renderExpense, settings: renderSettings,
+    home: renderHome, members: renderMembers, dues: renderDues, expense: renderExpense, settings: renderSettings,
   }[ui.tab] || renderHome;
   view.innerHTML = fn();
+  /* 설정 아코디언은 펼침 상태를 기억한다(기본 접힘). */
+  view.querySelectorAll('details.acc').forEach((d) => {
+    if (d.dataset.acc && ui.acc[d.dataset.acc]) d.open = true;
+    d.addEventListener('toggle', () => { if (d.dataset.acc) ui.acc[d.dataset.acc] = d.open; });
+  });
   renderActionBar();
   hydrateReceipts();
   checkNativeStatus();
@@ -666,7 +936,9 @@ function render() {
 
 function renderActionBar() {
   let html = '';
-  if (ui.tab === 'dues') {
+  if (ui.tab === 'members') {
+    html = `<button type="button" class="btn btn-primary btn-block" data-action="add-member">${ic(I.plus)}회원 추가</button>`;
+  } else if (ui.tab === 'dues') {
     html = `<button type="button" class="btn btn-primary btn-block" data-action="add-payment">${ic(I.plus)}입금 기록 추가</button>`;
   } else if (ui.tab === 'expense') {
     html = `<button type="button" class="btn btn-primary btn-block" data-action="add-expense">${ic(I.plus)}지출 기록 추가</button>`;
@@ -824,6 +1096,7 @@ function renderHome() {
 function renderDues() {
   const period = ui.duesPeriod;
   const sum = store.duesSummary(period);
+  const duesAmt = store.duesForPeriod(period);
   const monthPayments = store.payments()
     .filter((p) => String(p.paidAt).slice(0, 7) === period)
     .sort((a, b) => (String(b.paidAt) + b.id).localeCompare(String(a.paidAt) + a.id));
@@ -853,7 +1126,7 @@ function renderDues() {
           </div>
           <div class="dues-right">
             <div class="dues-status">부분 ${sum.partial} · 미납 ${sum.unpaid}</div>
-            <div class="dues-dates">월 정기회비 ${money(store.regularDues())}</div>
+            <div class="dues-dates">월 정기회비 ${money(duesAmt)}</div>
           </div>
         </div>
         <div class="progress"><i style="width:${sum.target ? Math.min(100, Math.round((sum.paid / sum.target) * 100)) : 0}%"></i></div>
@@ -867,7 +1140,11 @@ function renderDues() {
       </div>
     </section>
 
+    ${renderDuesRulesSection()}
+
     ${renderUnmatchedCard()}
+
+    ${renderEventsSection()}
 
     <section class="section">
       <div class="section-head"><h2>이 달 입금 기록</h2><span class="hint">${payments.length}건</span></div>
@@ -878,7 +1155,10 @@ function renderDues() {
           const label = (kindBadge === '기타수입' && (!m || store.isSystemMember(m)))
             ? (String(p.memo || '').replace(/^8719 알림 · /, '') || '기타수입')
             : (m ? m.name : p.memberId);
-          const memo = (p.memo && p.memo !== '엑셀 이관' && label !== String(p.memo).replace(/^8719 알림 · /, '')) ? p.memo : '';
+          const memo = [
+            p.kind === 'special' ? ((store.eventById(p.eventId) || {}).name || '') : '',
+            (p.memo && p.memo !== '엑셀 이관' && label !== String(p.memo).replace(/^8719 알림 · /, '')) ? p.memo : '',
+          ].filter(Boolean).join(' · ');
           return `<div class="row">
             <span class="row-main">
               <span class="row-title">${esc(label)} <span class="badge badge-muted">${kindBadge}</span></span>
@@ -982,13 +1262,23 @@ function saveConnectionFromForm() {
   const next = setConfig({
     appsScriptUrl: checked.url,
     treasurerToken: String(fd.get('treasurerToken') || '').replace(/\s+/g, ''),
-    geminiApiKey: String(fd.get('geminiApiKey') || '').replace(/\s+/g, ''),
-    geminiModel: String(fd.get('geminiModel') || 'gemini-2.5-flash').trim(),
   });
   CONN = next;
   CONNECTED = isConnected(CONN);
   api = CONNECTED ? new ApiClient(CONN, null, {}) : null;
   if (ui.sync.status === 'local' && CONNECTED) ui.sync.status = 'connecting';
+  return next;
+}
+
+function saveOcrFromForm() {
+  const form = document.querySelector('form[data-form="settings-ocr"]');
+  if (!form) return CONN;
+  const fd = new FormData(form);
+  const next = setConfig({
+    geminiApiKey: String(fd.get('geminiApiKey') || '').replace(/\s+/g, ''),
+    geminiModel: String(fd.get('geminiModel') || 'gemini-2.5-flash').trim(),
+  });
+  CONN = next;
   return next;
 }
 
@@ -1021,95 +1311,123 @@ function renderSettings() {
   const modelOpts = ['gemini-2.5-flash', 'gemini-2.0-flash'];
   const currentModel = cfg.geminiModel || 'gemini-2.5-flash';
   const modelList = Array.from(new Set([...modelOpts, currentModel]));
+  const ocrState = cfg.geminiApiKey ? `키 설정됨 · ${currentModel}` : '키 없음';
+  const bankState = n.available ? (n.notificationAccess ? '알림 접근 허용 · 자동 반영' : '알림 접근 권한 필요') : '웹 수동 입력';
+  const legacy = serverIsLegacy();
+  const accOpen = (k) => (ui.acc[k] ? 'open' : '');
 
   return `
     ${renderBanners()}
     <section class="section">
-      <div class="section-head"><h2>시트 연결 · OCR 키</h2><span class="hint">이 기기에만 저장</span></div>
-      <div class="card">
-        <div class="kv"><dt>연결 상태</dt><dd id="settings-sync-state">${esc(settingsSyncLabel())}</dd></div>
-        <form data-form="settings-connection">
-          <div class="field">
-            <label>Apps Script 웹 앱 주소 (/exec)</label>
-            <input type="url" name="appsScriptUrl" value="${esc(cfg.appsScriptUrl || '')}" placeholder="https://script.google.com/macros/s/…/exec" autocomplete="off">
-          </div>
-          <div class="field">
-            <label>총무 전용 토큰</label>
-            <input type="password" name="treasurerToken" value="${esc(cfg.treasurerToken || '')}" placeholder="Apps Script 설정 시트의 TREASURER_TOKEN" autocomplete="off">
-            <span class="hint">주소와 토큰은 공개 GitHub 저장소에 올리지 않고 이 브라우저에만 저장합니다.</span>
-          </div>
-          <div class="field">
-            <label>Gemini API 키 (영수증 OCR)</label>
-            <input type="password" name="geminiApiKey" value="${esc(cfg.geminiApiKey || '')}" placeholder="AIza…" autocomplete="off">
-            <span class="hint">영수증 사진을 읽을 때만 브라우저에서 Google로 직접 보냅니다.</span>
-          </div>
-          <div class="field">
-            <label>영수증 OCR 모델</label>
-            <select name="geminiModel">
-              ${modelList.map((m) => `<option value="${esc(m)}" ${m === currentModel ? 'selected' : ''}>${esc(m)}</option>`).join('')}
-            </select>
-          </div>
-          <div class="btn-row">
-            <button type="submit" class="btn btn-primary btn-sm">${ic(I.check)}설정 저장</button>
-            <button type="button" class="btn btn-ghost btn-sm" data-action="test-connection">${ic(I.link)}연결 확인</button>
-            <button type="button" class="btn btn-ghost btn-sm" data-action="sync-now">${ic(I.refresh)}지금 동기화</button>
-          </div>
-        </form>
-        <div class="btn-row" style="margin-top:8px">
-          <button type="button" class="btn btn-ghost btn-sm" data-action="clear-connection">연결 설정 지우기</button>
-          <button type="button" class="btn btn-ghost btn-sm" id="outbox-flush-btn" data-action="flush-outbox">대기 쓰기 ${readOutbox().length}건 서버로 보내기</button>
-        </div>
-      </div>
-    </section>
-
-    <section class="section">
-      <div class="section-head"><h2>입출금통장(8719) 알림</h2><span class="hint">${unmatched ? `미확인 입금 ${unmatched}건` : '자동 반영'}</span></div>
-      <div class="card">
-        ${n.available ? `
-          <div class="kv"><dt>알림 접근 권한</dt><dd>${n.notificationAccess ? '<span class="badge badge-pos">허용</span>' : '<span class="badge badge-warn">필요</span>'}</dd></div>
-          <div class="kv"><dt>배터리 최적화 제외</dt><dd>${n.batteryOptimizationIgnored ? '<span class="badge badge-pos">제외됨</span>' : '<span class="badge badge-muted">권장</span>'}</dd></div>
-          <div class="btn-row" style="margin-top:8px">
-            <button type="button" class="btn btn-soft btn-sm" data-action="native-notification-settings">${ic(I.bell)}알림 접근 설정</button>
-            <button type="button" class="btn btn-ghost btn-sm" data-action="native-battery">${ic(I.shield)}배터리 최적화 제외</button>
-          </div>
-          <form data-form="native-url" style="margin-top:12px">
-            <div class="field" style="margin-bottom:6px">
-              <label>앱 시작 주소 (선택)</label>
-              <input type="url" name="remoteUrl" value="${esc(n.remoteUrl || '')}" placeholder="비우면 앱에 내장된 화면을 씁니다">
-              <span class="hint">https 주소를 넣으면 앱을 열 때 그 주소를 불러옵니다. 비워 저장하면 다시 내장 화면을 씁니다.</span>
+      <details class="acc" data-acc="conn" ${accOpen('conn')}>
+        <summary>
+          <span class="acc-sum-main"><span class="acc-sum-title">구글 시트 연결</span><span class="acc-sum-state" id="settings-sync-state">${esc(settingsSyncLabel())}</span></span>
+          ${ic(I.chevD, 'acc-chev')}
+        </summary>
+        <div class="acc-inner">
+          ${legacy ? `<div class="callout warn" style="margin-bottom:10px">${ic(I.info)}<div>서버 백엔드가 구버전입니다. 새 백엔드(v0.4.8)를 재배포하면 면제 기간·회비 변경이 시트에 저장됩니다.</div></div>` : ''}
+          <form data-form="settings-connection">
+            <div class="field">
+              <label for="conn-url">Apps Script 웹 앱 주소 (/exec)</label>
+              <input type="url" id="conn-url" name="appsScriptUrl" value="${esc(cfg.appsScriptUrl || '')}" placeholder="https://script.google.com/macros/s/…/exec" autocomplete="off">
             </div>
-            <button type="submit" class="btn btn-ghost btn-sm">주소 저장 · 다시 열기</button>
+            <div class="field">
+              <label for="conn-token">총무 전용 토큰</label>
+              <input type="password" id="conn-token" name="treasurerToken" value="${esc(cfg.treasurerToken || '')}" placeholder="Apps Script 설정 시트의 TREASURER_TOKEN" autocomplete="off">
+              <span class="hint">주소와 토큰은 공개 GitHub 저장소에 올리지 않고 이 브라우저에만 저장합니다.</span>
+            </div>
+            <div class="btn-row">
+              <button type="submit" class="btn btn-primary btn-sm">${ic(I.check)}설정 저장</button>
+              <button type="button" class="btn btn-ghost btn-sm" data-action="test-connection">${ic(I.link)}연결 확인</button>
+              <button type="button" class="btn btn-ghost btn-sm" data-action="sync-now">${ic(I.refresh)}지금 동기화</button>
+            </div>
           </form>
-        ` : `<p class="hint" style="margin-bottom:8px">안드로이드 앱(APK)을 설치하면 알림 접근 권한을 켠 뒤 8719 통장 알림이 자동으로 들어옵니다. 아래에 붙여넣어 시험할 수도 있습니다.</p>`}
-        <div class="divider"></div>
-        <div class="field" style="margin-bottom:6px">
-          <label for="bank-alert-text">알림 텍스트 수동 붙여넣기 / 테스트</label>
-          <textarea id="bank-alert-text" rows="4" placeholder="입출금통장(8719) → 사용처&#10;출금 20,000원&#10;잔액 128,693원&#10;26. 12. 20.">${esc(ui.bankText)}</textarea>
-          <span class="hint">입출금통장(8719)이 들어간 알림만 처리합니다. 다른 통장 알림은 무시됩니다.</span>
+          <div class="btn-row" style="margin-top:8px">
+            <button type="button" class="btn btn-ghost btn-sm" data-action="clear-connection">연결 설정 지우기</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="outbox-flush-btn" data-action="flush-outbox">대기 쓰기 ${readOutbox().length}건 서버로 보내기</button>
+          </div>
         </div>
-        <div id="bank-preview">${renderBankPreview()}</div>
-        <div class="btn-row" style="margin-top:8px">
-          <button type="button" class="btn btn-primary btn-sm" data-action="bank-apply-manual">${ic(I.check)}알림 장부에 반영</button>
-          <button type="button" class="btn btn-ghost btn-sm" data-action="bank-clear">지우기</button>
-        </div>
-      </div>
-    </section>
+      </details>
 
-    <section class="section">
-      <div class="section-head"><h2>백업</h2><span class="hint">JSON · CSV</span></div>
-      <div class="card">
-        <div class="btn-row">
-          <button type="button" class="btn btn-primary btn-sm" data-action="export-json">${ic(I.backup)}JSON 내보내기</button>
-          <button type="button" class="btn btn-ghost btn-sm" data-action="export-csv">${ic(I.backup)}CSV ZIP</button>
+      <details class="acc" data-acc="ocr" ${accOpen('ocr')}>
+        <summary>
+          <span class="acc-sum-main"><span class="acc-sum-title">영수증 OCR (Gemini 키)</span><span class="acc-sum-state">${esc(ocrState)}</span></span>
+          ${ic(I.chevD, 'acc-chev')}
+        </summary>
+        <div class="acc-inner">
+          <form data-form="settings-ocr">
+            <div class="field">
+              <label for="ocr-key">Gemini API 키 (영수증 OCR)</label>
+              <input type="password" id="ocr-key" name="geminiApiKey" value="${esc(cfg.geminiApiKey || '')}" placeholder="AIza…" autocomplete="off">
+              <span class="hint">영수증 사진을 읽을 때만 브라우저에서 Google로 직접 보냅니다. 이 기기에만 저장합니다.</span>
+            </div>
+            <div class="field">
+              <label for="ocr-model">영수증 OCR 모델</label>
+              <select name="geminiModel" id="ocr-model">
+                ${modelList.map((m) => `<option value="${esc(m)}" ${m === currentModel ? 'selected' : ''}>${esc(m)}</option>`).join('')}
+              </select>
+            </div>
+            <button type="submit" class="btn btn-primary btn-sm">${ic(I.check)}OCR 설정 저장</button>
+          </form>
         </div>
-        <div class="btn-row" style="margin-top:8px">
-          <label class="btn btn-ghost btn-sm" style="position:relative;overflow:hidden">
-            ${ic(I.upload)}JSON 가져오기
-            <input type="file" accept=".json,application/json" data-backup-input style="position:absolute;inset:0;opacity:0;font-size:0">
-          </label>
+      </details>
+
+      <details class="acc" data-acc="bank" ${accOpen('bank')}>
+        <summary>
+          <span class="acc-sum-main"><span class="acc-sum-title">입출금통장(8719) 알림</span><span class="acc-sum-state">${esc(bankState)}${unmatched ? ` · 미확인 입금 ${unmatched}건` : ''}</span></span>
+          ${ic(I.chevD, 'acc-chev')}
+        </summary>
+        <div class="acc-inner">
+          ${n.available ? `
+            <div class="kv"><dt>알림 접근 권한</dt><dd>${n.notificationAccess ? '<span class="badge badge-pos">허용</span>' : '<span class="badge badge-warn">필요</span>'}</dd></div>
+            <div class="kv"><dt>배터리 최적화 제외</dt><dd>${n.batteryOptimizationIgnored ? '<span class="badge badge-pos">제외됨</span>' : '<span class="badge badge-muted">권장</span>'}</dd></div>
+            <div class="btn-row" style="margin-top:8px">
+              <button type="button" class="btn btn-soft btn-sm" data-action="native-notification-settings">${ic(I.bell)}알림 접근 설정</button>
+              <button type="button" class="btn btn-ghost btn-sm" data-action="native-battery">${ic(I.shield)}배터리 최적화 제외</button>
+            </div>
+            <form data-form="native-url" style="margin-top:12px">
+              <div class="field" style="margin-bottom:6px">
+                <label>앱 시작 주소 (선택)</label>
+                <input type="url" name="remoteUrl" value="${esc(n.remoteUrl || '')}" placeholder="비우면 앱에 내장된 화면을 씁니다">
+                <span class="hint">https 주소를 넣으면 앱을 열 때 그 주소를 불러옵니다. 비워 저장하면 다시 내장 화면을 씁니다.</span>
+              </div>
+              <button type="submit" class="btn btn-ghost btn-sm">주소 저장 · 다시 열기</button>
+            </form>
+          ` : `<p class="hint" style="margin-bottom:8px">안드로이드 앱(APK)을 설치하면 알림 접근 권한을 켠 뒤 8719 통장 알림이 자동으로 들어옵니다. 아래에 붙여넣어 시험할 수도 있습니다.</p>`}
+          <div class="divider"></div>
+          <div class="field" style="margin-bottom:6px">
+            <label for="bank-alert-text">알림 텍스트 수동 붙여넣기 / 테스트</label>
+            <textarea id="bank-alert-text" rows="4" placeholder="입출금통장(8719) → 사용처&#10;출금 20,000원&#10;잔액 200,000원&#10;26. 12. 20.">${esc(ui.bankText)}</textarea>
+            <span class="hint">입출금통장(8719)이 들어간 알림만 처리합니다. 다른 통장 알림은 무시됩니다.</span>
+          </div>
+          <div id="bank-preview">${renderBankPreview()}</div>
+          <div class="btn-row" style="margin-top:8px">
+            <button type="button" class="btn btn-primary btn-sm" data-action="bank-apply-manual">${ic(I.check)}알림 장부에 반영</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-action="bank-clear">지우기</button>
+          </div>
         </div>
-        <p class="hint" style="margin-top:8px">가져오기는 먼저 건수를 확인하고, 확인을 누를 때만 이 기기와 구글 시트에 복원합니다. 설정·토큰은 백업에 포함되지 않습니다.</p>
-      </div>
+      </details>
+
+      <details class="acc" data-acc="backup" ${accOpen('backup')}>
+        <summary>
+          <span class="acc-sum-main"><span class="acc-sum-title">백업</span><span class="acc-sum-state">JSON · CSV · XLSX(원본 2시트)</span></span>
+          ${ic(I.chevD, 'acc-chev')}
+        </summary>
+        <div class="acc-inner">
+          <div class="btn-row">
+            <button type="button" class="btn btn-primary btn-sm" data-action="export-json">${ic(I.backup)}JSON 내보내기</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-action="export-xlsx">${ic(I.backup)}XLSX (원본 양식)</button>
+          </div>
+          <div class="btn-row" style="margin-top:8px">
+            <button type="button" class="btn btn-ghost btn-sm" data-action="export-csv">${ic(I.backup)}CSV ZIP</button>
+            <label class="btn btn-ghost btn-sm" style="position:relative;overflow:hidden">
+              ${ic(I.upload)}JSON 가져오기
+              <input type="file" accept=".json,application/json" data-backup-input style="position:absolute;inset:0;opacity:0;font-size:0">
+            </label>
+          </div>
+          <p class="hint" style="margin-top:8px">XLSX는 기존 장부와 같은 2시트(회비입금내역(전체)·사용내역) 양식입니다. 가져오기는 먼저 건수를 확인하고, 확인을 누를 때만 이 기기와 구글 시트에 복원합니다. 설정·토큰은 백업에 포함되지 않습니다.</p>
+        </div>
+      </details>
     </section>
 
     <section class="section">
@@ -1132,23 +1450,13 @@ function renderSettings() {
       </div>
     </section>
 
-    <section class="section">
-      <div class="section-head"><h2>모드</h2><span class="hint">나중에 다시 켜기</span></div>
-      <div class="card">
-        <p class="hint" style="margin-bottom:8px">
-          지금은 총무 1인 전용으로 로그인 없이 바로 들어오며, 악보함·멤버 승인·공지/알림 메뉴는 숨겨져 있습니다.
-          필요할 때 기존 멤버용 인증과 전체 메뉴를 다시 켤 수 있습니다.
-        </p>
-        <div class="btn-row">
-          ${s.treasurerOnly === false
-            ? `<button type="button" class="btn btn-soft btn-sm" data-action="enable-treasurer-only">총무 전용 모드로 되돌리기</button>`
-            : `<button type="button" class="btn btn-ghost btn-sm" data-action="enable-legacy-mode">기존 로그인·전체 메뉴 모드 켜기</button>`}
-        </div>
-        <p class="hint" style="margin-top:8px">기존 모드에서 되돌아오려면 주소 끝에 <code>?treasurer=1</code>을 붙여 엽니다.</p>
-      </div>
-    </section>
+    <div class="mode-foot">
+      ${s.treasurerOnly === false
+        ? `<button type="button" class="link-btn" data-action="enable-treasurer-only">총무 전용 모드로 되돌리기</button>`
+        : `<button type="button" class="link-btn" data-action="enable-legacy-mode">전체 메뉴 모드 켜기</button>`}
+    </div>
 
-    <p class="version-foot">블루포켓 v0.4.7 · 총무 1인 전용</p>
+    <p class="version-foot">블루포켓 v0.4.8 · 총무 1인 전용</p>
   `;
 }
 
@@ -1281,18 +1589,22 @@ function openUnmatchedLinkSheet(key) {
   `, { kind: 'link-bank', key });
 }
 
-function openPaymentSheet(paymentId, presetKind) {
+function openPaymentSheet(paymentId, presetKind, preset = {}) {
   const existing = paymentId ? store.payments().find((p) => p.id === paymentId) : null;
-  const members = store.members().filter((m) => m.status === 'active' || m.status === 'left' || (existing && m.id === existing.memberId));
+  const members = store.members().filter((m) => !store.isSystemMember(m) && (m.status === 'active' || m.status === 'left' || (existing && m.id === existing.memberId)));
+  const evs = store.events().slice().sort((a, b) => String(b.date).localeCompare(String(a.date)));
   const p = existing || {
-    memberId: '', kind: presetKind === 'other' || presetKind === 'irregular' ? 'other' : 'regular',
-    paidAt: `${ui.duesPeriod}-01`, amount: presetKind ? '' : store.regularDues(), memo: '',
+    memberId: preset.memberId || '', eventId: preset.eventId || '',
+    kind: presetKind === 'special' ? 'special' : (presetKind === 'other' || presetKind === 'irregular' ? 'other' : 'regular'),
+    paidAt: `${ui.duesPeriod}-01`,
+    amount: presetKind === 'special' ? (preset.amount || '') : (presetKind ? '' : store.duesForPeriod(ui.duesPeriod)),
+    memo: '',
   };
   const payKindSel = existing
-    ? (existing.kind === 'other'
+    ? (existing.kind === 'special' ? 'special' : (existing.kind === 'other'
       ? (store.isSystemMember(store.memberById(existing.memberId)) ? 'other' : 'irregular')
-      : 'regular')
-    : (presetKind === 'other' ? 'other' : (presetKind === 'irregular' ? 'irregular' : 'regular'));
+      : 'regular'))
+    : (presetKind === 'special' ? 'special' : (presetKind === 'other' ? 'other' : (presetKind === 'irregular' ? 'irregular' : 'regular')));
   openSheet(existing ? '입금 기록 수정' : '입금 기록 추가', `
     <form data-form="payment" data-id="${esc(existing ? existing.id : '')}">
       <div class="field">
@@ -1301,6 +1613,14 @@ function openPaymentSheet(paymentId, presetKind) {
           <option value="regular" ${payKindSel === 'regular' ? 'selected' : ''}>정기</option>
           <option value="irregular" ${payKindSel === 'irregular' ? 'selected' : ''}>비정기</option>
           <option value="other" ${payKindSel === 'other' ? 'selected' : ''}>기타수입</option>
+          <option value="special" ${payKindSel === 'special' ? 'selected' : ''}>특별회비</option>
+        </select>
+      </div>
+      <div class="field" id="pay-event-field" ${payKindSel === 'special' ? '' : 'hidden'}>
+        <label>특별 행사</label>
+        <select name="eventId">
+          <option value="">행사 선택</option>
+          ${evs.map((ev) => `<option value="${esc(ev.id)}" ${ev.id === p.eventId ? 'selected' : ''}>${esc(ev.name)} · ${money(ev.amount)} · ${fmtDate(ev.date)}</option>`).join('')}
         </select>
       </div>
       <div class="field">
@@ -1317,7 +1637,7 @@ function openPaymentSheet(paymentId, presetKind) {
       <div class="field">
         <label>메모</label>
         <input type="text" name="memo" value="${esc(visibleMemo(p.memo))}" placeholder="선택">
-        <span class="hint">정기는 가장 오래된 미납 월부터 자동 배분됩니다. 비정기·기타수입은 회비 배분 없이 잔액에만 반영됩니다. 기타수입은 이자·캐시백·당첨금 묶음입니다.</span>
+        <span class="hint">정기는 가장 오래된 미납 월부터 자동 배분됩니다. 비정기·기타수입·특별회비는 회비 배분 없이 잔액에만 반영됩니다. 기타수입은 이자·캐시백·당첨금 묶음입니다.</span>
       </div>
       <div class="btn-row" style="margin-top:8px">
         <button type="submit" class="btn btn-primary">${existing ? '수정 저장' : '입금 추가'}</button>
@@ -1355,39 +1675,30 @@ function receiptSlotHtml(receipt) {
   </div>`;
 }
 
-/* 지출 품목·옵션 편집기 (추가/수정 공통) */
+/* 지출 품목·옵션 편집기 (추가/수정 공통) — v0.4.8 컴팩트 한 줄 배치 */
 function optionRowHtml(o, mi, oi) {
   return `<div class="opt-row" data-opt-row>
-    <div class="opt-top">
-      <input type="text" name="opt-name" value="${esc(o.name || '')}" placeholder="옵션 이름" aria-label="옵션 이름">
-      <span class="row-sum num" data-opt-sum></span>
-      <button type="button" class="icon-btn icon-btn-sm" data-action="option-remove" data-menu="${mi}" data-opt="${oi}" aria-label="옵션 삭제">${ic(I.x)}</button>
-    </div>
-    <div class="menu-nums">
-      <label>단가<input type="number" name="opt-price" value="${o.unitPrice === '' || o.unitPrice == null ? '' : o.unitPrice}" inputmode="numeric" min="0" step="1" placeholder="0"></label>
-      <span class="nums-x">×</span>
-      <label>수량<input type="number" name="opt-qty" value="${o.qty ?? 1}" inputmode="numeric" min="1" step="1" placeholder="1"></label>
-    </div>
+    <input type="text" name="opt-name" value="${esc(o.name || '')}" aria-label="옵션명">
+    <input type="number" name="opt-price" value="${o.unitPrice === '' || o.unitPrice == null ? '' : o.unitPrice}" inputmode="numeric" min="0" step="1" aria-label="옵션 단가">
+    <input type="hidden" name="opt-qty" value="${o.qty ?? 1}">
+    <button type="button" class="icon-btn icon-btn-sm" data-action="option-remove" data-menu="${mi}" data-opt="${oi}" aria-label="옵션 삭제">${ic(I.x)}</button>
   </div>`;
 }
 
 function menuBlockHtml(m, mi) {
   const disc = m.discount === '' || m.discount == null ? '' : m.discount;
+  const opts = m.options || [];
   return `<div class="menu-block" data-menu-block>
-    <div class="menu-top">
-      <input type="text" name="menu-name" value="${esc(m.name || '')}" placeholder="품목 이름" aria-label="품목 이름">
-      <span class="row-sum num" data-menu-sum></span>
+    <div class="menu-line">
+      <input type="text" name="menu-name" value="${esc(m.name || '')}" aria-label="품목명">
+      <input type="number" name="menu-price" value="${m.unitPrice === '' || m.unitPrice == null ? '' : m.unitPrice}" inputmode="numeric" min="0" step="1" aria-label="단가">
+      <input type="number" name="menu-qty" value="${m.qty ?? 1}" inputmode="numeric" min="1" step="1" aria-label="수량">
       <button type="button" class="icon-btn icon-btn-sm" data-action="menu-remove" data-menu="${mi}" aria-label="품목 삭제">${ic(I.x)}</button>
     </div>
-    <div class="menu-nums">
-      <label>단가<input type="number" name="menu-price" value="${m.unitPrice === '' || m.unitPrice == null ? '' : m.unitPrice}" inputmode="numeric" min="0" step="1" placeholder="0"></label>
-      <span class="nums-x">×</span>
-      <label>수량<input type="number" name="menu-qty" value="${m.qty ?? 1}" inputmode="numeric" min="1" step="1" placeholder="1"></label>
-    </div>
     <div class="menu-disc">
-      <label><span>품목 할인</span><input type="number" name="menu-discount" value="${disc}" inputmode="numeric" min="0" step="1" placeholder="0"></label>
+      <label><span>품목 할인</span><input type="number" name="menu-discount" value="${disc}" inputmode="numeric" min="0" step="1" aria-label="품목 할인"><span>원</span></label>
     </div>
-    <div class="opt-list">${(m.options || []).map((o, oi) => optionRowHtml(o, mi, oi)).join('')}</div>
+    <div class="opt-list">${opts.length ? `<div class="opt-cols" aria-hidden="true"><span>옵션명</span><span>단가</span><span></span></div>${opts.map((o, oi) => optionRowHtml(o, mi, oi)).join('')}` : ''}</div>
     <button type="button" class="opt-add" data-action="option-add" data-menu="${mi}">${ic(I.plus)}옵션 추가</button>
   </div>`;
 }
@@ -1426,21 +1737,6 @@ function draftItemsTotal(draft) {
 function refreshExpenseTotals() {
   const form = sheetBody.querySelector('form[data-form="expense"]');
   if (!form) return;
-  form.querySelectorAll('[data-menu-block]').forEach((block) => {
-    const price = Number(block.querySelector('[name="menu-price"]').value) || 0;
-    const qty = Number(block.querySelector('[name="menu-qty"]').value) || 0;
-    let optSum = 0;
-    block.querySelectorAll('[data-opt-row]').forEach((row) => {
-      const op = Number(row.querySelector('[name="opt-price"]').value) || 0;
-      const oq = Number(row.querySelector('[name="opt-qty"]').value) || 0;
-      const os = row.querySelector('[data-opt-sum]');
-      if (os) os.textContent = fmtWon(won(op) * oq);
-      optSum += won(op) * oq;
-    });
-    const disc = Number(block.querySelector('[name="menu-discount"]').value) || 0;
-    const sumEl = block.querySelector('[data-menu-sum]');
-    if (sumEl) sumEl.textContent = fmtWon(won(price) * qty + optSum - won(disc));
-  });
   const draft = readExpenseDraft(form);
   const total = sheetCtx.expenseMode === 'total' ? draft.totalInput : draftItemsTotal(draft);
   if (sheetCtx.expenseMode !== 'total') form.elements.total.value = total > 0 ? String(total) : '';
@@ -1481,6 +1777,7 @@ function setExpenseMode(mode) {
   sheetCtx.expenseMode = mode;
   const itemsBox = document.getElementById('expense-items-box');
   const extrasBox = document.getElementById('expense-extras-box');
+  const totalBox = document.getElementById('expense-total-box');
   const toggle = document.getElementById('expense-mode-toggle');
   const totalInput = form.elements.total;
   if (mode === 'total') {
@@ -1489,11 +1786,13 @@ function setExpenseMode(mode) {
     totalInput.readOnly = false;
     if (itemsBox) itemsBox.hidden = true;
     if (extrasBox) extrasBox.hidden = true;
+    if (totalBox) totalBox.hidden = false;
     if (toggle) toggle.textContent = '품목으로 입력';
   } else {
     totalInput.readOnly = true;
     if (itemsBox) itemsBox.hidden = false;
     if (extrasBox) extrasBox.hidden = false;
+    if (totalBox) totalBox.hidden = true;
     if (toggle) toggle.textContent = '품목 없이 총액만 입력';
     if (!form.querySelector('[data-menu-block]')) {
       const seed = draft.totalInput > 0
@@ -1529,25 +1828,29 @@ function openExpenseSheet(expenseId) {
         </div>
         ${existing && !e.category ? '<span class="hint">기존 기록은 아직 구분이 없습니다. 저장하려면 하나를 골라 주세요.</span>' : ''}
       </div>
-      <div class="field-row">
-        <div class="field"><label>날짜</label>
+      <div class="field-row exp-top-row">
+        <div class="field"><label for="exp-vendor">사용처 · 가게명</label><input type="text" id="exp-vendor" name="vendor" value="${esc(e.vendor || '')}"></div>
+        <div class="field"><label for="exp-date">날짜</label>
           <span class="date-wrap">${ic(I.calendar)}<input type="date" id="exp-date" name="date" value="${esc(e.date)}" required></span>
         </div>
-        <div class="field"><label>총액(원)</label><input type="number" id="exp-total" name="total" value="${total || ''}" min="1" step="1" inputmode="numeric" ${mode === 'items' ? 'readonly' : ''} required></div>
       </div>
-      <div class="field"><label>사용처 · 가게명</label><input type="text" id="exp-vendor" name="vendor" value="${esc(e.vendor || '')}" placeholder="예: 멕시카나치킨 완도점"></div>
+      <div class="field" id="expense-total-box" ${mode === 'total' ? '' : 'hidden'}>
+        <label for="exp-total">총액(원)</label>
+        <input type="number" id="exp-total" name="total" value="${total || ''}" min="1" step="1" inputmode="numeric" ${mode === 'items' ? 'readonly' : ''}>
+      </div>
 
       <div id="expense-items-box" ${mode === 'total' ? 'hidden' : ''}>
         <div class="field" style="margin-bottom:6px">
           <label>품목</label>
           ${legacyDiscount > 0 ? `<p class="hint" id="legacy-discount-note" style="margin:0 0 6px">예전 통합 할인 ${money(legacyDiscount)}을 첫 품목의 할인으로 옮겼습니다. 품목별로 나눠 고친 뒤 저장해 주세요.</p>` : ''}
+          <div class="menu-cols" aria-hidden="true"><span>품목명</span><span>단가</span><span>수량</span><span></span></div>
           <div id="menus-editor">${editorMenus.map(menuBlockHtml).join('')}</div>
           <button type="button" class="btn btn-ghost btn-sm" data-action="menu-add" style="align-self:flex-start">${ic(I.plus)}품목 추가</button>
         </div>
       </div>
 
       <div class="order-extras" id="expense-extras-box" ${mode === 'total' ? 'hidden' : ''}>
-        <label class="extra-row"><span>배송비</span><input type="number" name="deliveryFee" value="${e.deliveryFee || ''}" inputmode="numeric" min="0" step="1" placeholder="0"></label>
+        <label class="extra-row"><span>배송비</span><input type="number" name="deliveryFee" value="${e.deliveryFee || ''}" inputmode="numeric" min="0" step="1"></label>
         <div class="order-total"><span>합계</span><b class="num" id="expense-total">${money(total)}</b></div>
       </div>
       <button type="button" class="link-btn" id="expense-mode-toggle" data-action="expense-mode-toggle" style="margin:8px 0 2px">${mode === 'total' ? '품목으로 입력' : '품목 없이 총액만 입력'}</button>
@@ -1557,7 +1860,7 @@ function openExpenseSheet(expenseId) {
         <div id="receipt-slot">${receiptSlotHtml(e.receipt)}</div>
         <div id="ocr-status" class="hint"></div>
       </div>
-      <div class="field"><label>용도 · 메모</label><input type="text" id="exp-memo" name="memo" value="${esc(visibleMemo(e.memo))}" placeholder="예: 12월 합주 뒤풀이"></div>
+      <div class="field"><label for="exp-memo">용도 · 메모</label><input type="text" id="exp-memo" name="memo" value="${esc(visibleMemo(e.memo))}"></div>
       <div class="btn-row exp-save-row">
         <button type="submit" class="btn btn-primary">${existing ? '수정 저장' : '지출 추가'}</button>
         ${existing ? `<button type="button" class="btn btn-danger" data-action="delete-expense" data-id="${esc(existing.id)}">삭제</button>` : ''}
@@ -1636,6 +1939,8 @@ async function onReceiptFile(file) {
         sheetCtx.expenseMode = 'items';
         document.getElementById('expense-items-box').hidden = false;
         document.getElementById('expense-extras-box').hidden = false;
+        const totalBox = document.getElementById('expense-total-box');
+        if (totalBox) totalBox.hidden = true;
         document.getElementById('expense-mode-toggle').textContent = '품목 없이 총액만 입력';
         form.elements.total.readOnly = true;
         form.elements.deliveryFee.value = res.deliveryFee ? String(res.deliveryFee) : '';
@@ -1774,6 +2079,52 @@ document.addEventListener('click', async (e) => {
   if (act === 'add-other-payment') { openPaymentSheet(null, 'other'); return; }
   if (act === 'add-irregular-payment') { openPaymentSheet(null, 'irregular'); return; }
   if (act === 'edit-payment') { openPaymentSheet(id); return; }
+  if (act === 'add-member') { openMemberAddSheet(); return; }
+  if (act === 'member-detail') { openMemberDetailSheet(id); return; }
+  if (act === 'edit-dues') { openDuesChangeSheet(); return; }
+  if (act === 'add-event') { openEventDetailSheet(null); return; }
+  if (act === 'event-detail') { openEventDetailSheet(id); return; }
+  if (act === 'add-event-payment') {
+    const ev = store.eventById(el.dataset.event);
+    openPaymentSheet(null, 'special', { eventId: el.dataset.event, memberId: el.dataset.member, amount: ev ? ev.amount : '' });
+    return;
+  }
+  if (act === 'delete-event') {
+    askConfirm('이 특별 행사를 삭제할까요? 납부 기록이 있으면 삭제되지 않습니다.', '삭제', () => {
+      try {
+        store.removeEvent(id);
+      } catch (err) { toast(err.message || '삭제하지 못했습니다', true); return; }
+      serverWriteInBackground('events.delete', { id });
+      closeSheet();
+      toast('특별 행사를 삭제했습니다');
+      render();
+    });
+    return;
+  }
+  if (act === 'deactivate-member') {
+    const m = store.memberById(id);
+    if (!m) return;
+    askConfirm(`${m.name} 님을 비활성화할까요? 명단에서 빠지고 다음 달부터 정기회비 대상에서 제외됩니다. 남은 납부 기록은 유지됩니다.`, '비활성화', () => {
+      try {
+        store.leaveMember(id);
+      } catch (err) { toast(err.message || '비활성화하지 못했습니다', true); return; }
+      serverWriteInBackground('members.leave', { id });
+      closeSheet();
+      toast(`${m.name} 님을 비활성화했습니다`);
+      render();
+    });
+    return;
+  }
+  if (act === 'reactivate-member') {
+    const m = store.memberById(id);
+    if (!m) return;
+    store.approveMember(id);
+    serverWriteInBackground('members.approve', { id });
+    closeSheet();
+    toast(`${m.name} 님을 다시 활성화했습니다`);
+    render();
+    return;
+  }
   if (act === 'view-receipt') { openReceiptView(id); return; }
   if (act === 'link-bank') { openUnmatchedLinkSheet(key); return; }
   if (act === 'receipt-clear') {
@@ -1921,6 +2272,15 @@ document.addEventListener('click', async (e) => {
     toast('CSV ZIP 백업을 내려받았습니다');
     return;
   }
+  if (act === 'export-xlsx') {
+    const bytes = buildOriginalWorkbook({
+      members: store.members(), payments: store.payments(), expenses: store.expenses(),
+      meta: store.state.meta, computed: store.compute(), events: store.events(), settings: store.state.settings,
+    });
+    downloadBlob(new Blob([bytes], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), `bluepocket-ledger-${stampNow()}.xlsx`);
+    toast('XLSX 백업을 내려받았습니다');
+    return;
+  }
   if (act === 'enable-legacy-mode') {
     askConfirm('기존 Google 로그인·멤버 승인·악보함·공지/알림 메뉴를 다시 켤까요? 총무 전용 화면은 설정에서 다시 돌아올 수 있습니다.', '켜기', () => {
       store.settings.set({ treasurerOnly: false, showHiddenMenus: true });
@@ -1942,6 +2302,21 @@ document.addEventListener('input', (e) => {
 
 document.addEventListener('change', async (e) => {
   const el = e.target;
+  if (el && el.matches('select[name="exemptType"]')) {
+    const form = el.closest('form');
+    const wrap = form && form.querySelector('#mem-exempt-months');
+    const toField = form && form.querySelector('#mem-exempt-to-field');
+    const v = el.value;
+    if (wrap) wrap.hidden = !(v === 'from' || v === 'range');
+    if (toField) toField.hidden = v !== 'range';
+    return;
+  }
+  if (el && el.matches('select[name="payKind"]')) {
+    const form = el.closest('form');
+    const evField = form && form.querySelector('#pay-event-field');
+    if (evField) evField.hidden = el.value !== 'special';
+    return;
+  }
   if (el && el.matches('[data-receipt-input]')) {
     const file = el.files && el.files[0];
     if (file) await onReceiptFile(file);
@@ -1986,6 +2361,12 @@ document.addEventListener('submit', async (e) => {
       render();
       return;
     }
+    if (kind === 'settings-ocr') {
+      saveOcrFromForm();
+      toast('OCR 설정을 저장했습니다.');
+      render();
+      return;
+    }
     if (kind === 'native-url') {
       const bridge = nativeBridge();
       const url = String(fd.get('remoteUrl') || '').trim();
@@ -2000,16 +2381,18 @@ document.addEventListener('submit', async (e) => {
       const amount = Number(fd.get('amount')) || 0;
       const memo = String(fd.get('memo') || '').trim() || sheetCtx.preservedMemo || '';
       const payKindSel = String(fd.get('payKind') || 'regular');
-      const payKind = payKindSel === 'regular' ? 'regular' : 'other';
+      const payKind = payKindSel === 'regular' ? 'regular' : (payKindSel === 'special' ? 'special' : 'other');
       let memberId = String(fd.get('memberId') || '');
+      const eventId = String(fd.get('eventId') || '');
       if (payKindSel === 'other') memberId = store.ensureOtherIncomeMember().id;
       if (!memberId) throw new Error('멤버를 선택하세요');
+      if (payKind === 'special' && !eventId) throw new Error('특별 행사를 선택하세요');
       const existing = form.dataset.id ? store.payments().find((p) => p.id === form.dataset.id) : null;
-      const allocations = payKind === 'other' ? []
+      const allocations = payKind !== 'regular' ? []
         : (existing && existing.kind === 'regular' && existing.amount === amount && existing.paidAt === paidAt
           ? existing.allocations
           : store.previewAllocation(memberId, amount, paidAt));
-      const payload = { memberId, kind: payKind, paidAt, amount, allocations, memo };
+      const payload = { memberId, kind: payKind, eventId: payKind === 'special' ? eventId : '', paidAt, amount, allocations, memo };
       const saved = existing ? store.updatePayment(existing.id, payload) : store.addPayment(payload);
       /* 기기 저장이 끝났으니 모달을 바로 닫고 화면을 갱신한다. 서버 반영은 뒤에서 한다. */
       closeSheet();
@@ -2088,6 +2471,74 @@ document.addEventListener('submit', async (e) => {
       else serverWriteInBackground('expenses.save', serializeExpense(store.expenses().find((x) => x.id === saved.id) || saved));
       return;
     }
+    if (kind === 'member-add') {
+      const name = String(fd.get('name') || '').trim();
+      const joined = String(fd.get('joined') || '').trim();
+      const note = String(fd.get('note') || '').trim();
+      const added = store.addMember({ name, joined, role: '멤버', note });
+      closeSheet();
+      toast('회원을 추가했습니다');
+      render();
+      /* 서버가 새 ID를 발급하므로 반영 뒤 조용히 다시 읽어 맞춘다. */
+      serverWriteInBackground('members.save', {
+        name: added.name, joined: added.joined, role: added.role || '멤버', note: added.note || '',
+        exemptRegular: false, exemptFrom: null, exemptTo: null,
+      }, { after: () => { setTimeout(() => { if (CONNECTED) refreshFromServer({ quiet: true }); }, 60); } });
+      return;
+    }
+    if (kind === 'member-edit') {
+      const id = form.dataset.id;
+      const cur = store.memberById(id);
+      if (!cur) throw new Error('멤버를 찾을 수 없습니다');
+      const name = String(fd.get('name') || '').trim();
+      const joined = String(fd.get('joined') || '').trim();
+      const etype = String(fd.get('exemptType') || 'none');
+      const efrom = String(fd.get('exemptFrom') || '').slice(0, 7);
+      const eto = String(fd.get('exemptTo') || '').slice(0, 7);
+      if ((etype === 'from' || etype === 'range') && !/^\d{4}-\d{2}$/.test(efrom)) throw new Error('면제 시작월을 선택하세요');
+      if (etype === 'range' && !/^\d{4}-\d{2}$/.test(eto)) throw new Error('면제 종료월을 선택하세요');
+      if (etype === 'range' && eto < efrom) throw new Error('면제 종료월은 시작월보다 앞설 수 없습니다');
+      store.updateMember(id, { name, joined });
+      store.setMemberExemption(id, { type: etype, from: efrom, to: eto });
+      const updated = store.memberById(id);
+      const payload = memberServerPayload(updated);
+      /* 구버전 백엔드는 면제 기간 문자열을 저장하지 못하므로, 면제 정보가 걸린 저장은 새 액션으로 보내
+         새 백엔드 배포 뒤(outbox 재전송)에 시트에 반영되게 한다. */
+      const needsV2 = serverIsLegacy() && (!!cur.exemptFrom || !!updated.exemptFrom || !!cur.treasurer);
+      closeSheet();
+      toast('회원 정보를 저장했습니다');
+      render();
+      serverWriteInBackground(needsV2 ? 'members.v2.save' : 'members.save', payload);
+      return;
+    }
+    if (kind === 'dues-change') {
+      const amount = Number(fd.get('amount')) || 0;
+      const from = String(fd.get('from') || '').slice(0, 7);
+      store.changeDues({ amount, from });
+      closeSheet();
+      toast(`${from}부터 ${fmtWon(amount)}원으로 변경했습니다`);
+      render();
+      serverWriteInBackground('dues.save', {
+        duesHistory: store.state.settings.duesHistory,
+        duesChangeLog: store.state.settings.duesChangeLog,
+      });
+      return;
+    }
+    if (kind === 'event') {
+      const payload = {
+        name: String(fd.get('name') || '').trim(),
+        date: String(fd.get('date') || ''),
+        amount: Number(fd.get('amount')) || 0,
+        attendees: Array.from(form.querySelectorAll('input[name="attendee"]:checked')).map((x) => x.value),
+        memo: String(fd.get('memo') || '').trim(),
+      };
+      const savedEv = form.dataset.id ? store.updateEvent(form.dataset.id, payload) : store.addEvent(payload);
+      closeSheet();
+      toast(form.dataset.id ? '특별 행사를 수정했습니다' : '특별 행사를 추가했습니다');
+      render();
+      serverWriteInBackground('events.save', savedEv);
+      return;
+    }
     if (kind === 'link-bank') {
       const memberId = String(fd.get('memberId') || '');
       if (!memberId) throw new Error('멤버를 선택하세요');
@@ -2146,9 +2597,10 @@ window.addEventListener('online', () => {
 
 function setupTabbar() {
   if (!tabbar) return;
-  tabbar.classList.add('tabbar-4');
+  tabbar.classList.add('tabbar-5');
   tabbar.innerHTML = `
     <button type="button" class="tab" data-tab="home">${ic(I.home)}<span>홈</span></button>
+    <button type="button" class="tab" data-tab="members">${ic(I.users)}<span>회원명단</span></button>
     <button type="button" class="tab" data-tab="dues">${ic(I.wallet)}<span>회비</span></button>
     <button type="button" class="tab" data-tab="expense">${ic(I.receipt)}<span>지출</span></button>
     <button type="button" class="tab" data-tab="settings">${ic(I.gear)}<span>설정</span></button>`;
@@ -2200,6 +2652,12 @@ window.__bp = {
   openSheet,
   closeSheet,
   render,
+  openMemberDetailSheet,
+  openMemberAddSheet,
+  openDuesChangeSheet,
+  openEventDetailSheet,
+  openPaymentSheet,
+  serverIsLegacy,
   async linkBankAlertForTest(key, memberId) {
     const res = store.linkBankAlert(key, memberId);
     serverWriteInBackground('payments.save', res.payment);

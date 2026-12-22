@@ -2,7 +2,9 @@
  * 블루포켓 store — 상태, 계산, 권한 가드, 저장. (2차: 정기/특별 회비 분리)
  *
  * 핵심 규칙
- *  - 정기회비는 월 20,000원. 입금 1건은 여러 달에 배분(allocation)된다.
+ *  - 정기회비는 규칙(duesHistory: 시작월·금액)으로 계산한다. v0.4.8 기본 규칙은 2026-10부터 20,000원,
+ *    2027-01부터 40,000원이다. 입금 1건은 여러 달에 배분(allocation)된다.
+ *  - 면제는 전체 면제(exemptRegular) 또는 기간 면제(exemptFrom~exemptTo, exemptTo 없으면 시작월부터 계속)다.
  *  - 현금 수입은 실제 입금일(paidAt)에 한 번만 잡고, 회비 충족은 배분 월로 판단한다.
  *  - 특별회비는 모임별 참석자에게만 청구하며, 정기회비를 대신하지 않는다.
  *  - 정기회비 면제는 멤버별 독립 설정이다(모수에서 제외, 특별회비 대상에는 포함).
@@ -12,6 +14,13 @@
 
 import { SAMPLE_DATA, YEAR, REGULAR_DUES } from './data.sample.js';
 import { matchMember, isOtherIncomeText } from './bank-alert.js';
+
+/** 정기회비 규칙 기본값(v0.4.8~). 서버 설정(duesHistory)이 있으면 그 값이 우선한다.
+ *  구버전 Apps Script가 아직 duesHistory를 내려주지 않을 때 쓰는 보정값이다. */
+export const DEFAULT_DUES_HISTORY = [
+  { from: '2026-10', amount: 20000, note: '정기회비 시작' },
+  { from: '2027-01', amount: 40000, note: '2027년 1월부터 40,000원' },
+];
 
 /** 기타수입(이자·결제 당첨금·캐시백 등) 전용 시스템 멤버 */
 export const OTHER_INCOME_MEMBER_ID = 'M00';
@@ -99,12 +108,30 @@ export function kstDateStr(now = new Date()) {
   return `${t.y}-${pad2(t.m)}-${pad2(t.d)}`;
 }
 
+function normalizeDuesHistory(list) {
+  const byFrom = new Map();
+  (Array.isArray(list) ? list : []).forEach((r) => {
+    if (!r || !/^\d{4}-\d{2}$/.test(String(r.from || '')) || !(won(r.amount) > 0)) return;
+    byFrom.set(String(r.from), { from: String(r.from), amount: won(r.amount), at: r.at || '', note: r.note || '' });
+  });
+  return Array.from(byFrom.values()).sort((a, b) => a.from.localeCompare(b.from));
+}
+
 function withStateShape(s) {
   if (!Array.isArray(s.bankAlerts)) s.bankAlerts = [];
   if (!Array.isArray(s.events)) s.events = [];
   if (!Array.isArray(s.notices)) s.notices = [];
   if (!Array.isArray(s.rejections)) s.rejections = [];
   if (!Array.isArray(s.handovers)) s.handovers = [];
+  if (!s.settings || typeof s.settings !== 'object') s.settings = {};
+  if (typeof s.settings.duesHistory === 'string') {
+    try { s.settings.duesHistory = JSON.parse(s.settings.duesHistory); } catch (e) { delete s.settings.duesHistory; }
+  }
+  if (s.settings.duesHistory != null) s.settings.duesHistory = normalizeDuesHistory(s.settings.duesHistory);
+  if (typeof s.settings.duesChangeLog === 'string') {
+    try { s.settings.duesChangeLog = JSON.parse(s.settings.duesChangeLog); } catch (e) { s.settings.duesChangeLog = []; }
+  }
+  if (!Array.isArray(s.settings.duesChangeLog)) s.settings.duesChangeLog = [];
   return s;
 }
 
@@ -213,8 +240,52 @@ export function createStore(options = {}) {
   }
 
   /* ---------------- 기본값 ---------------- */
+  /** 정기회비 규칙 목록(시작월 오름차순). 서버 값이 없으면 기본 규칙을 쓴다. */
+  function duesRules() {
+    const hist = normalizeDuesHistory(state.settings && state.settings.duesHistory);
+    if (hist.length) return hist;
+    return DEFAULT_DUES_HISTORY.map((r) => Object.assign({ at: '', note: '' }, r));
+  }
+  /** 해당 월에 적용되는 정기회비 */
+  function duesForPeriod(period) {
+    const p = String(period || '').slice(0, 7);
+    const rules = duesRules();
+    let hit = rules[0];
+    rules.forEach((r) => { if (r.from <= p) hit = r; });
+    return won(hit.amount);
+  }
+  /** 지금 달(이번 달)에 적용되는 정기회비 */
   function regularDues() {
-    return won(state.settings?.regularDues || REGULAR_DUES);
+    return duesForPeriod(kstPeriod());
+  }
+  /** 정기회비 변경 로그(최신순) */
+  function duesChangeLog() {
+    const log = state.settings && Array.isArray(state.settings.duesChangeLog) ? state.settings.duesChangeLog : [];
+    return log.slice().sort((a, b) => String(b.at).localeCompare(String(a.at)));
+  }
+  /** 정기회비 금액 변경: 적용 시작월과 새 금액을 받아 규칙·로그에 남긴다. 과거 월 계산은 그대로 둔다. */
+  function changeDues(input) {
+    assertTreasurer('정기회비 변경');
+    const amount = won(input && input.amount);
+    const from = String((input && input.from) || '').slice(0, 7);
+    if (!/^\d{4}-\d{2}$/.test(from)) throw new Error('적용 시작월을 선택하세요');
+    if (!(amount > 0)) throw new Error('정기회비는 1원 이상이어야 합니다');
+    const rules = duesRules().map((r) => ({ from: r.from, amount: r.amount, at: r.at || '', note: r.note || '' }));
+    const last = rules[rules.length - 1];
+    if (from < last.from) throw new Error(`이미 ${last.from}부터 적용 예정인 변경이 있습니다. 그 달 이후나 같은 달을 선택하세요.`);
+    const prevAmount = duesForPeriod(from);
+    if (from === last.from && prevAmount === amount) throw new Error('이미 같은 금액으로 적용되어 있습니다');
+    const at = new Date().toISOString();
+    const idx = rules.findIndex((r) => r.from === from);
+    if (idx >= 0) rules[idx] = Object.assign({}, rules[idx], { amount, at });
+    else rules.push({ from, amount, at, note: '' });
+    rules.sort((a, b) => a.from.localeCompare(b.from));
+    state.settings = state.settings || {};
+    state.settings.duesHistory = rules;
+    state.settings.duesChangeLog = (Array.isArray(state.settings.duesChangeLog) ? state.settings.duesChangeLog : [])
+      .concat([{ at, from, prevAmount, newAmount: amount }]);
+    persist();
+    return { rules, log: duesChangeLog() };
   }
   function year() { return state.meta?.year || YEAR; }
 
@@ -232,15 +303,82 @@ export function createStore(options = {}) {
     return !!m && (m.status === 'system' || m.id === OTHER_INCOME_MEMBER_ID || m.name === OTHER_INCOME_MEMBER_NAME);
   }
 
-  /** 해당 월 면제 여부. exemptFrom(YYYY-MM)이 있으면 그 달부터, 없으면 전 기간 면제. */
+  /** 구버전 Apps Script(0.4.8 미만)로 연결되어 있는지(meta.buildVersion 기준). */
+  function isLegacyBackendMeta() {
+    const bv = String((state.meta && state.meta.buildVersion) || '');
+    const m = /^v?(\d+)\.(\d+)\.(\d+)/.exec(bv);
+    if (!m) return false;
+    const v = Number(m[1]) * 10000 + Number(m[2]) * 100 + Number(m[3]);
+    return v > 0 && v < 408;
+  }
+  /** 해당 월 면제 여부. exemptFrom(YYYY-MM)이 있으면 그 달부터 exemptTo(없으면 계속)까지, 없으면 exemptRegular(전체 면제). */
   function isExemptForPeriod(m, period) {
     if (!m) return false;
-    if (m.exemptFrom) return period >= String(m.exemptFrom).slice(0, 7);
-    /* 배포된 Apps Script가 아직 exemptFrom(면제:YYYY-MM)을 내려주지 않아,
-       총무 면제 시작월(2026-12, 시트에 면제:2026-12로 기록)을 앱에서 보정한다.
-       백엔드 재배포 후에는 위 exemptFrom 경로로 동작한다. */
-    if (m.treasurer) return period >= '2026-12';
-    return !!m.exemptRegular;
+    const e = exemptionOf(m);
+    if (e.type === 'always') return true;
+    if (e.type === 'from') return period >= e.from;
+    if (e.type === 'range') return period >= e.from && period <= e.to;
+    return false;
+  }
+  /** 면제 설정 형태: {type:'none'} | {type:'always'} | {type:'from', from} | {type:'range', from, to}
+   *  구버전 Apps Script가 아직 exemptFrom(면제:YYYY-MM)을 내려주지 않을 때는 총무의
+   *  면제 시작월(2026-12, 시트에 면제:2026-12로 기록)을 앱에서 보정한다. */
+  function exemptionOf(m) {
+    if (!m) return { type: 'none' };
+    if (m.exemptFrom) {
+      const from = String(m.exemptFrom).slice(0, 7);
+      const to = m.exemptTo ? String(m.exemptTo).slice(0, 7) : '';
+      return to ? { type: 'range', from, to } : { type: 'from', from };
+    }
+    if (m.exemptRegular) return { type: 'always' };
+    if (m.treasurer && isLegacyBackendMeta()) return { type: 'from', from: '2026-12' };
+    return { type: 'none' };
+  }
+  function exemptionLabel(m) {
+    const e = exemptionOf(m);
+    if (e.type === 'always') return '면제';
+    if (e.type === 'from') return `${e.from}~ 면제`;
+    if (e.type === 'range') return `${e.from}~${e.to} 면제`;
+    return '';
+  }
+  /** 시트 '정기회비면제' 열 문자열. 면제 / 면제:YYYY-MM(부터 계속) / 면제:YYYY-MM~YYYY-MM */
+  function exemptionCell(m) {
+    const e = exemptionOf(m);
+    if (e.type === 'always') return '면제';
+    if (e.type === 'from') return `면제:${e.from}`;
+    if (e.type === 'range') return `면제:${e.from}~${e.to}`;
+    return '';
+  }
+  /** 시트 '정기회비면제' 문자열 해석 */
+  function parseExemptionCell(v) {
+    const s = String(v == null ? '' : v).trim();
+    if (!s) return { exemptRegular: false, exemptFrom: null, exemptTo: null };
+    if (s === '면제') return { exemptRegular: true, exemptFrom: null, exemptTo: null };
+    const m = /^면제\s*:\s*(\d{4}-\d{2})(?:\s*~\s*(\d{4}-\d{2})?)?$/.exec(s);
+    if (m) return { exemptRegular: false, exemptFrom: m[1], exemptTo: m[2] || null };
+    return s.indexOf('면제') === 0
+      ? { exemptRegular: true, exemptFrom: null, exemptTo: null }
+      : { exemptRegular: false, exemptFrom: null, exemptTo: null };
+  }
+  /** 멤버 면제 설정 저장 */
+  function setMemberExemption(id, spec) {
+    assertTreasurer('면제 설정');
+    const m = memberById(id);
+    if (!m) throw new Error('멤버를 찾을 수 없습니다');
+    const type = (spec && spec.type) || 'none';
+    const from = String((spec && spec.from) || '').slice(0, 7);
+    const to = String((spec && spec.to) || '').slice(0, 7);
+    if (type === 'always') { m.exemptRegular = true; m.exemptFrom = null; m.exemptTo = null; }
+    else if (type === 'from') {
+      if (!/^\d{4}-\d{2}$/.test(from)) throw new Error('면제 시작월을 선택하세요');
+      m.exemptRegular = false; m.exemptFrom = from; m.exemptTo = null;
+    } else if (type === 'range') {
+      if (!/^\d{4}-\d{2}$/.test(from) || !/^\d{4}-\d{2}$/.test(to)) throw new Error('면제 시작월과 종료월을 선택하세요');
+      if (to < from) throw new Error('면제 종료월은 시작월보다 앞설 수 없습니다');
+      m.exemptRegular = false; m.exemptFrom = from; m.exemptTo = to;
+    } else { m.exemptRegular = false; m.exemptFrom = null; m.exemptTo = null; }
+    persist();
+    return m;
   }
 
   /** 정기회비 대상 여부: 활동/탈퇴, 가입월 이후, 탈퇴월까지, 면제 아님 */
@@ -308,15 +446,18 @@ export function createStore(options = {}) {
     persist();
   }
 
-  function addMember({ name, email, status = 'active', joined, role = '보컬', note = '', exemptRegular = false }) {
+  function addMember({ name, email, status = 'active', joined, role = '', note = '', exemptRegular = false, exemptFrom = null, exemptTo = null }) {
     assertTreasurer('멤버 추가');
     if (!name || !String(name).trim()) throw new Error('이름을 입력하세요');
+    if (joined && !/^\d{4}-\d{2}-\d{2}$/.test(String(joined))) throw new Error('가입일을 YYYY-MM-DD 형식으로 입력하세요');
     const id = 'M' + String(state.members.length + 1).padStart(2, '0') + '-' + Math.random().toString(36).slice(2, 5);
+    const from = /^\d{4}-\d{2}$/.test(String(exemptFrom || '')) ? String(exemptFrom) : null;
+    const to = from && /^\d{4}-\d{2}$/.test(String(exemptTo || '')) ? String(exemptTo) : null;
     const m = {
       id, name: String(name).trim(), email: String(email || '').trim(), status,
-      joined: joined || kstDateStr(), left: null,
-      role: ROLE_OPTIONS.includes(role) ? role : '보컬',
-      treasurer: false, exemptRegular: !!exemptRegular, note,
+      joined: joined ? String(joined) : kstDateStr(), left: null,
+      role: String(role || '').trim() || '멤버',
+      treasurer: false, exemptRegular: from ? false : !!exemptRegular, exemptFrom: from, exemptTo: to, note,
     };
     state.members.push(m);
     persist();
@@ -330,8 +471,19 @@ export function createStore(options = {}) {
     const next = Object.assign({}, patch);
     delete next.id;
     delete next.treasurer; // 총무 권한은 인수인계로만 바뀐다
-    if (next.role && !ROLE_OPTIONS.includes(next.role)) throw new Error('직책·파트를 확인하세요');
+    if (next.role != null && !String(next.role).trim()) throw new Error('직책·파트를 확인하세요');
     if (next.name != null && !String(next.name).trim()) throw new Error('이름을 입력하세요');
+    if (next.joined != null && !/^\d{4}-\d{2}-\d{2}$/.test(String(next.joined))) throw new Error('가입일을 YYYY-MM-DD 형식으로 입력하세요');
+    /* 면제 필드는 같이 넘어올 때만 바꾼다(예전 앱의 exemptRegular 체크박스 호환). */
+    if (Object.prototype.hasOwnProperty.call(next, 'exemptRegular') || Object.prototype.hasOwnProperty.call(next, 'exemptFrom') || Object.prototype.hasOwnProperty.call(next, 'exemptTo')) {
+      const from = next.exemptFrom && /^\d{4}-\d{2}$/.test(String(next.exemptFrom)) ? String(next.exemptFrom) : null;
+      const to = from && next.exemptTo && /^\d{4}-\d{2}$/.test(String(next.exemptTo)) ? String(next.exemptTo) : null;
+      if (from && to && to < from) throw new Error('면제 종료월은 시작월보다 앞설 수 없습니다');
+      m.exemptFrom = from;
+      m.exemptTo = to;
+      m.exemptRegular = from ? false : !!next.exemptRegular;
+      delete next.exemptRegular; delete next.exemptFrom; delete next.exemptTo;
+    }
     Object.assign(m, next);
     persist();
     return m;
@@ -441,7 +593,6 @@ export function createStore(options = {}) {
     const m = memberById(memberId);
     const total = won(amount);
     if (!m || total <= 0) return [];
-    const dues = regularDues();
     const start = joinedYm(m);
     const lastYm = m.status === 'left' && m.left ? ym(m.left) : null;
     const baseYear = paidAt ? Number(String(paidAt).slice(0, 4)) : year();
@@ -454,6 +605,7 @@ export function createStore(options = {}) {
         if (period < start) continue;
         if (lastYm && period > lastYm) continue;
         if (isExemptForPeriod(m, period)) continue;
+        const dues = duesForPeriod(period);
         const shortfall = Math.max(0, dues - allocatedFor(memberId, period));
         if (!shortfall) continue;
         const take = Math.min(shortfall, remaining);
@@ -467,8 +619,9 @@ export function createStore(options = {}) {
     while (remaining > 0 && y < endYear + 5) {
       mm += 1;
       if (mm > 12) { mm = 1; y += 1; }
-      const take = Math.min(dues, remaining);
-      out.push({ period: `${y}-${pad2(mm)}`, amount: take });
+      const period = `${y}-${pad2(mm)}`;
+      const take = Math.min(duesForPeriod(period), remaining);
+      out.push({ period, amount: take });
       remaining -= take;
     }
     return out;
@@ -547,7 +700,7 @@ export function createStore(options = {}) {
   /* ---------------- 회비 계산 ---------------- */
   function duesForMember(period, memberId) {
     const m = memberById(memberId);
-    const dues = regularDues();
+    const dues = duesForPeriod(period);
     const allocated = allocatedFor(memberId, period);
     const dates = allocationDates(memberId, period);
     const eligible = isRegularTarget(m, period);
@@ -571,7 +724,7 @@ export function createStore(options = {}) {
       partial: rows.filter((r) => r.status === 'partial').length,
       unpaid: rows.filter((r) => r.status === 'unpaid').length,
       amount: rows.filter((r) => r.status !== 'exempt').reduce((sum, r) => sum + r.allocated, 0),
-      duesTotal: rows.filter((r) => r.status !== 'exempt').length * regularDues(),
+      duesTotal: rows.filter((r) => r.status !== 'exempt').reduce((sum) => sum + duesForPeriod(period), 0),
     };
   }
 
@@ -1014,7 +1167,7 @@ export function createStore(options = {}) {
         if (a.period.slice(0, 4) !== String(y)) return;
         rows.push({
           kind: 'regular', period: a.period, date: p.paidAt, amount: won(a.amount), paymentId: p.id,
-          label: `${monthLabel(a.period)} 정기 회비${won(a.amount) < regularDues() ? ' (부분)' : ''}`,
+          label: `${monthLabel(a.period)} 정기 회비${won(a.amount) < duesForPeriod(a.period) ? ' (부분)' : ''}`,
         });
       });
     });
@@ -1027,6 +1180,27 @@ export function createStore(options = {}) {
       });
     });
     return rows.sort((a, b) => (b.date + b.label).localeCompare(a.date + a.label));
+  }
+
+  /** 멤버별 납부 요약(회원명단 상세): 정기/비정기 총액과 입금 로그 전체 */
+  function memberPaymentSummary(memberId) {
+    const pays = state.payments.filter((p) => p.memberId === memberId).slice()
+      .sort((a, b) => (String(b.paidAt) + b.id).localeCompare(String(a.paidAt) + a.id));
+    let regular = 0;
+    let irregular = 0;
+    pays.forEach((p) => { if (p.kind === 'regular') regular += won(p.amount); else irregular += won(p.amount); });
+    return {
+      total: regular + irregular, regular, irregular, count: pays.length,
+      logs: pays.map((p) => {
+        const ev = p.kind === 'special' ? eventById(p.eventId) : null;
+        return {
+          id: p.id, date: p.paidAt, amount: won(p.amount), kind: p.kind,
+          kindLabel: p.kind === 'regular' ? '정기' : (p.kind === 'special' ? '특별회비' : '비정기'),
+          memo: p.memo && p.memo !== '엑셀 이관' ? p.memo : '',
+          eventName: ev ? (ev.name || '') : '',
+        };
+      }),
+    };
   }
 
   /** 선택한 귀속 월의 정기회비 배분 + 같은 달 특별모임 납부 합계 (헤더 금액) */
@@ -1163,8 +1337,9 @@ export function createStore(options = {}) {
     get session() { return session; },
     get lastError() { return lastError; },
     setRole, currentMember, isTreasurer, canAccess, assertTreasurer,
-    regularDues, year,
+    regularDues, duesForPeriod, duesRules, duesChangeLog, changeDues, year,
     members, memberById, membersForPeriod, isSystemMember, isRegularTarget, isExemptForPeriod, addMember, updateMember, leaveMember, approveMember,
+    exemptionOf, exemptionLabel, exemptionCell, parseExemptionCell, setMemberExemption, memberPaymentSummary,
     rejectMember, reapplyMember, rejections, duesMonthTotal, memberPaymentsForMonth,
     events, eventById, addEvent, updateEvent, removeEvent,
     payments, addPayment, updatePayment, removePayment, allocatedFor, allocationDates,

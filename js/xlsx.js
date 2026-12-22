@@ -351,6 +351,155 @@ export function buildLedgerWorkbook({ members, payments, expenses, meta, compute
   ]);
 }
 
+/**
+ * 원본 2시트 양식 그대로의 장부 백업(v0.4.8~).
+ * 원본 파일(`2026 청바지밴드 회비내역02.xlsx`)의 시트 이름·열 위치·수식 구조를 따른다.
+ *   회비입금내역(전체): B1 총 누계 액 / B3 날짜·C~ 멤버·마지막 열 총금액 / B4 개별 총 누계 / 5행부터 날짜별 기록
+ *   사용내역: B2 연도·C~N 1~12월 / 3행 당월 적립·4행 당월 사용·5행 누적 잔액 /
+ *            7행 상세 헤더(B 날짜·C 내역·F 단가·H 수량·J 최종금액·L 집행처) / 8행부터 상세·건별 소계(L열 SUM)
+ * 추가 시트(회비배분·멤버·백업정보) 없이 원본과 같은 2개 시트만 만든다.
+ */
+export function buildOriginalWorkbook({ members, payments, expenses, meta, computed, events = [], settings = {} }) {
+  const year = (meta && meta.year) || new Date().getFullYear();
+  const bookMembers = (members || [])
+    .filter((m) => (m.status === 'active' || m.status === 'left') && m.status !== 'system' && m.id !== 'M00' && m.name !== '기타수입')
+    .sort((a, b) => String(a.id).localeCompare(String(b.id)));
+  const set = (rows, r, c, cell) => { (rows[r] = rows[r] || {})[c] = cell; };
+
+  /* ---- 시트 1: 회비입금내역(전체) — 입금일 기준 현금 ---- */
+  const s1 = {};
+  const firstMemberCol = 3; /* C */
+  const lastMemberCol = firstMemberCol + bookMembers.length - 1;
+  const totalCol = lastMemberCol + 1;
+  const colOf = (i) => firstMemberCol + i;
+  set(s1, 1, 2, { v: '총 누계 액', s: S.BOLD });
+  set(s1, 1, totalCol, { f: `SUM(${colName(firstMemberCol)}5:${colName(lastMemberCol)}3001)`, s: S.HEAD_MONEY });
+  set(s1, 3, 2, { v: '날짜', s: S.HEAD });
+  bookMembers.forEach((m, i) => set(s1, 3, colOf(i), { v: String(m.name || ''), s: S.HEAD }));
+  set(s1, 3, totalCol, { v: '총금액', s: S.HEAD });
+  set(s1, 4, 2, { v: '개별 총 누계', s: S.BOLD });
+  bookMembers.forEach((m, i) => {
+    const c = colName(colOf(i));
+    set(s1, 4, colOf(i), { f: `SUM(${c}5:${c}3000)`, s: S.MONEY_BOLD });
+  });
+  set(s1, 4, totalCol, { f: `SUM(${colName(firstMemberCol)}4:${colName(lastMemberCol)}4)`, s: S.MONEY_BOLD });
+
+  const byDate = new Map();
+  (payments || []).filter((p) => p && p.paidAt).forEach((p) => {
+    const key = String(p.paidAt).slice(0, 10);
+    if (!byDate.has(key)) byDate.set(key, []);
+    byDate.get(key).push(p);
+  });
+  Array.from(byDate.keys()).sort().forEach((dateStr, idx) => {
+    const r = 5 + idx;
+    set(s1, r, 2, { v: dateSerial(dateStr), s: S.DATE });
+    const list = byDate.get(dateStr);
+    bookMembers.forEach((m, i) => {
+      const sum = list.filter((p) => p.memberId === m.id).reduce((s, p) => s + Math.round(Number(p.amount) || 0), 0);
+      if (sum) set(s1, r, colOf(i), { v: sum, s: S.MONEY });
+    });
+    set(s1, r, totalCol, { f: `SUM(${colName(firstMemberCol)}${r}:${colName(lastMemberCol)}${r})`, s: S.MONEY });
+  });
+
+  /* ---- 시트 2: 사용내역 ---- */
+  const s2 = {};
+  set(s2, 2, 2, { v: year, s: S.BOLD });
+  for (let m = 1; m <= 12; m++) set(s2, 2, 2 + m, { v: `${m}월`, s: S.HEAD });
+  set(s2, 3, 2, { v: '당월 적립', s: S.BOLD });
+  set(s2, 4, 2, { v: '당월 사용', s: S.BOLD });
+  set(s2, 5, 2, { v: '누적 잔액', s: S.BOLD });
+  const months = (computed && computed.months) || [];
+  for (let m = 1; m <= 12; m++) {
+    const col = 2 + m;
+    const info = months[m - 1] || { income: 0, expense: 0, balance: 0 };
+    set(s2, 3, col, { v: Math.round(info.income || 0), s: S.MONEY });
+    set(s2, 4, col, { v: Math.round(info.expense || 0), s: S.MONEY });
+    set(s2, 5, col, { v: Math.round(info.balance || 0), s: S.MONEY_BOLD });
+  }
+  set(s2, 7, 2, { v: '날짜', s: S.HEAD });
+  set(s2, 7, 3, { v: '내역', s: S.HEAD });
+  set(s2, 7, 6, { v: '단가', s: S.HEAD });
+  set(s2, 7, 8, { v: '수량', s: S.HEAD });
+  set(s2, 7, 10, { v: '최종금액', s: S.HEAD });
+  set(s2, 7, 12, { v: '집행처', s: S.HEAD });
+
+  const sortedExpenses = (expenses || []).slice().sort((a, b) => (String(a.date) + String(a.id || '')).localeCompare(String(b.date) + String(b.id || '')));
+  let r = 8;
+  sortedExpenses.forEach((e) => {
+    const start = r;
+    const vendor = String(e.vendor || '');
+    const menus = e.menus || [];
+    const itemModel = menus.some((m) => m && Object.prototype.hasOwnProperty.call(m, 'discount'));
+    const rows = [];
+    menus.forEach((menu) => {
+      rows.push({ name: menu.name, unitPrice: Math.round(Number(menu.unitPrice) || 0), qty: Number(menu.qty) || 0 });
+      (menu.options || []).forEach((o) => rows.push({ name: 'ㄴ ' + o.name, unitPrice: Math.round(Number(o.unitPrice) || 0), qty: Number(o.qty) || 0 }));
+      const md = itemModel ? Math.round(Number(menu.discount) || 0) : 0;
+      if (md > 0) rows.push({ name: 'ㄴ ' + menu.name + ' 할인', unitPrice: -md, qty: 1 });
+    });
+    if (!menus.length && Number(e.totalOnly != null ? e.totalOnly : e.total) > 0) {
+      rows.push({ name: String(e.memo || vendor || '지출'), unitPrice: Math.round(Number(e.totalOnly != null ? e.totalOnly : e.total)), qty: 1 });
+    }
+    const legacy = !itemModel ? Math.round(Number(e.discount) || 0) : 0;
+    if (legacy > 0) rows.push({ name: 'ㄴ 할인', unitPrice: -legacy, qty: 1 });
+    if (Number(e.deliveryFee) > 0) rows.push({ name: 'ㄴ 배달비', unitPrice: Math.round(Number(e.deliveryFee)), qty: 1 });
+    rows.forEach((row, i) => {
+      if (i === 0) set(s2, r, 2, { v: dateSerial(e.date), s: S.DATE });
+      set(s2, r, 3, { v: row.name, s: S.BOX });
+      set(s2, r, 6, { v: row.unitPrice, s: S.MONEY });
+      set(s2, r, 8, { v: row.qty, s: S.MONEY });
+      set(s2, r, 10, { f: `F${r}*H${r}`, s: S.MONEY });
+      set(s2, r, 12, { v: vendor, s: S.BOX });
+      r++;
+    });
+    if (r > start) {
+      /* 원본 양식처럼 건별 소계는 집행처 열(L)의 SUM 수식으로 둔다. */
+      set(s2, r, 12, { f: `SUM(J${start}:J${r - 1})`, s: S.MONEY_BOLD });
+      r++;
+    }
+  });
+
+  const sheetFiles = [
+    { name: 'xl/worksheets/sheet1.xml', data: sheetXml(s1, { cols: [12, 11, ...bookMembers.map(() => 12), 12] }) },
+    { name: 'xl/worksheets/sheet2.xml', data: sheetXml(s2, { cols: [12, 3, 11, 26, 9, 6, 11, 7, 7, 7, 12, 3, 18] }) },
+  ];
+  const workbook = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+<sheets>
+<sheet name="회비입금내역(전체)" sheetId="1" r:id="rId1"/>
+<sheet name="사용내역" sheetId="2" r:id="rId2"/>
+</sheets>
+<calcPr calcId="171027" fullCalcOnLoad="1"/>
+</workbook>`;
+  const workbookRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
+<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+</Relationships>`;
+  const rootRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>`;
+  const contentTypes = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+<Default Extension="xml" ContentType="application/xml"/>
+<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+<Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+</Types>`;
+  return zipStore([
+    { name: '[Content_Types].xml', data: contentTypes },
+    { name: '_rels/.rels', data: rootRels },
+    { name: 'xl/workbook.xml', data: workbook },
+    { name: 'xl/_rels/workbook.xml.rels', data: workbookRels },
+    { name: 'xl/styles.xml', data: STYLES },
+    ...sheetFiles,
+  ]);
+}
+
 /** JSON 백업 (인수인계·복원용) */
 export function buildJsonBackup(state, computed) {
   return JSON.stringify({

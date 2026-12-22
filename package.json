@@ -1,11 +1,12 @@
 {
   "name": "bluepocket",
-  "version": "0.4.7",
+  "version": "0.4.8",
   "private": true,
   "type": "module",
   "description": "블루포켓 — 청바지밴드 회비 장부 (총무 1인 전용 · 시트 동기화 · 8719 알림 · 영수증 OCR)",
   "scripts": {
     "test": "python3 tools/run-treasurer-selftest.py",
-    "test:ui": "python3 tools/test-v047-ui.py"
+    "test:ui": "python3 tools/test-v047-ui.py",
+    "test:ui:048": "python3 tools/test-v048-ui.py"
   }
 }

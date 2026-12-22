@@ -1,9 +1,10 @@
 import { parseBankAlert, matchMember, alertHash } from '../js/bank-alert.js';
 import { parseReceiptJson, extractReceiptWithGemini } from '../js/receipt-ocr.js';
 import { createStore, emptyState, clone, expenseCategoryLabel, hasItemDiscountModel, menuSubtotal, menuDiscount } from '../js/store.js';
-import { mapServerState } from '../js/sync.js';
+import { mapServerState, normalizeServerPayment } from '../js/sync.js';
 import { backupJsonText, parseBackupJson, buildCsvZip } from '../js/treasurer-backup.js';
 import { unzipStored } from '../js/zip.js';
+import { buildOriginalWorkbook } from '../js/xlsx.js';
 
 const results = [];
 function ok(name, cond, detail = '') { results.push({ name, ok: !!cond, detail: String(detail) }); }
@@ -317,6 +318,104 @@ ok('OCR: 품목별 할인 해석', ocrPerItem.items[0].discount === 2000 && ocrP
 /* 10-1. 총무앱 serializeExpense 호환(모듈 로드 없이 같은 규칙 확인) */
 ok('호환: 예전 샘플 데이터 변화 없음', sampleOld.expenses.every((e) => !hasItemDiscountModel(e) || Array.isArray(e.menus)));
 
+
+/* 11. v0.4.8 정기회비 규칙·기간 면제·회원 요약·동기화·원본 XLSX */
+const s8 = newStore();
+ok('회비규칙: 기본 규칙 2026-10 20,000', s8.duesForPeriod('2026-10') === 20000 && s8.duesForPeriod('2026-12') === 20000, s8.duesForPeriod('2026-12'));
+ok('회비규칙: 기본 규칙 2027-01 40,000', s8.duesForPeriod('2027-01') === 40000 && s8.duesForPeriod('2027-06') === 40000, s8.duesForPeriod('2027-01'));
+ok('회비규칙: 규칙 이전 달은 첫 규칙 금액', s8.duesForPeriod('2026-01') === 20000, s8.duesForPeriod('2026-01'));
+const ch1 = s8.changeDues({ amount: 30000, from: '2027-04' });
+ok('회비변경: 적용 시작월부터 새 금액', s8.duesForPeriod('2027-03') === 40000 && s8.duesForPeriod('2027-04') === 30000, s8.duesForPeriod('2027-04'));
+ok('회비변경: 과거 월 계산 유지', s8.duesForPeriod('2026-11') === 20000 && s8.duesForPeriod('2027-01') === 40000);
+const log8 = s8.duesChangeLog();
+ok('회비변경: 로그에 전후 금액·적용월', log8.length === 1 && log8[0].prevAmount === 40000 && log8[0].newAmount === 30000 && log8[0].from === '2027-04' && !!log8[0].at, log8[0]);
+let duesErr = '';
+try { s8.changeDues({ amount: 50000, from: '2027-02' }); } catch (e) { duesErr = e.message; }
+ok('회비변경: 이미 예정된 변경보다 앞 달은 거부', /2027-04/.test(duesErr), duesErr);
+const ch2 = s8.changeDues({ amount: 45000, from: '2027-04' });
+ok('회비변경: 같은 달 금액 수정', s8.duesForPeriod('2027-04') === 45000 && s8.duesChangeLog().length === 2, s8.duesChangeLog().length);
+let duesErr2 = '';
+try { s8.changeDues({ amount: 1, from: '2027' }); } catch (e) { duesErr2 = e.message; }
+ok('회비변경: 시작월 형식 검증', /적용 시작월/.test(duesErr2), duesErr2);
+
+const sEx = newStore();
+const exM = sEx.addMember({ name: '면제테스트', joined: '2026-10-01' });
+ok('회원추가: 가입일·기본 역할 멤버', exM.joined === '2026-10-01' && exM.role === '멤버' && exM.exemptRegular === false, exM);
+let badJoined = '';
+try { sEx.addMember({ name: 'x', joined: '2026/10' }); } catch (e) { badJoined = e.message; }
+ok('회원추가: 가입일 형식 검증', /YYYY-MM-DD/.test(badJoined), badJoined);
+sEx.setMemberExemption(exM.id, { type: 'from', from: '2026-12' });
+ok('면제: 시작월부터 계속 면제', sEx.isExemptForPeriod(exM, '2026-11') === false && sEx.isExemptForPeriod(exM, '2026-12') === true && sEx.isExemptForPeriod(exM, '2027-05') === true);
+ok('면제: from 형태 라벨·시트 문자열', sEx.exemptionLabel(exM) === '2026-12~ 면제' && sEx.exemptionCell(exM) === '면제:2026-12', sEx.exemptionCell(exM));
+sEx.setMemberExemption(exM.id, { type: 'range', from: '2026-12', to: '2027-02' });
+ok('면제: 기간(시작~종료)만 면제', sEx.isExemptForPeriod(exM, '2026-11') === false && sEx.isExemptForPeriod(exM, '2026-12') === true
+  && sEx.isExemptForPeriod(exM, '2027-02') === true && sEx.isExemptForPeriod(exM, '2027-03') === false);
+ok('면제: range 시트 문자열', sEx.exemptionCell(exM) === '면제:2026-12~2027-02' && sEx.exemptionLabel(exM) === '2026-12~2027-02 면제', sEx.exemptionCell(exM));
+let rangeErr = '';
+try { sEx.setMemberExemption(exM.id, { type: 'range', from: '2027-02', to: '2026-12' }); } catch (e) { rangeErr = e.message; }
+ok('면제: 종료월이 시작월보다 앞으면 거부', /앞설 수 없습니다/.test(rangeErr), rangeErr);
+sEx.addPayment({ memberId: exM.id, kind: 'regular', paidAt: '2026-11-02', amount: 20000, allocations: [{ period: '2026-11', amount: 20000 }] });
+sEx.setMemberExemption(exM.id, { type: 'range', from: '2026-12', to: '2027-02' });
+const dNov = sEx.duesForMember('2026-11', exM.id);
+const dDec = sEx.duesForMember('2026-12', exM.id);
+const dMar = sEx.duesForMember('2027-03', exM.id);
+ok('면제: 과거 납부 기록은 유지(11월 완납)', dNov.status === 'full' && dNov.allocated === 20000, dNov.status);
+ok('면제: 지정 기간은 면제 처리', dDec.status === 'exempt' && dMar.status === 'unpaid' && dMar.dues === 40000, `${dDec.status}/${dMar.status}/${dMar.dues}`);
+ok('면제: 기간 끝난 뒤 2027-03 적용 회비 40,000', dMar.eligible === true && dMar.dues === 40000);
+sEx.setMemberExemption(exM.id, { type: 'always' });
+sEx.setMemberExemption(exM.id, { type: 'none' });
+ok('면제: 해제하면 다시 대상', sEx.isExemptForPeriod(exM, '2026-12') === false && sEx.exemptionCell(exM) === '');
+const cells = [['면제', { exemptRegular: true, exemptFrom: null, exemptTo: null }], ['면제:2026-12', { exemptRegular: false, exemptFrom: '2026-12', exemptTo: null }], ['면제:2026-12~2027-02', { exemptRegular: false, exemptFrom: '2026-12', exemptTo: '2027-02' }], ['', { exemptRegular: false, exemptFrom: null, exemptTo: null }]];
+ok('면제: 시트 문자열 해석 왕복', cells.every(([c, want]) => eq(sEx.parseExemptionCell(c), want)), cells.map(([c]) => JSON.stringify(sEx.parseExemptionCell(c))).join(' '));
+
+/* 멤버별 납부 요약(정기/비정기·로그) */
+const sSum = newStore();
+sSum.addPayment({ memberId: 'M01', kind: 'regular', paidAt: '2026-11-02', amount: 60000, allocations: [{ period: '2026-10', amount: 20000 }, { period: '2026-11', amount: 20000 }, { period: '2026-12', amount: 20000 }] });
+sSum.addPayment({ memberId: 'M01', kind: 'other', paidAt: '2026-08-24', amount: 50000, allocations: [], memo: '8월 모임' });
+const ev8 = sSum.addEvent({ name: '송년회', date: '2026-12-20', amount: 25000, attendees: ['M01', 'M02'], memo: '' });
+sSum.addPayment({ memberId: 'M01', kind: 'special', eventId: ev8.id, paidAt: '2026-12-21', amount: 25000, allocations: [] });
+const msum = sSum.memberPaymentSummary('M01');
+ok('멤버요약: 정기/비정기 구분 합계', msum.regular === 60000 && msum.irregular === 75000 && msum.total === 135000, `${msum.regular}/${msum.irregular}/${msum.total}`);
+ok('멤버요약: 입금 로그 최신순·구분·메모', msum.logs.length === 3 && msum.logs[0].kindLabel === '특별회비' && msum.logs[0].eventName === '송년회'
+  && msum.logs.some((x) => x.kindLabel === '비정기' && x.memo === '8월 모임' && x.amount === 50000), msum.logs.map((x) => x.kindLabel));
+let evDel = '';
+try { sSum.removeEvent(ev8.id); } catch (e) { evDel = e.message; }
+ok('특별행사: 납부 기록 있는 행사 삭제 거부', /납부 기록/.test(evDel), evDel);
+let evAtt = '';
+try { sSum.updateEvent(ev8.id, { name: '송년회', date: '2026-12-20', amount: 25000, attendees: ['M02'], memo: '' }); } catch (e) { evAtt = e.message; }
+ok('특별행사: 납부한 참석자 제외 거부', /제외할 수 없습니다/.test(evAtt), evAtt);
+
+/* 구버전 백엔드 응답 정규화·병합 */
+const legacyPay = normalizeServerPayment({ id: 'P1', memberId: 'M01', kind: 'regular', paidAt: '2026-08-24', amount: 50000, allocations: [], memo: '' });
+ok('동기화: 구버전이 비정기를 정기로 내려도 비정기로 정규화', legacyPay.kind === 'other', legacyPay.kind);
+const realReg = normalizeServerPayment({ id: 'P2', memberId: 'M01', kind: 'regular', paidAt: '2026-11-02', amount: 60000, allocations: [{ period: '2026-10', amount: 20000 }], memo: '' });
+ok('동기화: 배분 있는 정기 입금은 그대로', realReg.kind === 'regular');
+const localEx = [{ id: 'M07', name: '테스트총무', status: 'active', joined: '2026-10-01', exemptRegular: false, exemptFrom: '2026-12', exemptTo: null, treasurer: true }];
+const legacyMembers = [{ id: 'M07', name: '테스트총무', status: 'active', joined: '2026-10-01', exemptRegular: false, treasurer: true }];
+const mergedLegacyMembers = mapServerState({ members: legacyMembers, payments: [], expenses: [], settings: { regularDues: 20000 } }, { members: localEx, settings: { duesHistory: [{ from: '2026-10', amount: 20000 }, { from: '2027-01', amount: 40000 }], duesChangeLog: [{ at: '2026-12-22T00:00:00Z', from: '2027-01', prevAmount: 20000, newAmount: 40000 }] } });
+ok('동기화: 구버전 응답에서 기기의 면제 기간 보존', mergedLegacyMembers.members[0].exemptFrom === '2026-12' && mergedLegacyMembers.members[0].exemptTo === null, mergedLegacyMembers.members[0]);
+ok('동기화: 구버전 응답에서 회비 규칙·로그 보존', mergedLegacyMembers.settings.duesHistory.length === 2 && mergedLegacyMembers.settings.duesChangeLog.length === 1, mergedLegacyMembers.settings);
+const newMembers = [{ id: 'M07', name: '테스트총무', status: 'active', joined: '2026-10-01', exemptRegular: false, exemptFrom: null, exemptTo: null, treasurer: true }];
+const mergedNewMembers = mapServerState({ members: newMembers, payments: [], expenses: [], settings: {} }, { members: localEx, settings: {} });
+ok('동기화: 새 백엔드가 면제 해제를 내려주면 서버 값이 기준', mergedNewMembers.members[0].exemptFrom === null, mergedNewMembers.members[0]);
+
+/* 원본 2시트 XLSX 양식 */
+const wbStore = newStore();
+wbStore.addPayment({ memberId: 'M01', kind: 'regular', paidAt: '2026-10-06', amount: 20000, allocations: [{ period: '2026-10', amount: 20000 }] });
+wbStore.addPayment({ memberId: 'M02', kind: 'regular', paidAt: '2026-10-06', amount: 60000, allocations: [{ period: '2026-10', amount: 20000 }, { period: '2026-11', amount: 20000 }, { period: '2026-12', amount: 20000 }] });
+wbStore.addExpense({ date: '2026-10-18', vendor: '테스트가게', memo: '', category: 'general', menus: [{ name: '품목가', qty: 1, unitPrice: 22000, discount: 2000, options: [{ name: '옵션가', qty: 2, unitPrice: 1000 }] }], deliveryFee: 3000 });
+const wbBytes = buildOriginalWorkbook({ members: wbStore.members(), payments: wbStore.payments(), expenses: wbStore.expenses(), meta: wbStore.state.meta, computed: wbStore.compute(), events: wbStore.events(), settings: wbStore.state.settings });
+const wbBook = unzipStored(wbBytes);
+ok('XLSX 원본양식: ZIP 시그니처·시트 2개만', wbBytes[0] === 0x50 && wbBytes[1] === 0x4b && !!wbBook.byName['xl/worksheets/sheet1.xml'] && !!wbBook.byName['xl/worksheets/sheet2.xml'] && !wbBook.byName['xl/worksheets/sheet3.xml'], Object.keys(wbBook.byName));
+const wbXml = new TextDecoder().decode(wbBook.byName['xl/workbook.xml']);
+ok('XLSX 원본양식: 시트 이름', wbXml.includes('회비입금내역(전체)') && wbXml.includes('사용내역'));
+const sh1 = new TextDecoder().decode(wbBook.byName['xl/worksheets/sheet1.xml']);
+ok('XLSX 원본양식: 시트1 B1 총 누계 액·B3 날짜·C3 멤버', sh1.includes('r="B1"') && sh1.includes('총 누계 액') && /<c r="B3"[^>]*>/.test(sh1) && />김테스트</.test(sh1) && !/<c r="A/.test(sh1), sh1.slice(0, 400));
+ok('XLSX 원본양식: 시트1 총금액 열 F(멤버 3명) SUM 수식', sh1.includes('r="F1"') && sh1.includes('SUM(C5:E3001)') && sh1.includes('SUM(C5:E5)'), (sh1.match(/<f>[^<]*<\/f>/g) || []).slice(0, 6));
+const sh2 = new TextDecoder().decode(wbBook.byName['xl/worksheets/sheet2.xml']);
+ok('XLSX 원본양식: 시트2 B7/C7/F7/H7/J7/L7 헤더', sh2.includes('단가') && sh2.includes('수량') && sh2.includes('최종금액') && sh2.includes('집행처') && sh2.includes('r="B7"') && sh2.includes('r="L7"'));
+ok('XLSX 원본양식: 시트2 옵션 ㄴ·할인 음수·배달비·소계 SUM(L열)', sh2.includes('ㄴ 옵션가') && sh2.includes('ㄴ 품목가 할인') && sh2.includes('ㄴ 배달비') && (-2000 < 0)
+  && /r="L\d+"[^>]*><f>SUM\(J8:J11\)<\/f>/.test(sh2), (sh2.match(/<f>[^<]*<\/f>/g) || []).slice(-3));
 
 (async () => {
   await testFetch();
