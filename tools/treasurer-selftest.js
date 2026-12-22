@@ -1,6 +1,7 @@
 import { parseBankAlert, matchMember, alertHash } from '../js/bank-alert.js';
 import { parseReceiptJson, extractReceiptWithGemini } from '../js/receipt-ocr.js';
-import { createStore, emptyState, clone } from '../js/store.js';
+import { createStore, emptyState, clone, expenseCategoryLabel } from '../js/store.js';
+import { mapServerState } from '../js/sync.js';
 import { backupJsonText, parseBackupJson, buildCsvZip } from '../js/treasurer-backup.js';
 import { unzipStored } from '../js/zip.js';
 
@@ -162,6 +163,66 @@ const sample = createStore({ storage: memStorage(), seed: emptyState });
 ok('호환: 샘플 스토어 총무 세션', sample.isTreasurer() === true, sample.session);
 ok('호환: 샘플 입금·지출 계산', sample.compute().incomeTotal > 0 && sample.expenses().length > 0);
 ok('호환: 샘플 bankAlerts 초기화', Array.isArray(sample.state.bankAlerts) && sample.state.bankAlerts.length === 0);
+
+/* 9. v0.4.6 지출 구분·품목/옵션·할인·기존 기록 호환 */
+const se = newStore();
+const order1 = se.addExpense({
+  date: '2026-12-21', vendor: '테스트가게', memo: '', category: 'general',
+  menus: [
+    { name: '품목A', qty: 2, unitPrice: 10000, options: [{ name: '옵션A1', qty: 1, unitPrice: 1000 }, { name: '옵션A2', qty: 3, unitPrice: 500 }] },
+    { name: '품목B', qty: 1, unitPrice: 7000, options: [{ name: '옵션B1', qty: 2, unitPrice: 2000 }] },
+  ],
+  deliveryFee: 3000, discount: 1500, discountApplied: true,
+});
+ok('지출: 구분 저장·표시', order1.category === 'general' && expenseCategoryLabel(order1.category) === '일반지출', order1.category);
+ok('지출: 품목/옵션/배송/할인 총액', se.expenseTotal(order1) === 20000 + 1000 + 1500 + 7000 + 4000 + 3000 - 1500, se.expenseTotal(order1));
+ok('지출: 옵션은 부모 품목 아래 소유', order1.menus[0].options.length === 2 && order1.menus[1].options[0].name === '옵션B1');
+const order2 = se.addExpense({
+  date: '2026-12-21', vendor: '테스트가게', memo: '별도 주문', category: 'irregular',
+  menus: [{ name: '품목C', qty: 1, unitPrice: 5000, options: [] }],
+  deliveryFee: 0, discount: 0, discountApplied: false,
+});
+ok('지출: 같은 날짜·같은 가게 별도 주문은 별도 기록', order2.id !== order1.id && se.expenses().length === 2);
+const noDiscount = se.updateExpense(order1.id, {
+  date: order1.date, vendor: order1.vendor, memo: order1.memo, category: 'regular',
+  menus: order1.menus, deliveryFee: order1.deliveryFee, discount: 1500, discountApplied: false,
+});
+ok('지출: 할인 체크 해제 시 차감 없음', noDiscount.discount === 0 && se.expenseTotal(noDiscount) === 36500, se.expenseTotal(noDiscount));
+ok('지출: 구분 수정 저장', noDiscount.category === 'regular' && expenseCategoryLabel(noDiscount.category) === '정기');
+const legacy = se.addExpense({ date: '2026-11-01', vendor: '옛가게', memo: '엑셀 이관', menus: [], totalOnly: 42000 });
+ok('지출: 품목 없는 기존 총액 보존·미분류 유지', legacy.category === '' && legacy.menus.length === 0 && se.expenseTotal(legacy) === 42000, legacy);
+const legacyEdited = se.updateExpense(legacy.id, { date: legacy.date, vendor: legacy.vendor, memo: legacy.memo, menus: [], totalOnly: 42000, category: 'general' });
+ok('지출: 총액 전용 수정해도 총액 유지', se.expenseTotal(legacyEdited) === 42000 && legacyEdited.category === 'general');
+let catErr = '';
+try { se.addExpense({ date: '2026-12-21', vendor: 'x', category: '기타수입', menus: [{ name: 'a', qty: 1, unitPrice: 1, options: [] }] }); }
+catch (e) { catErr = e.message; }
+ok('지출: 수입 구분은 지출 구분으로 저장되지 않음', se.expenses().every((e) => e.category !== '기타수입'), catErr);
+
+const ocrItems = parseReceiptJson(JSON.stringify({
+  vendor: '영수증가게', date: '2026-12-21', total: 18500, deliveryFee: 3000, discount: 500,
+  items: [
+    { name: '치킨', unitPrice: 10000, qty: 1, options: [{ name: '소스', unitPrice: 1000, qty: 2 }] },
+    { name: '음료', price: 2000, qty: 2, options: [] },
+  ],
+}));
+ok('OCR: 품목·옵션·배송·할인 해석', ocrItems.items.length === 2 && ocrItems.items[0].options[0].qty === 2
+  && ocrItems.deliveryFee === 3000 && ocrItems.discount === 500, ocrItems);
+
+const merged = mapServerState({
+  members: [], payments: [], events: [], notices: [], rejections: [], handovers: [], bankAlerts: [],
+  expenses: [
+    { id: order2.id, date: '2026-12-21', vendor: '테스트가게', memo: '별도 주문', menus: order2.menus, deliveryFee: 0, discount: 0, total: 5000 },
+    { id: legacy.id, date: '2026-11-01', vendor: '옛가게', memo: '엑셀 이관', menus: [{ name: '옛가게', qty: 1, unitPrice: 42000, options: [] }], deliveryFee: 0, discount: 0, total: 42000 },
+    { id: 'E-server-only', date: '2026-10-01', vendor: '서버가게', memo: '', menus: [], deliveryFee: 0, discount: 0, total: 9000 },
+  ],
+}, se.state);
+const mergedOrder2 = merged.expenses.find((e) => e.id === order2.id);
+const mergedLegacy = merged.expenses.find((e) => e.id === legacy.id);
+const mergedServerOnly = merged.expenses.find((e) => e.id === 'E-server-only');
+ok('동기화: 서버가 구분을 안 내려줘도 기기 구분 보존', mergedOrder2.category === 'irregular', mergedOrder2.category);
+ok('동기화: 품목 없는 총액 기록 형태 보존', mergedLegacy.menus.length === 0 && mergedLegacy.totalOnly === 42000, mergedLegacy);
+ok('동기화: 서버 총액만 있는 기록도 총액 보존', mergedServerOnly.totalOnly === 9000, mergedServerOnly);
+
 
 (async () => {
   await testFetch();

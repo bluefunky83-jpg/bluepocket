@@ -519,6 +519,8 @@ a.tree-item:active { background: var(--surface-2); }
 /* 월별 수입·지출 표 */
 .mflow-head, .mflow-row { display: grid; grid-template-columns: 32px minmax(0,1fr) minmax(0,1fr) minmax(0,1.2fr); gap: 5px; align-items: center; }
 .mflow-head { color: var(--muted-2); font-size: 10px; padding-bottom: 6px; border-bottom: 1px solid var(--border); }
+.mflow-head span:nth-child(n+2) { text-align: right; }
+button.stat { font: inherit; color: inherit; text-align: left; cursor: pointer; width: 100%; }
 .mflow-row { padding: 7px 0; border-bottom: 1px solid var(--border); font-size: 11px; }
 .mflow-row:last-child { border-bottom: 0; }
 .mflow-m { color: var(--muted); font-weight: 650; }
@@ -782,4 +784,59 @@ body.has-action-bar { padding-bottom: calc(var(--tabbar-h) + var(--safe-b) + 80p
 code {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 10.5px; background: var(--surface-3); border-radius: 5px; padding: 1px 4px;
+}
+.dues-member-btn { width: 100%; background: none; border-left: 0; border-right: 0; border-top: 0; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+
+/* ---------- v0.4.6 지출 모달·구분·품목 편집 ---------- */
+.sheet.sheet-modal {
+  left: 12px; right: 12px; bottom: auto; top: 50%;
+  transform: translateY(-50%);
+  max-width: 536px; margin: 0 auto;
+  border-bottom: 1px solid var(--border);
+  border-radius: 20px;
+  max-height: calc(100dvh - 24px);
+  padding-bottom: 0;
+  animation: modalIn .2s ease;
+}
+@keyframes modalIn { from { transform: translateY(calc(-50% + 10px)); opacity: .6; } to { transform: translateY(-50%); opacity: 1; } }
+.sheet-modal .sheet-grip { display: none; }
+.sheet-modal .sheet-head { padding-top: 12px; }
+.sheet-modal .sheet-body { padding-bottom: 12px; }
+
+.cat-row { display: flex; gap: 6px; }
+.cat-chip {
+  flex: 1; min-width: 0; padding: 9px 4px; border-radius: 11px;
+  border: 1px solid var(--border); background: var(--surface-2);
+  color: var(--text-2); font-size: 12.5px; font-weight: 750; cursor: pointer;
+  white-space: nowrap;
+}
+.cat-chip.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+.badge-cat-regular { color: var(--accent-2); background: var(--accent-soft); border-color: var(--accent-line); }
+.badge-cat-irregular { color: var(--warn); background: var(--warn-soft); border-color: color-mix(in srgb, var(--warn) 24%, transparent); }
+.badge-cat-general { color: var(--muted); }
+
+.date-wrap { position: relative; display: block; }
+.date-wrap > svg {
+  position: absolute; left: 10px; top: 50%; transform: translateY(-50%);
+  width: 16px; height: 16px; color: var(--muted); pointer-events: none;
+}
+.date-wrap input[type="date"] { padding-left: 34px; }
+
+.menu-top, .opt-top { display: flex; align-items: center; gap: 6px; }
+.menu-top input, .opt-top input { flex: 1; min-width: 0; }
+.row-sum { flex: none; min-width: 54px; text-align: right; font-size: 12px; font-weight: 750; }
+.menu-nums { display: flex; align-items: flex-end; gap: 6px; margin-top: 6px; }
+.menu-nums label {
+  flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px;
+  font-size: 10.5px; font-weight: 700; color: var(--muted);
+}
+.menu-nums input { width: 100%; }
+.nums-x { color: var(--muted-2); font-size: 12px; padding-bottom: 9px; }
+.opt-row { display: block; margin-left: 14px; margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--border); }
+.opt-row input { padding: 6px 8px; font-size: 11.5px; border-radius: 8px; background: var(--surface); }
+.opt-row .row-sum { font-size: 11px; color: var(--muted); }
+.opt-row .menu-nums label { font-size: 10px; }
+.exp-save-row {
+  position: sticky; bottom: -12px; z-index: 2;
+  background: var(--surface); padding: 10px 0 2px; margin-top: 4px;
 }

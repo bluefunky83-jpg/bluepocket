@@ -1,5 +1,5 @@
 /**
- * 블루포켓 v0.4.1 — 총무 1인 전용 화면.
+ * 블루포켓 v0.4.6 — 총무 1인 전용 화면.
  *
  * - 로그인 없이 바로 총무 대시보드로 들어간다(설정에서 기존 로그인·전체 메뉴 모드로 전환 가능).
  * - 악보함·멤버 승인·공지/알림 탭은 기본 숨김. 하단 메뉴는 홈·회비·지출·설정 4개.
@@ -10,17 +10,18 @@
 
 import {
   createStore, fmtWon, fmtDate, won, kstPeriod, kstDateStr, monthLabel,
+  EXPENSE_CATEGORIES, expenseCategoryLabel,
 } from './store.js';
-import { bootConfig, isConnected, setConfig, clearConfig, ApiClient } from './api.js';
+import { bootConfig, isConnected, setConfig, clearConfig, ApiClient, validateAppsScriptUrl } from './api.js';
 import { mapServerState } from './sync.js';
 import { parseBankAlert, matchMember, describeBankAlert } from './bank-alert.js';
 import { extractReceiptWithGemini } from './receipt-ocr.js';
 import { backupJsonText, parseBackupJson, buildCsvZip } from './treasurer-backup.js';
 
 const store = createStore();
-const CONN = bootConfig();
-const CONNECTED = isConnected(CONN);
-const api = CONNECTED ? new ApiClient(CONN, null, {}) : null;
+let CONN = bootConfig();
+let CONNECTED = isConnected(CONN);
+let api = CONNECTED ? new ApiClient(CONN, null, {}) : null;
 const OUTBOX_KEY = 'bluepocket.outbox.v1';
 
 const app = document.getElementById('app');
@@ -96,6 +97,7 @@ const I = {
   bell: '<path d="M6.5 9.5a5.5 5.5 0 0 1 11 0c0 5 2 6 2 6H4.5s2-1 2-6Z"/><path d="M10 19a2 2 0 0 0 4 0"/>',
   empty: '<path d="M4 7h16v13H4V7Z"/><path d="M4 7l3-3h10l3 3"/><path d="M9 13h6"/>',
   zoomIn: '<circle cx="11" cy="11" r="6.5"/><path d="M16 16l4 4"/><path d="M11 8.5v5M8.5 11h5"/>',
+  calendar: '<rect x="3.5" y="5" width="17" height="15.5" rx="2.5"/><path d="M3.5 9.5h17M8 3v4M16 3v4"/>',
 };
 
 function toast(msg, bad = false) {
@@ -130,15 +132,36 @@ function stampNow() {
 }
 
 function serializeExpense(e) {
+  const menus = (e.menus || []).map((m) => ({
+    name: m.name, qty: m.qty, unitPrice: m.unitPrice,
+    options: (m.options || []).map((o) => ({ name: o.name, qty: o.qty, unitPrice: o.unitPrice })),
+  }));
+  const totalOnly = menus.length ? 0 : won(e.totalOnly != null ? e.totalOnly : e.total);
   return {
     id: e.id, date: e.date, vendor: e.vendor, memo: e.memo,
-    menus: (e.menus || []).map((m) => ({
-      name: m.name, qty: m.qty, unitPrice: m.unitPrice,
-      options: (m.options || []).map((o) => ({ name: o.name, qty: o.qty, unitPrice: o.unitPrice })),
-    })),
-    deliveryFee: e.deliveryFee || 0, discount: e.discount || 0,
+    category: e.category || '',
+    /* 품목 없는 총액 기록: 새 백엔드는 totalOnly로 받고, 옛 백엔드 호환용으로만 합계 행을 함께 보낸다.
+       앱 안 기록은 품목 없이 총액만으로 보존된다(동기화 병합). */
+    menus: menus.length ? menus : (totalOnly > 0
+      ? [{ name: e.memo && e.memo !== '엑셀 이관' ? e.memo : (e.vendor || '지출'), qty: 1, unitPrice: totalOnly, options: [] }]
+      : []),
+    totalOnly,
+    total: store.expenseTotal(e),
+    deliveryFee: menus.length ? (e.deliveryFee || 0) : 0,
+    discount: menus.length && e.discountApplied !== false ? (e.discount || 0) : 0,
+    discountApplied: menus.length ? e.discountApplied !== false && !!(e.discountApplied || e.discount) : false,
     source: e.source || 'manual', needsDetails: !!e.needsDetails,
   };
+}
+
+/** 화면에 보이지 않게 할 이관 메모를 제외한 메모 */
+function visibleMemo(memo) {
+  const m = String(memo || '').trim();
+  return m === '엑셀 이관' ? '' : m;
+}
+function expenseCategoryBadge(e) {
+  const label = expenseCategoryLabel(e && e.category);
+  return label ? `<span class="badge badge-cat badge-cat-${esc(e.category)}">${esc(label)}</span>` : '';
 }
 
 function treasurerMember() {
@@ -570,12 +593,13 @@ function renderHome() {
     ...store.payments().map((p) => ({
       kind: 'payment', date: p.paidAt, id: p.id,
       title: (store.memberById(p.memberId) || {}).name || '멤버',
-      sub: p.memo || (p.kind === 'other' ? '기타수입' : '회비 입금'), amount: p.amount, positive: true,
+      sub: (p.memo && p.memo !== '엑셀 이관' ? p.memo : (p.kind === 'other' ? '기타수입' : '회비 입금')), amount: p.amount, positive: true,
       editable: p.kind !== 'other',
     })),
     ...store.expenses().map((e) => ({
       kind: 'expense', date: e.date, id: e.id,
-      title: e.vendor || '지출', sub: e.memo || '지출', amount: store.expenseTotal(e), positive: false,
+      title: e.vendor || '지출', sub: visibleMemo(e.memo) || expenseCategoryLabel(e.category) || '지출',
+      badge: expenseCategoryBadge(e), amount: store.expenseTotal(e), positive: false,
       editable: true,
     })),
   ].sort((a, b) => (String(b.date) + b.id).localeCompare(String(a.date) + a.id)).slice(0, 5);
@@ -596,9 +620,9 @@ function renderHome() {
         </div>
       </div>
       <div class="stat-grid">
-        <div class="stat"><div class="stat-label">이번 달 수입</div><div class="stat-value pos num">${money(monthInfo.income)}</div></div>
-        <div class="stat"><div class="stat-label">이번 달 지출</div><div class="stat-value neg num">${money(monthInfo.expense)}</div></div>
-        <div class="stat"><div class="stat-label">활동 멤버</div><div class="stat-value num">${activeMembers.length}명</div></div>
+        <button type="button" class="stat" data-action="goto-tab" data-tab="dues"><div class="stat-label">이번 달 수입</div><div class="stat-value pos num">${money(monthInfo.income)}</div></button>
+        <button type="button" class="stat" data-action="goto-tab" data-tab="expense"><div class="stat-label">이번 달 지출</div><div class="stat-value neg num">${money(monthInfo.expense)}</div></button>
+        <button type="button" class="stat" data-action="show-active-members"><div class="stat-label">활동 멤버</div><div class="stat-value num">${activeMembers.length}명</div></button>
       </div>
     </section>
 
@@ -617,11 +641,26 @@ function renderHome() {
     </section>` : ''}
 
     <section class="section">
+      <div class="section-head"><h2>월별 수입·지출</h2><span class="hint">누적 잔액</span></div>
+      <div class="card card-flat">
+        <div class="mflow-head"><span>월</span><span>수입</span><span>지출</span><span>누적 잔액</span></div>
+        <div class="mflow-row mflow-carry"><span class="mflow-m">이월</span><span class="mflow-in">—</span><span class="mflow-out">—</span><span class="mflow-bal num">${fmtWon(c.carryover)}</span></div>
+        ${c.months.filter((m) => m.income || m.expense).map((m) => `
+        <div class="mflow-row">
+          <span class="mflow-m">${m.month}월</span>
+          <span class="mflow-in num">${m.income ? fmtWon(m.income) : '—'}</span>
+          <span class="mflow-out num">${m.expense ? fmtWon(m.expense) : '—'}</span>
+          <span class="mflow-bal num ${m.balance < 0 ? 'neg' : ''}">${fmtWon(m.balance)}</span>
+        </div>`).join('') || '<div class="empty">기록이 없습니다.</div>'}
+      </div>
+    </section>
+
+    <section class="section">
       <div class="section-head"><h2>최근 입출금</h2><button type="button" class="link-btn" data-action="goto-tab" data-tab="expense">지출 전체</button></div>
       <div class="card">
         ${recent.length ? recent.map((r) => {
           const inner = `<span class="row-main">
-              <span class="row-title">${esc(r.title)}</span>
+              <span class="row-title">${esc(r.title)}${r.badge || ''}</span>
               <span class="row-sub"><span>${fmtDate(r.date)}</span><span>${esc(r.sub)}</span></span>
             </span>
             <span class="row-amount num ${r.positive ? 'pos' : 'neg'}">${r.positive ? '+' : '−'}${fmtWon(r.amount)}</span>`;
@@ -640,13 +679,26 @@ function renderHome() {
 function renderDues() {
   const period = ui.duesPeriod;
   const sum = store.duesSummary(period);
-  const payments = store.payments()
+  const monthPayments = store.payments()
     .filter((p) => String(p.paidAt).slice(0, 7) === period)
     .sort((a, b) => (String(b.paidAt) + b.id).localeCompare(String(a.paidAt) + a.id));
+  const payments = monthPayments;
+  const yearDuesIncome = store.payments()
+    .filter((p) => p.kind !== 'other' && String(p.paidAt).slice(0, 4) === period.slice(0, 4))
+    .reduce((sum2, p) => sum2 + (Number(p.amount) || 0), 0);
+  const monthDuesIncome = monthPayments
+    .filter((p) => p.kind !== 'other')
+    .reduce((sum2, p) => sum2 + (Number(p.amount) || 0), 0);
 
   return `
     ${renderBanners()}
     ${monthNav('dues')}
+    <section class="section">
+      <div class="stat-grid" style="grid-template-columns:repeat(2,minmax(0,1fr));margin-top:0">
+        <div class="stat"><div class="stat-label">${period.slice(0, 4)}년 전체 회비 수입</div><div class="stat-value pos num">${money(yearDuesIncome)}</div></div>
+        <div class="stat"><div class="stat-label">${Number(period.slice(5))}월 전체 회비 수입</div><div class="stat-value pos num">${money(monthDuesIncome)}</div></div>
+      </div>
+    </section>
     <section class="section">
       <div class="card">
         <div class="dues-hero">
@@ -661,11 +713,11 @@ function renderDues() {
         </div>
         <div class="progress"><i style="width:${sum.target ? Math.min(100, Math.round((sum.paid / sum.target) * 100)) : 0}%"></i></div>
         <div class="dues-list">
-          ${sum.rows.map((r) => `<div class="dues-member">
+          ${sum.rows.map((r) => `<button type="button" class="dues-member dues-member-btn" data-action="member-history" data-id="${esc(r.member.id)}">
             <span class="dm-name">${esc(r.member.name)} <small>${esc(r.member.role || '')}</small></span>
             ${statusBadge(r.status)}
-            <span class="dm-amt num">${r.allocated ? fmtWon(r.allocated) : ''}</span>
-          </div>`).join('') || '<div class="empty">이 달 대상 멤버가 없습니다.</div>'}
+            <span class="dm-amt num">${r.status !== 'exempt' && r.allocated ? fmtWon(r.allocated) : ''}</span>
+          </button>`).join('') || '<div class="empty">이 달 대상 멤버가 없습니다.</div>'}
         </div>
       </div>
     </section>
@@ -677,18 +729,26 @@ function renderDues() {
       <div class="card">
         ${payments.length ? payments.map((p) => {
           const m = store.memberById(p.memberId);
-          const kindBadge = p.kind === 'special' ? '특별' : (p.kind === 'other' ? '기타수입' : '정기');
+          const kindBadge = p.kind === 'special' ? '비정기' : (p.kind === 'other' ? (store.isSystemMember(m) ? '기타수입' : '비정기') : '정기');
+          const label = (kindBadge === '기타수입' && (!m || store.isSystemMember(m)))
+            ? (String(p.memo || '').replace(/^8719 알림 · /, '') || '기타수입')
+            : (m ? m.name : p.memberId);
+          const memo = (p.memo && p.memo !== '엑셀 이관' && label !== String(p.memo).replace(/^8719 알림 · /, '')) ? p.memo : '';
           return `<div class="row">
             <span class="row-main">
-              <span class="row-title">${esc(m ? m.name : p.memberId)} <span class="badge badge-muted">${kindBadge}</span></span>
-              <span class="row-sub"><span>${fmtDate(p.paidAt)}</span>${p.memo ? `<span>${esc(p.memo)}</span>` : ''}</span>
+              <span class="row-title">${esc(label)} <span class="badge badge-muted">${kindBadge}</span></span>
+              <span class="row-sub"><span>${fmtDate(p.paidAt)}</span>${memo ? `<span>${esc(memo)}</span>` : ''}</span>
             </span>
             <span class="row-amount pos num">+${fmtWon(p.amount)}</span>
             <span class="member-actions">
-              ${p.kind === 'other' ? '' : `<button type="button" class="icon-btn icon-btn-sm" data-action="edit-payment" data-id="${esc(p.id)}" aria-label="수정">${ic(I.edit)}</button>`}
+              <button type="button" class="icon-btn icon-btn-sm" data-action="edit-payment" data-id="${esc(p.id)}" aria-label="수정">${ic(I.edit)}</button>
             </span>
           </div>`;
         }).join('') : '<div class="empty">이 달 입금 기록이 없습니다.</div>'}
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px">
+        <button type="button" class="btn btn-ghost btn-block" data-action="add-irregular-payment">${ic(I.plus)}비정기 추가</button>
+        <button type="button" class="btn btn-ghost btn-block" data-action="add-other-payment">${ic(I.plus)}기타수입 추가</button>
       </div>
     </section>
   `;
@@ -732,8 +792,8 @@ function expenseCard(e) {
       <span class="item-sum num">${fmtWon(won(o.unitPrice) * (Number(o.qty) || 0))}</span>
     </div>`).join('')}`;
   }).join('');
-  const extras = `${e.deliveryFee ? `<div class="item"><span class="item-name">배달비</span><span></span><span class="item-sum num">${fmtWon(e.deliveryFee)}</span></div>` : ''}
-    ${e.discount ? `<div class="item"><span class="item-name">할인</span><span></span><span class="item-sum num neg">−${fmtWon(e.discount)}</span></div>` : ''}`;
+  const extras = `${e.deliveryFee ? `<div class="item"><span class="item-name">배송비</span><span></span><span class="item-sum num">${fmtWon(e.deliveryFee)}</span></div>` : ''}
+    ${e.discount && e.discountApplied !== false ? `<div class="item"><span class="item-name">할인</span><span></span><span class="item-sum num neg">−${fmtWon(e.discount)}</span></div>` : ''}`;
 
   const receipt = e.receipt
     ? `<button type="button" class="receipt-line" data-action="view-receipt" data-id="${esc(e.id)}">
@@ -745,8 +805,8 @@ function expenseCard(e) {
   return `<div class="card exp-card" id="exp-${esc(e.id)}">
     <div class="exp-head">
       <div style="flex:1;min-width:0">
-        <div class="exp-vendor">${esc(e.vendor)} ${e.needsDetails ? '<span class="badge badge-warn">영수증/용도 미입력</span>' : ''}</div>
-        <div class="exp-meta">${e.memo ? `<span>${esc(e.memo)}</span>` : '<span>메모 없음</span>'}</div>
+        <div class="exp-vendor">${esc(e.vendor)} ${expenseCategoryBadge(e)} ${e.needsDetails ? '<span class="badge badge-warn">영수증/용도 미입력</span>' : ''}</div>
+        <div class="exp-meta"><span>${fmtDate(e.date)}</span>${visibleMemo(e.memo) ? `<span>${esc(visibleMemo(e.memo))}</span>` : ''}</div>
       </div>
       <div class="exp-total num">${money(store.expenseTotal(e))}</div>
     </div>
@@ -759,6 +819,46 @@ function expenseCard(e) {
       </div>
     </div>
   </div>`;
+}
+
+function saveConnectionFromForm() {
+  const form = document.querySelector('form[data-form="settings-connection"]');
+  if (!form) return CONN;
+  const fd = new FormData(form);
+  const checked = validateAppsScriptUrl(String(fd.get('appsScriptUrl') || ''));
+  if (!checked.ok) throw new Error(checked.message);
+  const next = setConfig({
+    appsScriptUrl: checked.url,
+    treasurerToken: String(fd.get('treasurerToken') || '').replace(/\s+/g, ''),
+    geminiApiKey: String(fd.get('geminiApiKey') || '').replace(/\s+/g, ''),
+    geminiModel: String(fd.get('geminiModel') || 'gemini-2.5-flash').trim(),
+  });
+  CONN = next;
+  CONNECTED = isConnected(CONN);
+  api = CONNECTED ? new ApiClient(CONN, null, {}) : null;
+  if (ui.sync.status === 'local' && CONNECTED) ui.sync.status = 'connecting';
+  return next;
+}
+
+function openMemberHistorySheet(memberId) {
+  const m = store.memberById(memberId);
+  if (!m) return;
+  const pays = store.payments().filter((p) => p.memberId === memberId)
+    .sort((a, b) => String(b.paidAt).localeCompare(String(a.paidAt)));
+  const total = pays.reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
+  const html = `
+    <div class="hist-head"><div class="hist-title-row">
+      <b>${esc(m.name)} 입금 기록</b><span class="hist-total num">${money(total)}</span>
+    </div></div>
+    <div class="hist-list">
+      ${pays.length ? pays.map((p) => `<div class="hist-row">
+        <span class="hist-label">${fmtDate(p.paidAt)}</span>
+        <span class="hist-date"><span class="badge badge-muted">${p.kind === 'special' ? '비정기' : (p.kind === 'other' ? (store.isSystemMember(store.memberById(p.memberId)) ? '기타수입' : '비정기') : '정기')}</span>${(p.allocations || []).length ? ' · ' + p.allocations.map((a) => esc(a.period)).join(', ') : ''}</span>
+        <span class="hist-amt num">+${fmtWon(p.amount)}</span>
+      </div>`).join('') : '<div class="empty">입금 기록이 없습니다.</div>'}
+    </div>
+    <button type="button" class="btn btn-ghost btn-block" data-action="close-sheet" style="margin-top:14px">닫기</button>`;
+  openSheet('입금 기록', html, { kind: 'history' });
 }
 
 function renderSettings() {
@@ -896,7 +996,7 @@ function renderSettings() {
       </div>
     </section>
 
-    <p class="version-foot">블루포켓 ${esc(store.state.meta.buildVersion || 'v0.4.1')} · 총무 1인 전용</p>
+    <p class="version-foot">블루포켓 v0.4.6 · 총무 1인 전용</p>
   `;
 }
 
@@ -944,6 +1044,7 @@ function updateBankPreview() {
 
 function openSheet(title, html, ctx = {}) {
   sheetCtx = Object.assign({ prevScroll: window.scrollY }, ctx);
+  sheet.classList.toggle('sheet-modal', !!ctx.modal);
   sheetTitle.textContent = title;
   sheetBody.innerHTML = html;
   sheet.hidden = false;
@@ -952,6 +1053,7 @@ function openSheet(title, html, ctx = {}) {
   sheetBody.scrollTop = 0;
 }
 function closeSheet() {
+  sheet.classList.remove('sheet-modal');
   sheet.hidden = true;
   backdrop.hidden = true;
   document.body.style.overflow = '';
@@ -996,14 +1098,28 @@ function openUnmatchedLinkSheet(key) {
   `, { kind: 'link-bank', key });
 }
 
-function openPaymentSheet(paymentId) {
+function openPaymentSheet(paymentId, presetKind) {
   const existing = paymentId ? store.payments().find((p) => p.id === paymentId) : null;
-  const members = store.members().filter((m) => m.status === 'active' || m.status === 'left');
+  const members = store.members().filter((m) => m.status === 'active' || m.status === 'left' || (existing && m.id === existing.memberId));
   const p = existing || {
-    memberId: '', kind: 'regular', paidAt: `${ui.duesPeriod}-01`, amount: store.regularDues(), memo: '',
+    memberId: '', kind: presetKind === 'other' || presetKind === 'irregular' ? 'other' : 'regular',
+    paidAt: `${ui.duesPeriod}-01`, amount: presetKind ? '' : store.regularDues(), memo: '',
   };
+  const payKindSel = existing
+    ? (existing.kind === 'other'
+      ? (store.isSystemMember(store.memberById(existing.memberId)) ? 'other' : 'irregular')
+      : 'regular')
+    : (presetKind === 'other' ? 'other' : (presetKind === 'irregular' ? 'irregular' : 'regular'));
   openSheet(existing ? '입금 기록 수정' : '입금 기록 추가', `
     <form data-form="payment" data-id="${esc(existing ? existing.id : '')}">
+      <div class="field">
+        <label>구분</label>
+        <select name="payKind">
+          <option value="regular" ${payKindSel === 'regular' ? 'selected' : ''}>정기</option>
+          <option value="irregular" ${payKindSel === 'irregular' ? 'selected' : ''}>비정기</option>
+          <option value="other" ${payKindSel === 'other' ? 'selected' : ''}>기타수입</option>
+        </select>
+      </div>
       <div class="field">
         <label>멤버</label>
         <select name="memberId" required>
@@ -1017,15 +1133,18 @@ function openPaymentSheet(paymentId) {
       </div>
       <div class="field">
         <label>메모</label>
-        <input type="text" name="memo" value="${esc(p.memo || '')}" placeholder="선택">
-        <span class="hint">정기회비는 가장 오래된 미납 월부터 자동 배분됩니다.</span>
+        <input type="text" name="memo" value="${esc(visibleMemo(p.memo))}" placeholder="선택">
+        <span class="hint">정기는 가장 오래된 미납 월부터 자동 배분됩니다. 비정기·기타수입은 회비 배분 없이 잔액에만 반영됩니다. 기타수입은 이자·캐시백·당첨금 묶음입니다.</span>
       </div>
       <div class="btn-row" style="margin-top:8px">
         <button type="submit" class="btn btn-primary">${existing ? '수정 저장' : '입금 추가'}</button>
         ${existing ? `<button type="button" class="btn btn-danger" data-action="delete-payment" data-id="${esc(existing.id)}">삭제</button>` : ''}
       </div>
     </form>
-  `, { kind: 'payment', id: existing ? existing.id : null });
+  `, {
+    kind: 'payment', id: existing ? existing.id : null,
+    preservedMemo: existing && visibleMemo(existing.memo) !== String(existing.memo || '').trim() ? existing.memo : '',
+  });
 }
 
 function receiptSlotHtml(receipt) {
@@ -1053,39 +1172,196 @@ function receiptSlotHtml(receipt) {
   </div>`;
 }
 
+/* 지출 품목·옵션 편집기 (추가/수정 공통) */
+function optionRowHtml(o, mi, oi) {
+  return `<div class="opt-row" data-opt-row>
+    <div class="opt-top">
+      <input type="text" name="opt-name" value="${esc(o.name || '')}" placeholder="옵션 이름" aria-label="옵션 이름">
+      <span class="row-sum num" data-opt-sum></span>
+      <button type="button" class="icon-btn icon-btn-sm" data-action="option-remove" data-menu="${mi}" data-opt="${oi}" aria-label="옵션 삭제">${ic(I.x)}</button>
+    </div>
+    <div class="menu-nums">
+      <label>단가<input type="number" name="opt-price" value="${o.unitPrice === '' || o.unitPrice == null ? '' : o.unitPrice}" inputmode="numeric" min="0" step="1" placeholder="0"></label>
+      <span class="nums-x">×</span>
+      <label>수량<input type="number" name="opt-qty" value="${o.qty ?? 1}" inputmode="numeric" min="1" step="1" placeholder="1"></label>
+    </div>
+  </div>`;
+}
+
+function menuBlockHtml(m, mi) {
+  return `<div class="menu-block" data-menu-block>
+    <div class="menu-top">
+      <input type="text" name="menu-name" value="${esc(m.name || '')}" placeholder="품목 이름" aria-label="품목 이름">
+      <span class="row-sum num" data-menu-sum></span>
+      <button type="button" class="icon-btn icon-btn-sm" data-action="menu-remove" data-menu="${mi}" aria-label="품목 삭제">${ic(I.x)}</button>
+    </div>
+    <div class="menu-nums">
+      <label>단가<input type="number" name="menu-price" value="${m.unitPrice === '' || m.unitPrice == null ? '' : m.unitPrice}" inputmode="numeric" min="0" step="1" placeholder="0"></label>
+      <span class="nums-x">×</span>
+      <label>수량<input type="number" name="menu-qty" value="${m.qty ?? 1}" inputmode="numeric" min="1" step="1" placeholder="1"></label>
+    </div>
+    <div class="opt-list">${(m.options || []).map((o, oi) => optionRowHtml(o, mi, oi)).join('')}</div>
+    <button type="button" class="opt-add" data-action="option-add" data-menu="${mi}">${ic(I.plus)}옵션 추가</button>
+  </div>`;
+}
+
+function readExpenseDraft(form) {
+  const menus = Array.from(form.querySelectorAll('[data-menu-block]')).map((block) => ({
+    name: block.querySelector('[name="menu-name"]').value.trim(),
+    unitPrice: Number(block.querySelector('[name="menu-price"]').value) || 0,
+    qty: Number(block.querySelector('[name="menu-qty"]').value) || 0,
+    options: Array.from(block.querySelectorAll('[data-opt-row]')).map((row) => ({
+      name: row.querySelector('[name="opt-name"]').value.trim(),
+      unitPrice: Number(row.querySelector('[name="opt-price"]').value) || 0,
+      qty: Number(row.querySelector('[name="opt-qty"]').value) || 0,
+    })),
+  }));
+  return {
+    category: form.elements.category.value || '',
+    date: form.elements.date.value || '',
+    totalInput: Number(form.elements.total.value) || 0,
+    vendor: form.elements.vendor.value.trim(),
+    menus,
+    deliveryFee: Number(form.elements.deliveryFee.value) || 0,
+    discountApplied: !!form.elements.discountCheck.checked,
+    discount: Number(form.elements.discount.value) || 0,
+    memo: form.elements.memo.value.trim(),
+  };
+}
+
+function draftItemsTotal(draft) {
+  const items = draft.menus.reduce((sum, m) => sum
+    + won(m.unitPrice) * (Number(m.qty) || 0)
+    + m.options.reduce((os, o) => os + won(o.unitPrice) * (Number(o.qty) || 0), 0), 0);
+  return items + won(draft.deliveryFee) - (draft.discountApplied ? won(draft.discount) : 0);
+}
+
+function refreshExpenseTotals() {
+  const form = sheetBody.querySelector('form[data-form="expense"]');
+  if (!form) return;
+  form.querySelectorAll('[data-menu-block]').forEach((block) => {
+    const price = Number(block.querySelector('[name="menu-price"]').value) || 0;
+    const qty = Number(block.querySelector('[name="menu-qty"]').value) || 0;
+    const sumEl = block.querySelector('[data-menu-sum]');
+    if (sumEl) sumEl.textContent = fmtWon(won(price) * qty);
+    block.querySelectorAll('[data-opt-row]').forEach((row) => {
+      const op = Number(row.querySelector('[name="opt-price"]').value) || 0;
+      const oq = Number(row.querySelector('[name="opt-qty"]').value) || 0;
+      const os = row.querySelector('[data-opt-sum]');
+      if (os) os.textContent = fmtWon(won(op) * oq);
+    });
+  });
+  const draft = readExpenseDraft(form);
+  const total = sheetCtx.expenseMode === 'total' ? draft.totalInput : draftItemsTotal(draft);
+  if (sheetCtx.expenseMode !== 'total') form.elements.total.value = total > 0 ? String(total) : '';
+  const totalEl = document.getElementById('expense-total');
+  if (totalEl) totalEl.textContent = money(total);
+  form.elements.discount.disabled = !form.elements.discountCheck.checked;
+}
+
+function renderMenusEditor(menus) {
+  const box = document.getElementById('menus-editor');
+  if (!box) return;
+  box.innerHTML = menus.length ? menus.map(menuBlockHtml).join('')
+    : '<p class="hint" style="margin:2px 0 8px">품목이 없습니다. 품목을 추가하거나 총액만으로 입력하세요.</p>';
+  refreshExpenseTotals();
+}
+
+function setExpenseMode(mode) {
+  const form = sheetBody.querySelector('form[data-form="expense"]');
+  if (!form) return;
+  const draft = readExpenseDraft(form);
+  sheetCtx.expenseMode = mode;
+  const itemsBox = document.getElementById('expense-items-box');
+  const extrasBox = document.getElementById('expense-extras-box');
+  const toggle = document.getElementById('expense-mode-toggle');
+  const totalInput = form.elements.total;
+  if (mode === 'total') {
+    const computed = draftItemsTotal(draft);
+    if (computed > 0) totalInput.value = String(computed);
+    totalInput.readOnly = false;
+    if (itemsBox) itemsBox.hidden = true;
+    if (extrasBox) extrasBox.hidden = true;
+    if (toggle) toggle.textContent = '품목으로 입력';
+  } else {
+    totalInput.readOnly = true;
+    if (itemsBox) itemsBox.hidden = false;
+    if (extrasBox) extrasBox.hidden = false;
+    if (toggle) toggle.textContent = '품목 없이 총액만 입력';
+    if (!form.querySelector('[data-menu-block]')) {
+      const seed = draft.totalInput > 0
+        ? [{ name: draft.memo || draft.vendor || '', qty: 1, unitPrice: draft.totalInput, options: [] }]
+        : [{ name: '', qty: 1, unitPrice: '', options: [] }];
+      renderMenusEditor(seed);
+      return;
+    }
+  }
+  refreshExpenseTotals();
+}
+
 function openExpenseSheet(expenseId) {
   const existing = expenseId ? store.expenses().find((e) => e.id === expenseId) : null;
+  const hasItems = !!(existing && (existing.menus || []).length);
   const e = existing || {
     date: `${ui.expensePeriod}-${String(Math.min(28, Number(kstDateStr().slice(8, 10)) || 1)).padStart(2, '0')}`,
-    vendor: '', memo: '', menus: [{ name: '', qty: 1, unitPrice: '', options: [] }],
-    deliveryFee: 0, discount: 0, receipt: null,
+    vendor: '', memo: '', category: 'general',
+    menus: [{ name: '', qty: 1, unitPrice: '', options: [] }],
+    deliveryFee: 0, discount: 0, discountApplied: false, receipt: null,
   };
+  const mode = existing && !hasItems ? 'total' : 'items';
   const total = existing ? store.expenseTotal(existing) : 0;
-  const menuSummary = existing && (existing.menus || []).length > 1
-    ? `<div class="ocr-items"><b>기존 품목</b> ${esc((existing.menus || []).map((m) => `${m.name} ${fmtWon(m.unitPrice)}×${m.qty}`).join(' · '))}</div>` : '';
+  const discountApplied = e.discountApplied === undefined ? won(e.discount) > 0 : !!e.discountApplied;
   const html = `
     <form data-form="expense" data-id="${esc(existing ? existing.id : '')}">
+      <div class="field">
+        <label>지출 구분</label>
+        <input type="hidden" name="category" value="${esc(e.category || '')}">
+        <div class="cat-row" role="group" aria-label="지출 구분">
+          ${EXPENSE_CATEGORIES.map((c) => `<button type="button" class="cat-chip ${e.category === c.key ? 'on' : ''}" data-action="exp-cat" data-cat="${c.key}" aria-pressed="${e.category === c.key}">${c.label}</button>`).join('')}
+        </div>
+        ${existing && !e.category ? '<span class="hint">기존 기록은 아직 구분이 없습니다. 저장하려면 하나를 골라 주세요.</span>' : ''}
+      </div>
       <div class="field-row">
-        <div class="field"><label>날짜</label><input type="date" id="exp-date" name="date" value="${esc(e.date)}" required></div>
-        <div class="field"><label>총액(원)</label><input type="number" id="exp-total" name="total" value="${total || ''}" min="1" step="1" inputmode="numeric" required></div>
+        <div class="field"><label>날짜</label>
+          <span class="date-wrap">${ic(I.calendar)}<input type="date" id="exp-date" name="date" value="${esc(e.date)}" required></span>
+        </div>
+        <div class="field"><label>총액(원)</label><input type="number" id="exp-total" name="total" value="${total || ''}" min="1" step="1" inputmode="numeric" ${mode === 'items' ? 'readonly' : ''} required></div>
       </div>
       <div class="field"><label>사용처 · 가게명</label><input type="text" id="exp-vendor" name="vendor" value="${esc(e.vendor || '')}" placeholder="예: 멕시카나치킨 완도점"></div>
-      <div class="field"><label>용도 · 메모</label><input type="text" id="exp-memo" name="memo" value="${esc(e.memo || '')}" placeholder="예: 12월 합주 뒤풀이"></div>
-      ${menuSummary}
+
+      <div id="expense-items-box" ${mode === 'total' ? 'hidden' : ''}>
+        <div class="field" style="margin-bottom:6px">
+          <label>품목</label>
+          <div id="menus-editor">${(e.menus || []).map(menuBlockHtml).join('')}</div>
+          <button type="button" class="btn btn-ghost btn-sm" data-action="menu-add" style="align-self:flex-start">${ic(I.plus)}품목 추가</button>
+        </div>
+      </div>
+
+      <div class="order-extras" id="expense-extras-box" ${mode === 'total' ? 'hidden' : ''}>
+        <label class="extra-row"><span>배송비</span><input type="number" name="deliveryFee" value="${e.deliveryFee || ''}" inputmode="numeric" min="0" step="1" placeholder="0"></label>
+        <label class="extra-row"><input type="checkbox" name="discountCheck" ${discountApplied ? 'checked' : ''}><span>할인</span><input type="number" name="discount" value="${e.discount || ''}" inputmode="numeric" min="0" step="1" placeholder="0" ${discountApplied ? '' : 'disabled'}></label>
+        <div class="order-total"><span>합계</span><b class="num" id="expense-total">${money(total)}</b></div>
+      </div>
+      <button type="button" class="link-btn" id="expense-mode-toggle" data-action="expense-mode-toggle" style="margin:8px 0 2px">${mode === 'total' ? '품목으로 입력' : '품목 없이 총액만 입력'}</button>
+
       <div class="field" style="margin-top:10px">
         <label>영수증 사진</label>
         <div id="receipt-slot">${receiptSlotHtml(e.receipt)}</div>
         <div id="ocr-status" class="hint"></div>
       </div>
-      <div class="btn-row" style="margin-top:6px">
+      <div class="field"><label>용도 · 메모</label><input type="text" id="exp-memo" name="memo" value="${esc(visibleMemo(e.memo))}" placeholder="예: 12월 합주 뒤풀이"></div>
+      <div class="btn-row exp-save-row">
         <button type="submit" class="btn btn-primary">${existing ? '수정 저장' : '지출 추가'}</button>
         ${existing ? `<button type="button" class="btn btn-danger" data-action="delete-expense" data-id="${esc(existing.id)}">삭제</button>` : ''}
       </div>
     </form>`;
   openSheet(existing ? '지출 기록 수정' : '지출 기록 추가', html, {
-    kind: 'expense', expenseId: existing ? existing.id : null,
+    kind: 'expense', modal: true, expenseMode: mode,
+    expenseId: existing ? existing.id : null,
     pendingReceipt: null, existingReceipt: e.receipt || null,
+    preservedMemo: existing && visibleMemo(existing.memo) !== String(existing.memo || '').trim() ? existing.memo : '',
   });
+  refreshExpenseTotals();
 }
 
 function openReceiptView(expenseId) {
@@ -1141,15 +1417,42 @@ async function onReceiptFile(file) {
     const res = await extractReceiptWithGemini({ apiKey: cfg.geminiApiKey, dataUrl: pr.dataUrl, models });
     sheetCtx.pendingReceipt.ocr = res;
     const form = sheetBody.querySelector('form[data-form="expense"]');
+    let note = '';
     if (form) {
       if (res.vendor) form.elements.vendor.value = res.vendor;
-      if (res.total) form.elements.total.value = String(res.total);
       if (res.date) form.elements.date.value = res.date;
       const memo = form.elements.memo;
       if (res.itemsSummary && (!memo.value || memo.value.includes('용도 미입력'))) memo.value = res.itemsSummary;
+      if ((res.items || []).length) {
+        /* 인식된 품목·옵션·배송·할인을 편집 필드에만 채운다. 저장은 사용자가 확인한 뒤에만 한다. */
+        sheetCtx.expenseMode = 'items';
+        document.getElementById('expense-items-box').hidden = false;
+        document.getElementById('expense-extras-box').hidden = false;
+        document.getElementById('expense-mode-toggle').textContent = '품목 없이 총액만 입력';
+        form.elements.total.readOnly = true;
+        form.elements.deliveryFee.value = res.deliveryFee ? String(res.deliveryFee) : '';
+        form.elements.discountCheck.checked = won(res.discount) > 0;
+        form.elements.discount.value = res.discount ? String(res.discount) : '';
+        renderMenusEditor(res.items);
+        const computed = draftItemsTotal(readExpenseDraft(form));
+        if (res.total && computed !== res.total) {
+          note = ` 품목 합계 ${money(computed)}와 영수증 총액 ${money(res.total)}가 달라 확인이 필요합니다.`;
+        }
+      } else if (res.total) {
+        const draft = readExpenseDraft(form);
+        const hasTypedItems = draft.menus.some((m) => m.name || m.unitPrice);
+        if (sheetCtx.expenseMode === 'total' || !hasTypedItems) {
+          form.elements.total.value = String(res.total);
+          if (sheetCtx.expenseMode !== 'total') setExpenseMode('total');
+        } else {
+          note = ` 영수증 총액 ${money(res.total)}는 기존 품목을 덮지 않았습니다.`;
+        }
+      }
+      refreshExpenseTotals();
     }
-    if (status) status.textContent = `영수증에서 읽음: ${res.vendor || '가게명 없음'} · ${res.total ? money(res.total) : '금액 없음'}${res.date ? ' · ' + res.date : ''}`;
-    toast('영수증에서 가게명·금액·날짜를 읽었습니다');
+    const itemNote = (res.items || []).length ? ` · 품목 ${res.items.length}개` : '';
+    if (status) status.textContent = `영수증에서 읽음: ${res.vendor || '가게명 없음'} · ${res.total ? money(res.total) : '금액 없음'}${res.date ? ' · ' + res.date : ''}${itemNote}. 확인 후 저장해 주세요.${note}`;
+    toast('영수증 내용을 입력칸에 채웠습니다. 확인 후 저장해 주세요');
   } catch (err) {
     if (status) status.textContent = err.message || '영수증을 읽지 못했습니다';
     toast(err.message || '영수증을 읽지 못했습니다', true);
@@ -1168,6 +1471,13 @@ document.addEventListener('click', async (e) => {
   const key = el.dataset.key;
 
   if (act === 'goto-tab') { goTab(el.dataset.tab); return; }
+  if (act === 'show-active-members') {
+    const list = store.members().filter((m) => m.status === 'active');
+    openSheet(`활동 멤버 ${list.length}명`, `<div class="card">${list.length ? list.map((m) => `
+      <div class="row"><span class="row-main"><span class="row-title">${esc(m.name)}</span></span>
+      <span class="hint">${esc(m.role || '')}</span></div>`).join('') : '<div class="empty">활동 멤버가 없습니다.</div>'}</div>`);
+    return;
+  }
   if (act === 'goto-expense-pending') {
     const pending = pendingDetailExpenses().map((e) => e.date).sort();
     if (pending.length) ui.expensePeriod = pending[pending.length - 1].slice(0, 7);
@@ -1190,6 +1500,8 @@ document.addEventListener('click', async (e) => {
   if (act === 'open-expense' || act === 'edit-expense') { openExpenseSheet(id); return; }
   if (act === 'add-expense') { openExpenseSheet(null); return; }
   if (act === 'add-payment') { openPaymentSheet(null); return; }
+  if (act === 'add-other-payment') { openPaymentSheet(null, 'other'); return; }
+  if (act === 'add-irregular-payment') { openPaymentSheet(null, 'irregular'); return; }
   if (act === 'edit-payment') { openPaymentSheet(id); return; }
   if (act === 'view-receipt') { openReceiptView(id); return; }
   if (act === 'link-bank') { openUnmatchedLinkSheet(key); return; }
@@ -1198,6 +1510,34 @@ document.addEventListener('click', async (e) => {
     const slot = document.getElementById('receipt-slot');
     if (slot) slot.innerHTML = receiptSlotHtml(sheetCtx.existingReceipt || null);
     const st = document.getElementById('ocr-status'); if (st) st.textContent = '';
+    return;
+  }
+  if (act === 'exp-cat') {
+    const form = sheetBody.querySelector('form[data-form="expense"]');
+    if (form) {
+      form.elements.category.value = el.dataset.cat;
+      form.querySelectorAll('.cat-chip').forEach((chip) => {
+        const on = chip.dataset.cat === el.dataset.cat;
+        chip.classList.toggle('on', on);
+        chip.setAttribute('aria-pressed', String(on));
+      });
+    }
+    return;
+  }
+  if (act === 'expense-mode-toggle') {
+    setExpenseMode(sheetCtx.expenseMode === 'total' ? 'items' : 'total');
+    return;
+  }
+  if (act === 'menu-add' || act === 'menu-remove' || act === 'option-add' || act === 'option-remove') {
+    const form = sheetBody.querySelector('form[data-form="expense"]');
+    if (!form) return;
+    const draft = readExpenseDraft(form);
+    const mi = Number(el.dataset.menu);
+    if (act === 'menu-add') draft.menus.push({ name: '', qty: 1, unitPrice: '', options: [] });
+    if (act === 'menu-remove') draft.menus.splice(mi, 1);
+    if (act === 'option-add' && draft.menus[mi]) draft.menus[mi].options.push({ name: '', qty: 1, unitPrice: '' });
+    if (act === 'option-remove' && draft.menus[mi]) draft.menus[mi].options.splice(Number(el.dataset.opt), 1);
+    renderMenusEditor(draft.menus);
     return;
   }
   if (act === 'close-sheet') { closeSheet(); return; }
@@ -1239,9 +1579,16 @@ document.addEventListener('click', async (e) => {
   }
   if (act === 'set-scale') { applyScale(el.dataset.scale); render(); return; }
   if (act === 'set-theme') { applyTheme(el.dataset.theme); render(); return; }
-  if (act === 'sync-now') { await refreshFromServer(); return; }
+  if (act === 'sync-now') {
+    try { saveConnectionFromForm(); } catch (err) { toast(err.message || '설정을 저장하지 못했습니다', true); return; }
+    if (!CONNECTED || !api) { toast('Apps Script 주소와 총무 토큰을 넣어 주세요', true); return; }
+    await refreshFromServer();
+    return;
+  }
+  if (act === 'member-history') { openMemberHistorySheet(el.dataset.id); return; }
   if (act === 'test-connection') {
-    if (!CONNECTED || !api) { toast('먼저 Apps Script 주소와 총무 토큰을 저장해 주세요', true); return; }
+    try { saveConnectionFromForm(); } catch (err) { toast(err.message || '설정을 저장하지 못했습니다', true); return; }
+    if (!CONNECTED || !api) { toast('Apps Script 주소와 총무 토큰을 넣어 주세요', true); return; }
     try { const me = await api.post('me', {}); toast(`연결 성공 · ${me.name || me.email || '총무'}`); }
     catch (err) { toast(err.tokenRejected ? '총무 토큰이 맞지 않습니다' : (err.message || '연결하지 못했습니다'), true); }
     return;
@@ -1315,10 +1662,12 @@ document.addEventListener('click', async (e) => {
 
 document.addEventListener('input', (e) => {
   if (e.target && e.target.id === 'bank-alert-text') updateBankPreview();
+  if (e.target && e.target.closest && e.target.closest('form[data-form="expense"]')) refreshExpenseTotals();
 });
 
 document.addEventListener('change', async (e) => {
   const el = e.target;
+  if (el && el.name === 'discountCheck') { refreshExpenseTotals(); return; }
   if (el && el.matches('[data-receipt-input]')) {
     const file = el.files && el.files[0];
     if (file) await onReceiptFile(file);
@@ -1357,15 +1706,9 @@ document.addEventListener('submit', async (e) => {
   const fd = new FormData(form);
   try {
     if (kind === 'settings-connection') {
-      setConfig({
-        appsScriptUrl: String(fd.get('appsScriptUrl') || '').trim(),
-        treasurerToken: String(fd.get('treasurerToken') || '').trim(),
-        geminiApiKey: String(fd.get('geminiApiKey') || '').trim(),
-        geminiModel: String(fd.get('geminiModel') || 'gemini-2.5-flash').trim(),
-      });
-      closeSheet();
-      toast('설정을 저장했습니다. 화면을 다시 엽니다.');
-      setTimeout(() => location.reload(), 450);
+      saveConnectionFromForm();
+      toast('설정을 저장했습니다.');
+      render();
       return;
     }
     if (kind === 'native-url') {
@@ -1377,16 +1720,20 @@ document.addEventListener('submit', async (e) => {
       return;
     }
     if (kind === 'payment') {
-      const memberId = String(fd.get('memberId') || '');
       const paidAt = String(fd.get('paidAt') || '');
       const amount = Number(fd.get('amount')) || 0;
-      const memo = String(fd.get('memo') || '');
+      const memo = String(fd.get('memo') || '').trim() || sheetCtx.preservedMemo || '';
+      const payKindSel = String(fd.get('payKind') || 'regular');
+      const payKind = payKindSel === 'regular' ? 'regular' : 'other';
+      let memberId = String(fd.get('memberId') || '');
+      if (payKindSel === 'other') memberId = store.ensureOtherIncomeMember().id;
       if (!memberId) throw new Error('멤버를 선택하세요');
       const existing = form.dataset.id ? store.payments().find((p) => p.id === form.dataset.id) : null;
-      const allocations = existing && existing.kind === 'regular' && existing.amount === amount && existing.paidAt === paidAt
-        ? existing.allocations
-        : store.previewAllocation(memberId, amount, paidAt);
-      const payload = { memberId, kind: 'regular', paidAt, amount, allocations, memo };
+      const allocations = payKind === 'other' ? []
+        : (existing && existing.kind === 'regular' && existing.amount === amount && existing.paidAt === paidAt
+          ? existing.allocations
+          : store.previewAllocation(memberId, amount, paidAt));
+      const payload = { memberId, kind: payKind, paidAt, amount, allocations, memo };
       const saved = existing ? store.updatePayment(existing.id, payload) : store.addPayment(payload);
       const res = await serverWrite('payments.save', saved);
       closeSheet();
@@ -1395,24 +1742,53 @@ document.addEventListener('submit', async (e) => {
       return;
     }
     if (kind === 'expense') {
-      const date = String(fd.get('date') || '');
-      const vendor = String(fd.get('vendor') || '').trim();
-      const memo = String(fd.get('memo') || '').trim();
-      const total = Number(fd.get('total')) || 0;
+      const draft = readExpenseDraft(form);
+      const { date, vendor } = draft;
+      const memo = draft.memo || sheetCtx.preservedMemo || '';
+      if (!draft.category) throw new Error('지출 구분을 골라 주세요');
       if (!vendor) throw new Error('사용처를 입력하세요');
-      if (!(total > 0)) throw new Error('총액을 입력하세요');
       const existing = form.dataset.id ? store.expenses().find((x) => x.id === form.dataset.id) : null;
-      const oldTotal = existing ? store.expenseTotal(existing) : 0;
-      const keepItems = existing && oldTotal === total;
-      const menus = keepItems ? existing.menus
-        : [{ id: 'M1', name: memo || vendor || '지출', qty: 1, unitPrice: total, options: [] }];
-      const deliveryFee = keepItems ? (existing.deliveryFee || 0) : 0;
-      const discount = keepItems ? (existing.discount || 0) : 0;
+      let menus = [];
+      let deliveryFee = 0;
+      let discount = 0;
+      let discountApplied = false;
+      let totalOnly = 0;
+      if (sheetCtx.expenseMode === 'total') {
+        totalOnly = won(draft.totalInput);
+        if (!(totalOnly > 0)) throw new Error('총액을 입력하세요');
+      } else {
+        menus = draft.menus
+          .filter((m) => m.name || m.unitPrice || m.options.some((o) => o.name || o.unitPrice))
+          .map((m) => {
+            if (!m.name) throw new Error('품목 이름을 입력하세요');
+            if (!(m.qty > 0)) throw new Error(`'${m.name}' 수량을 1 이상으로 입력하세요`);
+            if (m.unitPrice < 0) throw new Error(`'${m.name}' 단가는 0원 이상이어야 합니다`);
+            const options = m.options
+              .filter((o) => o.name || o.unitPrice)
+              .map((o) => {
+                if (!o.name) throw new Error(`'${m.name}' 옵션 이름을 입력하세요`);
+                if (!(o.qty > 0)) throw new Error(`'${o.name}' 옵션 수량을 1 이상으로 입력하세요`);
+                if (o.unitPrice < 0) throw new Error(`'${o.name}' 옵션 단가는 0원 이상이어야 합니다`);
+                return o;
+              });
+            return Object.assign({}, m, { options });
+          });
+        if (!menus.length) throw new Error('품목을 1개 이상 입력하거나 총액만으로 입력하세요');
+        deliveryFee = won(draft.deliveryFee);
+        discountApplied = draft.discountApplied;
+        discount = discountApplied ? won(draft.discount) : 0;
+        if (deliveryFee < 0) throw new Error('배송비는 0원 이상이어야 합니다');
+        if (discount < 0) throw new Error('할인 금액은 0원 이상이어야 합니다');
+        if (!(draftItemsTotal(Object.assign({}, draft, { menus, deliveryFee, discount, discountApplied })) > 0)) {
+          throw new Error('합계가 0원 이하입니다. 금액을 확인하세요');
+        }
+      }
       const hasReceipt = !!sheetCtx.pendingReceipt || !!(existing && existing.receipt);
-      const hasUse = !!(memo && !memo.includes('용도 미입력'));
+      const hasUse = !!(visibleMemo(memo) && !memo.includes('용도 미입력'));
       const needsDetails = existing && existing.needsDetails ? !(hasReceipt || hasUse) : false;
       const payload = {
-        date, vendor, memo, menus, deliveryFee, discount,
+        date, vendor, memo, category: draft.category,
+        menus, deliveryFee, discount, discountApplied, totalOnly,
         receipt: existing ? existing.receipt : null,
         source: existing ? (existing.source || 'manual') : 'manual',
         needsDetails,

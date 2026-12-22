@@ -42,7 +42,7 @@ const T = {
   members: { name: '멤버', headers: ['멤버ID', '이름', '이메일', '구글SUB', '역할', '상태', '가입일', '탈퇴일', '정기회비면제', '메모', '거절일', '거절사유'] },
   events: { name: '모임', headers: ['ID', '이름', '날짜', '1인당', '참석자', '메모'] },
   payments: { name: '입금', headers: ['ID', '멤버ID', '구분', '모임ID', '입금일', '금액', '배분', '메모', '기록자', '기록시각'] },
-  expenses: { name: '지출', headers: ['ID', '날짜', '집행처', '메모', '합계', '영수증파일ID', '기록자', '기록시각', '출처', '세부필요', '배달비', '할인'] },
+  expenses: { name: '지출', headers: ['ID', '날짜', '집행처', '메모', '합계', '영수증파일ID', '기록자', '기록시각', '출처', '세부필요', '배달비', '할인', '구분'] },
   items: { name: '지출항목', headers: ['지출ID', '순번', '종류', '부모순번', '이름', '단가', '수량'] },
   notices: { name: '공지', headers: ['ID', '제목', '내용', '고정', '악보', '계좌', '작성시각', '수정시각'] },
   rejections: { name: '거절이력', headers: ['ID', '멤버ID', '이름', '이메일', '거절일', '사유', '처리자'] },
@@ -55,6 +55,14 @@ const T = {
 
 const ROLE = { TREASURER: '총무', MEMBER: '멤버' };
 const STATUS = { ACTIVE: '활동', LEFT: '탈퇴', PENDING: '대기', REJECTED: '거절', BLOCKED: '차단', SYSTEM: '시스템' };
+/* 지출 구분(수입 구분과 별개). 빈 값은 미분류 기존 기록으로 보존한다. */
+const EXPENSE_CATEGORY = { regular: '정기', irregular: '비정기', general: '일반지출' };
+function expenseCategoryKey_(v) {
+  const s = String(v || '');
+  if (EXPENSE_CATEGORY[s]) return s;
+  const hit = Object.keys(EXPENSE_CATEGORY).find((k) => EXPENSE_CATEGORY[k] === s);
+  return hit || '';
+}
 
 /* ---------------------------------------------------------------- 유틸 */
 
@@ -140,6 +148,11 @@ function setup() {
     const head = sh.getRange(1, 1, 1, def.headers.length).getValues()[0];
     if (String(head[0] || '').trim() !== String(def.headers[0])) {
       sh.getRange(1, 1, 1, def.headers.length).setValues([def.headers]).setFontWeight('bold');
+    } else {
+      /* 뒤에 추가된 열(예: 지출 구분) 헤더만 채우고 기존 헤더는 건드리지 않는다. */
+      def.headers.forEach((h, i) => {
+        if (!String(head[i] || '').trim()) sh.getRange(1, i + 1).setValue(h).setFontWeight('bold');
+      });
     }
     sh.setFrozenRows(1);
   });
@@ -274,6 +287,9 @@ function expenses_() {
     return {
       id, date: dateStr_(r[1]), vendor: String(r[2] || ''), memo: String(r[3] || ''),
       menus, deliveryFee: r[10] === '' || r[10] == null ? 0 : num_(r[10]), discount: r[11] === '' || r[11] == null ? 0 : num_(r[11]),
+      discountApplied: num_(r[11]) > 0,
+      category: expenseCategoryKey_(r[12]),
+      totalOnly: menus.length ? 0 : num_(r[4]),
       receipt: r[5] ? { id: String(r[5]), width: null, height: null, bytes: null, capturedAt: null } : null,
       total: num_(r[4]),
       source: String(r[8] || 'manual'),
@@ -286,7 +302,7 @@ function members_() {
     id: String(r[0]), name: String(r[1]), email: String(r[2] || ''),
     role: String(r[4]), status: ({ [STATUS.ACTIVE]: 'active', [STATUS.LEFT]: 'left', [STATUS.PENDING]: 'pending', [STATUS.REJECTED]: 'rejected', [STATUS.BLOCKED]: 'blocked', [STATUS.SYSTEM]: 'system' })[String(r[5])] || 'active',
     joined: dateStr_(r[6]), left: dateStr_(r[7]) || null,
-    exemptRegular: String(r[8]) === '면제', treasurer: String(r[4]) === ROLE.TREASURER && String(r[5]) === STATUS.ACTIVE,
+    exemptRegular: String(r[8]).indexOf('면제') === 0, exemptFrom: (String(r[8]).match(/^면제:(\d{4}-\d{2})$/) || [])[1] || null, treasurer: String(r[4]) === ROLE.TREASURER && String(r[5]) === STATUS.ACTIVE,
     rejectedAt: dateStr_(r[10]) || null, rejectReason: String(r[11] || ''),
   }));
 }
@@ -343,7 +359,7 @@ function stateFor_(who) {
     meta: {
       band: '청바지밴드', year: Number(getSetting_('YEAR')) || new Date().getFullYear(),
       schemaVersion: 2, version: String(getSetting_('VERSION') || '1'),
-      storage: storage_(), dataMode: 'connected', buildVersion: 'v0.4.1',
+      storage: storage_(), dataMode: 'connected', buildVersion: 'v0.4.6',
     },
     settings: settingsPublic_(), members, events: events_(), payments: payments_(), expenses: expenses_(),
     notices: notices_(), rejections: who.isTreasurer ? rejections_() : [], handovers: who.isTreasurer ? handovers_() : [],
@@ -442,32 +458,40 @@ function saveExpense_(who, e) {
   return withLock_(() => {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(String(e.date))) throw new Error('INVALID_DATE');
     const menus = (e.menus || []).filter((m) => String(m.name || '').trim());
-    if (!menus.length) throw new Error('NO_ITEMS');
+    const totalOnly = menus.length ? 0 : num_(e.totalOnly != null ? e.totalOnly : e.total);
+    if (!menus.length && !(totalOnly > 0)) throw new Error('NO_ITEMS');
     let total = 0;
     menus.forEach((m) => {
       if (!(Number(m.qty) > 0)) throw new Error('INVALID_QTY');
       total += num_(m.unitPrice) * Number(m.qty);
-      (m.options || []).forEach((o) => { total += num_(o.unitPrice) * Number(o.qty); });
+      (m.options || []).forEach((o) => {
+        if (String(o.name || '').trim() && !(Number(o.qty) > 0)) throw new Error('INVALID_QTY');
+        total += num_(o.unitPrice) * Number(o.qty);
+      });
     });
-    total += num_(e.deliveryFee) - num_(e.discount);
+    const discount = e.discountApplied === false ? 0 : num_(e.discount);
+    total = menus.length ? total + num_(e.deliveryFee) - discount : totalOnly;
     if (total <= 0) throw new Error('INVALID_TOTAL');
     const id = String(e.id || '') || nextId_('E');
     const values = sheet_('expenses').getDataRange().getValues();
     let hit = -1;
     let receiptId = '';
     for (let i = 1; i < values.length; i++) if (String(values[i][0]) === id) { hit = i + 1; receiptId = String(values[i][5] || ''); }
-    const row = [id, e.date, e.vendor || '', e.memo || '', total, receiptId, who.email, nowIso_(), e.source || 'manual', e.needsDetails ? 'Y' : '', num_(e.deliveryFee), num_(e.discount)];
+    const row = [id, e.date, e.vendor || '', e.memo || '', total, receiptId, who.email, nowIso_(), e.source || 'manual', e.needsDetails ? 'Y' : '',
+      menus.length ? num_(e.deliveryFee) : 0, menus.length ? discount : 0,
+      EXPENSE_CATEGORY[expenseCategoryKey_(e.category)] || ''];
     const sh2 = sheet_('expenses');
     if (hit > 0) sh2.getRange(hit, 1, 1, row.length).setValues([row]);
     else sh2.appendRow(row);
     clearItems_(id);
     const itemSh = sheet_('items');
     let seq = 1;
-    menus.forEach((m, mi) => {
-      itemSh.appendRow([id, seq++, 'menu', '', String(m.name).trim(), num_(m.unitPrice), Number(m.qty) || 0]);
+    menus.forEach((m) => {
+      const menuSeq = seq++;
+      itemSh.appendRow([id, menuSeq, 'menu', '', String(m.name).trim(), num_(m.unitPrice), Number(m.qty) || 0]);
       (m.options || []).forEach((o) => {
         if (!String(o.name || '').trim()) return;
-        itemSh.appendRow([id, seq++, 'option', mi + 1, String(o.name).trim(), num_(o.unitPrice), Number(o.qty) || 0]);
+        itemSh.appendRow([id, seq++, 'option', menuSeq, String(o.name).trim(), num_(o.unitPrice), Number(o.qty) || 0]);
       });
     });
     bumpVersion_();
@@ -862,12 +886,13 @@ function writeTab_(key, rows) {
 }
 
 function expenseTotal_(e) {
+  if (!(e.menus || []).length) return num_(e.totalOnly != null ? e.totalOnly : e.total);
   let total = 0;
   (e.menus || []).forEach((m) => {
     total += num_(m.unitPrice) * (Number(m.qty) || 0);
     (m.options || []).forEach((o) => { total += num_(o.unitPrice) * (Number(o.qty) || 0); });
   });
-  return total + num_(e.deliveryFee) - num_(e.discount);
+  return total + num_(e.deliveryFee) - (e.discountApplied === false ? 0 : num_(e.discount));
 }
 
 /** JSON 백업을 이 시트에 복원한다. 설정·토큰·감사로그는 건드리지 않는다. */
@@ -893,16 +918,20 @@ function restoreState_(who, state) {
     const expenseRows = (state.expenses || []).map((e) => {
       const id = String(e.id);
       let seq = 1;
-      (e.menus || []).forEach((m, mi) => {
-        itemRows.push([id, seq++, 'menu', '', String(m.name || ''), num_(m.unitPrice), Number(m.qty) || 0]);
+      (e.menus || []).forEach((m) => {
+        const menuSeq = seq++;
+        itemRows.push([id, menuSeq, 'menu', '', String(m.name || ''), num_(m.unitPrice), Number(m.qty) || 0]);
         (m.options || []).forEach((o) => {
           if (!String(o.name || '').trim()) return;
-          itemRows.push([id, seq++, 'option', mi + 1, String(o.name || '').trim(), num_(o.unitPrice), Number(o.qty) || 0]);
+          itemRows.push([id, seq++, 'option', menuSeq, String(o.name || '').trim(), num_(o.unitPrice), Number(o.qty) || 0]);
         });
       });
       return [id, dateStr_(e.date), String(e.vendor || ''), String(e.memo || ''), expenseTotal_(e),
         (e.receipt && e.receipt.id) ? String(e.receipt.id) : '', who.email, nowIso_(),
-        String(e.source || 'manual'), e.needsDetails ? 'Y' : '', num_(e.deliveryFee), num_(e.discount)];
+        String(e.source || 'manual'), e.needsDetails ? 'Y' : '',
+        (e.menus || []).length ? num_(e.deliveryFee) : 0,
+        (e.menus || []).length && e.discountApplied !== false ? num_(e.discount) : 0,
+        EXPENSE_CATEGORY[expenseCategoryKey_(e.category)] || ''];
     });
     const noticeRows = (state.notices || []).map((n) => [String(n.id), String(n.title || ''), String(n.body || ''),
       n.pinned ? 'Y' : '', n.music ? 'Y' : '', n.account ? 'Y' : '', String(n.createdAt || nowIso_()), String(n.updatedAt || nowIso_())]);

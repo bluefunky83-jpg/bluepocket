@@ -7,6 +7,51 @@
  *  - 로그인 토큰은 api 모듈 메모리에만 있다.
  */
 
+function computedTotal(e) {
+  const menus = e.menus || [];
+  if (!menus.length) return Math.round(Number(e.totalOnly != null ? e.totalOnly : e.total) || 0);
+  const discount = e.discountApplied === false ? 0 : Math.round(Number(e.discount) || 0);
+  return menus.reduce((sum, m) => sum
+    + Math.round(Number(m.unitPrice) || 0) * (Number(m.qty) || 0)
+    + (m.options || []).reduce((os, o) => os + Math.round(Number(o.unitPrice) || 0) * (Number(o.qty) || 0), 0), 0)
+    + Math.round(Number(e.deliveryFee) || 0) - discount;
+}
+
+/**
+ * 서버가 아직 내려주지 않는 값(지출 구분 등)과 품목 없는 총액 기록,
+ * 옵션 연결이 끊겨 합계가 어긋난 응답은 기기에 저장된 같은 기록으로 보존한다.
+ * 서버 합계와 기기 합계가 같을 때만 품목을 되살려, 다른 편집을 덮지 않는다.
+ */
+function mergeExpenses(serverList, localList) {
+  const localById = new Map((localList || []).map((e) => [String(e.id), e]));
+  return (serverList || []).map((se) => {
+    const e = Object.assign({}, se);
+    const local = localById.get(String(e.id));
+    if (!e.category && local && local.category) e.category = local.category;
+    if (e.discountApplied === undefined && local && local.discountApplied !== undefined) {
+      e.discountApplied = local.discountApplied;
+    }
+    const serverTotal = Math.round(Number(e.total) || 0);
+    if (!(e.menus || []).length && serverTotal > 0) e.totalOnly = serverTotal;
+    if (local && serverTotal > 0 && computedTotal(local) === serverTotal) {
+      if (Number(local.totalOnly) > 0 && !(local.menus || []).length) {
+        e.menus = [];
+        e.totalOnly = Number(local.totalOnly);
+        e.deliveryFee = 0;
+        e.discount = 0;
+        e.discountApplied = false;
+      } else if (computedTotal(e) !== serverTotal && (local.menus || []).length) {
+        e.menus = JSON.parse(JSON.stringify(local.menus));
+        e.deliveryFee = local.deliveryFee || 0;
+        e.discount = local.discount || 0;
+        e.discountApplied = local.discountApplied;
+        e.totalOnly = 0;
+      }
+    }
+    return e;
+  });
+}
+
 export function mapServerState(data, prev) {
   const base = prev ? JSON.parse(JSON.stringify(prev)) : { meta: {}, settings: {}, members: [], events: [], payments: [], expenses: [], notices: [], rejections: [], handovers: [], bankAlerts: [] };
   base.meta = Object.assign({}, base.meta, data.meta || {});
@@ -14,7 +59,7 @@ export function mapServerState(data, prev) {
   base.members = data.members || [];
   base.events = data.events || [];
   base.payments = data.payments || [];
-  base.expenses = data.expenses || [];
+  base.expenses = mergeExpenses(data.expenses || [], base.expenses || []);
   base.notices = data.notices || [];
   base.rejections = data.rejections || [];
   base.handovers = data.handovers || [];

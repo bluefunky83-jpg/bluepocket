@@ -34,9 +34,41 @@ export function getConfig() {
   }
 }
 
+/**
+ * Apps Script 주소 정규화.
+ * 복사 과정에서 '/'가 공백으로 바뀌거나 줄바꿈이 끼는 경우를 복원한다.
+ * 예: .../macros/s AKfyc.../exec → .../macros/s/AKfyc.../exec
+ * 주소 중간에 낀 나머지 공백은 제거한다(배포 ID에는 공백이 들어갈 수 없음).
+ */
+export function normalizeAppsScriptUrl(raw) {
+  let s = String(raw || '').replace(/[\u200b-\u200d\ufeff]/g, '').trim();
+  if (!s) return '';
+  s = s.replace(/\/macros\/s\s+/i, '/macros/s/');
+  s = s.replace(/\s+\/exec(?=[?#]|$)/i, '/exec');
+  s = s.replace(/\/\s+exec(?=[?#]|$)/i, '/exec');
+  s = s.replace(/\s+/g, '');
+  s = s.replace(/(\/macros\/s)(?=[A-Za-z0-9_-]+\/exec(?:[?#]|$))/i, '$1/');
+  if (/^script\.google\.com\//i.test(s)) s = 'https://' + s;
+  return s;
+}
+
+/** 정규화한 주소가 Apps Script 웹 앱 형식인지 검사한다. 빈 값은 허용(연결 해제). */
+export function validateAppsScriptUrl(raw) {
+  const s = normalizeAppsScriptUrl(raw);
+  if (!s) return { ok: true, url: '' };
+  let u = null;
+  try { u = new URL(s); } catch (e) { /* 아래에서 형식 오류로 처리 */ }
+  const ok = !!u && u.protocol === 'https:' && u.hostname === 'script.google.com'
+    && /^\/macros\/s\/[A-Za-z0-9_-]+\/exec$/.test(u.pathname);
+  return ok
+    ? { ok: true, url: s }
+    : { ok: false, url: s, message: 'Apps Script 주소 형식이 맞지 않습니다. https://script.google.com/macros/s/.../exec 형태인지 확인해 주세요.' };
+}
+
 export function mergeConfig(patch) {
   const base = JSON.parse(JSON.stringify(DEFAULT_CONFIG));
   const next = Object.assign(base, patch || {});
+  next.appsScriptUrl = normalizeAppsScriptUrl(next.appsScriptUrl);
   next.firebase = Object.assign({}, DEFAULT_CONFIG.firebase, (patch && patch.firebase) || {});
   next.mode = isConnectedValues(next) ? 'connected' : 'demo';
   return next;
@@ -48,7 +80,11 @@ export function isConnectedValues(cfg) {
 
 export function setConfig(patch) {
   const next = mergeConfig(Object.assign(getConfig(), patch || {}));
-  try { window.localStorage.setItem(CONFIG_KEY, JSON.stringify(next)); } catch (e) { /* 저장 실패는 무시(메모리 설정으로 동작) */ }
+  const raw = JSON.stringify(next);
+  window.localStorage.setItem(CONFIG_KEY, raw);
+  if (window.localStorage.getItem(CONFIG_KEY) !== raw) {
+    throw new Error('설정을 이 기기에 저장하지 못했습니다');
+  }
   return next;
 }
 
@@ -193,6 +229,44 @@ export function decodeJwt(token) {
  * GAS는 CORS 응답 헤더를 보장하지 않는다. 본문을 text/plain으로 보내는 단순 요청(POST)과
  * GET+callback(JSONP) 두 경로를 둔다. 실제 동작 여부는 배포 후 확인해야 한다.
  */
+/**
+ * Android WebView(appassets 오리진)에서는 fetch가 Apps Script로 나가지 못하고
+ * "Failed to fetch"가 나는 경우가 있어, 네이티브 브리지 HTTP를 우선 사용한다.
+ * 브리지가 없으면(웹) 기존 fetch로 동작한다.
+ */
+function nativeHttp(method, url, body) {
+  const bridge = (typeof window !== 'undefined' && (window.BluepocketNative || window.AndroidBridge)) || null;
+  if (!bridge || typeof bridge.httpRequest !== 'function') return null;
+  if (!window.__bpHttpPending) {
+    window.__bpHttpPending = {};
+    window.__bpNativeHttp = (id, ok, text) => {
+      const p = window.__bpHttpPending[id];
+      if (!p) return;
+      delete window.__bpHttpPending[id];
+      if (ok) p.resolve(String(text == null ? '' : text));
+      else p.reject(new ApiError(String(text || '네트워크 오류'), 'NETWORK'));
+    };
+  }
+  return new Promise((resolve, reject) => {
+    const id = 'h' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+    const timer = setTimeout(() => {
+      delete window.__bpHttpPending[id];
+      reject(new ApiError('서버 응답이 늦어 연결을 중단했습니다', 'NETWORK_TIMEOUT'));
+    }, 45000);
+    window.__bpHttpPending[id] = {
+      resolve: (v) => { clearTimeout(timer); resolve(v); },
+      reject: (e) => { clearTimeout(timer); reject(e); },
+    };
+    try {
+      bridge.httpRequest(id, method, url, body || '');
+    } catch (e) {
+      delete window.__bpHttpPending[id];
+      clearTimeout(timer);
+      reject(new ApiError('네트워크 요청을 시작하지 못했습니다', 'NETWORK'));
+    }
+  });
+}
+
 export class ApiClient {
   constructor(config, auth, options = {}) {
     this.config = config;
@@ -201,27 +275,33 @@ export class ApiClient {
     this.onAuthRequired = options.onAuthRequired || (() => {});
   }
 
+  async requestText(method, url, body) {
+    const viaNative = nativeHttp(method, url, body);
+    if (viaNative) return viaNative;
+    const res = await this.fetchImpl(url, {
+      method,
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      redirect: 'follow',
+      body: method === 'GET' ? undefined : body,
+    });
+    return res.text();
+  }
+
   async post(action, payload = {}) {
-    const url = this.config.appsScriptUrl;
+    const url = normalizeAppsScriptUrl(this.config.appsScriptUrl);
     if (!url) throw new ApiError('서버 주소가 설정되지 않았습니다', 'NO_CONFIG');
     const idToken = this.auth?.idToken || '';
     const token = this.config.treasurerToken || '';
-    const res = await this.fetchImpl(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      redirect: 'follow',
-      body: JSON.stringify({ action, idToken, token, payload }),
-    });
-    return this.parse(await res.text());
+    const text = await this.requestText('POST', url, JSON.stringify({ action, idToken, token, payload }));
+    return this.parse(text);
   }
 
   async get(action, params = {}) {
-    const url = new URL(this.config.appsScriptUrl);
+    const url = new URL(normalizeAppsScriptUrl(this.config.appsScriptUrl));
     url.searchParams.set('action', action);
     Object.keys(params).forEach((k) => url.searchParams.set(k, params[k]));
     if (this.auth?.idToken) url.searchParams.set('idToken', this.auth.idToken);
-    const res = await this.fetchImpl(url.toString(), { method: 'GET', redirect: 'follow' });
-    const text = await res.text();
+    const text = await this.requestText('GET', url.toString(), '');
     return this.parse(text);
   }
 

@@ -1,5 +1,6 @@
 /**
- * 영수증 사진에서 가게명·품목 요약·총액·결제일을 읽는 Gemini REST 호출.
+ * 영수증 사진에서 가게명·품목/옵션·배송비·할인·총액·결제일을 읽는 Gemini REST 호출.
+ * 인식 결과는 편집 화면 필드에만 채우고, 저장은 사용자가 확인한 뒤에만 한다.
  * API 키는 앱 설정(localStorage)에만 있고, 요청은 사용자의 브라우저에서 Google로 바로 나간다.
  * 이 파일은 키·실제 영수증 내용을 담지 않는다.
  */
@@ -8,9 +9,40 @@ export const DEFAULT_OCR_MODELS = ['gemini-2.5-flash', 'gemini-2.0-flash'];
 
 const PROMPT = [
   '이미지에 있는 한국 영수증을 읽고 아래 JSON만 출력하세요. 설명 문장이나 코드 블록은 쓰지 마세요.',
-  '{"vendor":"가게명(없으면 빈 문자열)","itemsSummary":"주요 품목을 짧게 쉼표로 요약(3~6개, 없으면 빈 문자열)","total":숫자만(원 단위 정수, 없으면 0),"date":"YYYY-MM-DD(없으면 빈 문자열)"}',
-  '금액은 합계/결제금액/받을금액을 우선하고, 할인·부가세를 합계에 중복 반영하지 마세요.',
+  '{"vendor":"가게명(없으면 빈 문자열)","itemsSummary":"주요 품목을 짧게 쉼표로 요약(3~6개, 없으면 빈 문자열)",'
+    + '"items":[{"name":"품목명","unitPrice":단가 숫자,"qty":수량 숫자,'
+    + '"options":[{"name":"옵션명","unitPrice":단가 숫자,"qty":수량 숫자}]}],'
+    + '"deliveryFee":배송비/배달비 숫자(없으면 0),"discount":할인액 숫자(없으면 0),'
+    + '"total":숫자만(원 단위 정수, 없으면 0),"date":"YYYY-MM-DD(없으면 빈 문자열)"}',
+  '품목 단가는 행 합계가 아니라 1개 가격으로 적고, 옵션은 그 품목 아래에 넣으세요. 배송비는 주문 전체에 한 번만 적으세요.',
+  '금액은 합계/결제금액/받을금액을 우선하고, 할인·부가세를 합계에 중복 반영하지 마세요. 읽을 수 없는 품목은 만들지 마세요.',
 ].join('\n');
+
+function num(v) {
+  const n = Math.round(Number(String(v == null ? 0 : v).replace(/[^0-9.-]/g, '')) || 0);
+  return n > 0 ? n : 0;
+}
+function qty(v) {
+  const n = Number(String(v == null ? 1 : v).replace(/[^0-9.]/g, ''));
+  return n > 0 ? n : 1;
+}
+function normalizeItems(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map((m) => ({
+      name: String((m && m.name) || '').trim(),
+      unitPrice: num(m && (m.unitPrice != null ? m.unitPrice : m.price)),
+      qty: qty(m && m.qty),
+      options: (Array.isArray(m && m.options) ? m.options : [])
+        .map((o) => ({
+          name: String((o && o.name) || '').trim(),
+          unitPrice: num(o && (o.unitPrice != null ? o.unitPrice : o.price)),
+          qty: qty(o && o.qty),
+        }))
+        .filter((o) => o.name),
+    }))
+    .filter((m) => m.name);
+}
 
 function stripFences(raw) {
   return String(raw || '').trim()
@@ -46,9 +78,13 @@ export function parseReceiptJson(raw) {
   if (!obj || typeof obj !== 'object') throw new Error('영수증 응답을 해석하지 못했습니다');
   const totalRaw = obj.total;
   const total = Math.round(Number(String(totalRaw == null ? 0 : totalRaw).replace(/[^0-9.-]/g, '')) || 0);
+  const items = normalizeItems(obj.items);
   return {
     vendor: String(obj.vendor || '').trim(),
-    itemsSummary: String(obj.itemsSummary || obj.items || '').trim(),
+    itemsSummary: String(obj.itemsSummary || (Array.isArray(obj.items) ? '' : obj.items) || '').trim(),
+    items,
+    deliveryFee: num(obj.deliveryFee != null ? obj.deliveryFee : obj.delivery),
+    discount: num(obj.discount),
     total: total > 0 ? total : 0,
     date: normalizeDate(obj.date),
   };

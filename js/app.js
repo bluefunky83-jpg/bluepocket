@@ -8,7 +8,7 @@
 
 import {
   createStore, ROLES, ROLE_OPTIONS, fmtWon, fmtDate, fmtPeriod, won,
-  kstToday, kstDateStr, kstPeriod, monthLabel,
+  kstToday, kstDateStr, kstPeriod, monthLabel, expenseCategoryLabel,
 } from './store.js';
 import { buildLedgerWorkbook, buildJsonBackup } from './xlsx.js';
 import { listFolder, sampleChildren, driveMode, clearCache, DEFAULT_FOLDER_ID, parseFolderId } from './drive.js';
@@ -76,6 +76,11 @@ function esc(s) {
   return String(s == null ? '' : s)
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+}
+function visibleMemo(memo) { const t = String(memo || '').trim(); return t === '엑셀 이관' ? '' : t; }
+function expenseCategoryBadge(e) {
+  const label = expenseCategoryLabel(e && e.category);
+  return label ? `<span class="badge badge-cat badge-cat-${esc(e.category)}">${esc(label)}</span>` : '';
 }
 function money(n) { return fmtWon(n) + '원'; }
 function ic(path, cls = '') {
@@ -489,8 +494,8 @@ function renderHome() {
         ${recentExpenses.length ? recentExpenses.map((e) => `
           <button type="button" class="row row-btn" data-action="open-expense" data-id="${esc(e.id)}">
             <span class="row-main">
-              <span class="row-title">${esc(e.vendor)} ${e.receipt ? '<span class="badge badge-muted">영수증</span>' : ''}</span>
-              <span class="row-sub"><span>${fmtDate(e.date)}</span>${e.memo ? `<span>${esc(e.memo)}</span>` : ''}</span>
+              <span class="row-title">${esc(e.vendor)} ${expenseCategoryBadge(e)} ${e.receipt ? '<span class="badge badge-muted">영수증</span>' : ''}</span>
+              <span class="row-sub"><span>${fmtDate(e.date)}</span>${visibleMemo(e.memo) ? `<span>${esc(visibleMemo(e.memo))}</span>` : ''}</span>
             </span>
             <span class="row-amount neg num">${money(store.expenseTotal(e))}</span>
             ${ic(I.chevR, 'row-chev')}
@@ -826,7 +831,7 @@ function expenseCard(e, treas) {
       <span class="item-sum num">${fmtWon(won(o.unitPrice) * (Number(o.qty) || 0))}</span>
     </div>`).join('')}`;
   }).join('');
-  const extras = `${e.deliveryFee ? `<div class="item"><span class="item-name">배달비</span><span></span><span class="item-sum num">${fmtWon(e.deliveryFee)}</span></div>` : ''}
+  const extras = `${e.deliveryFee ? `<div class="item"><span class="item-name">배송비</span><span></span><span class="item-sum num">${fmtWon(e.deliveryFee)}</span></div>` : ''}
     ${e.discount ? `<div class="item"><span class="item-name">할인</span><span></span><span class="item-sum num neg">−${fmtWon(e.discount)}</span></div>` : ''}`;
 
   const receipt = e.receipt
@@ -839,8 +844,8 @@ function expenseCard(e, treas) {
   return `<div class="card exp-card ${focus ? 'is-focus' : ''}" id="exp-${esc(e.id)}">
     <div class="exp-head">
       <div style="flex:1;min-width:0">
-        <div class="exp-vendor">${esc(e.vendor)}</div>
-        <div class="exp-meta">${e.memo ? `<span>${esc(e.memo)}</span>` : '<span>메모 없음</span>'}</div>
+        <div class="exp-vendor">${esc(e.vendor)} ${expenseCategoryBadge(e)}</div>
+        <div class="exp-meta"><span>${fmtDate(e.date)}</span>${visibleMemo(e.memo) ? `<span>${esc(visibleMemo(e.memo))}</span>` : ''}</div>
       </div>
       <div class="exp-total num">${money(store.expenseTotal(e))}</div>
     </div>
@@ -1404,7 +1409,7 @@ function openExpenseSheet({ expense, period }) {
         <div class="field"><label>날짜</label><input type="date" name="date" value="${esc(e.date)}" required></div>
         <div class="field"><label>집행처</label><input type="text" name="vendor" value="${esc(e.vendor || '')}" placeholder="예: 샘플치킨"></div>
       </div>
-      <div class="field"><label>메모</label><input type="text" name="memo" value="${esc(e.memo || '')}" placeholder="선택"></div>
+      <div class="field"><label>메모</label><input type="text" name="memo" value="${esc(visibleMemo(e.memo))}" placeholder="선택"></div>
 
       <div class="field" style="margin-top:2px">
         <label>메뉴</label>
@@ -2385,10 +2390,12 @@ document.addEventListener('submit', async (e) => {
       const payload = {
         date: fd.get('date'),
         vendor: fd.get('vendor'),
-        memo: fd.get('memo'),
+        memo: String(fd.get('memo') || '').trim()
+          || (form.dataset.id ? (store.expenses().find((x) => x.id === form.dataset.id) || {}).memo || '' : ''),
         menus,
         deliveryFee: Number(fd.get('deliveryFee')) || 0,
         discount: discountOn ? (Number(fd.get('discount')) || 0) : 0,
+        discountApplied: !!discountOn,
         receipt: sheetCtx.pendingReceipt
           ? {
             width: sheetCtx.pendingReceipt.width,

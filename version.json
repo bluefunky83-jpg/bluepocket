@@ -1,5 +1,5 @@
 {
-  "version": "v0.4.1",
+  "version": "v0.4.6",
   "build": "2026-12-21",
   "stage": "treasurer-only live build (8719 alerts · 기타수입 auto-classify · Gemini receipt OCR · Sheets sync)",
   "targetLaunch": "treasurer-only"

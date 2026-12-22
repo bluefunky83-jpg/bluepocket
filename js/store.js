@@ -17,6 +17,21 @@ import { matchMember, isOtherIncomeText } from './bank-alert.js';
 export const OTHER_INCOME_MEMBER_ID = 'M00';
 export const OTHER_INCOME_MEMBER_NAME = '기타수입';
 
+/** 지출 구분(수입 구분과 별개). 기존 기록은 미분류('')로 보존하고 임의 분류하지 않는다. */
+export const EXPENSE_CATEGORIES = [
+  { key: 'regular', label: '정기' },
+  { key: 'irregular', label: '비정기' },
+  { key: 'general', label: '일반지출' },
+];
+export function expenseCategoryLabel(key) {
+  const hit = EXPENSE_CATEGORIES.find((c) => c.key === key || c.label === key);
+  return hit ? hit.label : '';
+}
+export function normalizeExpenseCategory(v) {
+  const hit = EXPENSE_CATEGORIES.find((c) => c.key === v || c.label === v);
+  return hit ? hit.key : '';
+}
+
 const STORAGE_KEY = 'bluepocket.state.v2';
 const SETTINGS_KEY = 'bluepocket.settings';
 
@@ -196,9 +211,20 @@ export function createStore(options = {}) {
     return !!m && (m.status === 'system' || m.id === OTHER_INCOME_MEMBER_ID || m.name === OTHER_INCOME_MEMBER_NAME);
   }
 
+  /** 해당 월 면제 여부. exemptFrom(YYYY-MM)이 있으면 그 달부터, 없으면 전 기간 면제. */
+  function isExemptForPeriod(m, period) {
+    if (!m) return false;
+    if (m.exemptFrom) return period >= String(m.exemptFrom).slice(0, 7);
+    /* 배포된 Apps Script가 아직 exemptFrom(면제:YYYY-MM)을 내려주지 않아,
+       총무 면제 시작월(2026-12, 시트에 면제:2026-12로 기록)을 앱에서 보정한다.
+       백엔드 재배포 후에는 위 exemptFrom 경로로 동작한다. */
+    if (m.treasurer) return period >= '2026-12';
+    return !!m.exemptRegular;
+  }
+
   /** 정기회비 대상 여부: 활동/탈퇴, 가입월 이후, 탈퇴월까지, 면제 아님 */
   function isRegularTarget(m, period) {
-    if (!m || m.exemptRegular || isSystemMember(m)) return false;
+    if (!m || isExemptForPeriod(m, period) || isSystemMember(m)) return false;
     if (m.status !== 'active' && m.status !== 'left') return false;
     if (joinedYm(m) > period) return false;
     if (m.status === 'left') {
@@ -209,8 +235,12 @@ export function createStore(options = {}) {
   }
 
   function membersForPeriod(period) {
+    /* 면제 멤버도 목록에는 면제 표시로 남기고, 대상 수·합계에서만 뺀다. */
     return state.members
-      .filter((m) => isRegularTarget(m, period))
+      .filter((m) => !isSystemMember(m)
+        && (m.status === 'active' || m.status === 'left')
+        && joinedYm(m) <= period
+        && !(m.status === 'left' && (!leftYm(m) || leftYm(m) < period)))
       .sort((a, b) => a.id.localeCompare(b.id));
   }
 
@@ -402,7 +432,7 @@ export function createStore(options = {}) {
         const period = `${y}-${pad2(mm)}`;
         if (period < start) continue;
         if (lastYm && period > lastYm) continue;
-        if (m.exemptRegular) continue;
+        if (isExemptForPeriod(m, period)) continue;
         const shortfall = Math.max(0, dues - allocatedFor(memberId, period));
         if (!shortfall) continue;
         const take = Math.min(shortfall, remaining);
@@ -502,7 +532,7 @@ export function createStore(options = {}) {
     const eligible = isRegularTarget(m, period);
     let status;
     if (!m) status = 'none';
-    else if (m.exemptRegular) status = 'exempt';
+    else if (isExemptForPeriod(m, period)) status = 'exempt';
     else if (!eligible) status = period < joinedYm(m) ? 'before' : 'after';
     else if (allocated >= dues) status = 'full';
     else if (allocated > 0) status = 'partial';
@@ -515,12 +545,12 @@ export function createStore(options = {}) {
     return {
       period,
       rows,
-      target: rows.length,
+      target: rows.filter((r) => r.status !== 'exempt').length,
       paid: rows.filter((r) => r.status === 'full').length,
       partial: rows.filter((r) => r.status === 'partial').length,
       unpaid: rows.filter((r) => r.status === 'unpaid').length,
-      amount: rows.reduce((s, r) => s + r.allocated, 0),
-      duesTotal: rows.length * regularDues(),
+      amount: rows.filter((r) => r.status !== 'exempt').reduce((sum, r) => sum + r.allocated, 0),
+      duesTotal: rows.filter((r) => r.status !== 'exempt').length * regularDues(),
     };
   }
 
@@ -582,7 +612,11 @@ export function createStore(options = {}) {
     return own + opts;
   }
   function expenseTotal(e) {
-    return (e.menus || []).reduce((s, m) => s + menuTotal(m), 0) + won(e.deliveryFee) - won(e.discount);
+    const menus = e.menus || [];
+    /* 품목 없이 총액만 있는 기존 기록은 총액을 그대로 보존한다(배송·할인 중복 반영 금지). */
+    if (!menus.length) return won(e.totalOnly != null ? e.totalOnly : e.total);
+    const discount = e.discountApplied === false ? 0 : won(e.discount);
+    return menus.reduce((s, m) => s + menuTotal(m), 0) + won(e.deliveryFee) - discount;
   }
 
   function normalizeExpense(input) {
@@ -598,7 +632,8 @@ export function createStore(options = {}) {
           .filter((o) => o.name),
       }))
       .filter((menu) => menu.name);
-    if (!menus.length) throw new Error('메뉴를 1개 이상 입력하세요');
+    const totalOnly = menus.length ? 0 : won(input.totalOnly != null ? input.totalOnly : input.total);
+    if (!menus.length && !(totalOnly > 0)) throw new Error('품목을 1개 이상 입력하거나 총액을 입력하세요');
     menus.forEach((menu) => {
       if (!(menu.qty > 0)) throw new Error(`'${menu.name}' 수량을 1 이상으로 입력하세요`);
       if (menu.unitPrice < 0) throw new Error(`'${menu.name}' 단가는 0원 이상이어야 합니다`);
@@ -607,17 +642,25 @@ export function createStore(options = {}) {
         if (o.unitPrice < 0) throw new Error(`'${o.name}' 옵션 단가는 0원 이상이어야 합니다`);
       });
     });
-    const deliveryFee = won(input.deliveryFee);
-    const discount = won(input.discount);
-    if (deliveryFee < 0) throw new Error('배달비는 0원 이상이어야 합니다');
+    const deliveryFee = menus.length ? won(input.deliveryFee) : 0;
+    const discountApplied = menus.length
+      ? (input.discountApplied === undefined ? won(input.discount) > 0 : !!input.discountApplied)
+      : false;
+    const discount = discountApplied ? won(input.discount) : 0;
+    if (deliveryFee < 0) throw new Error('배송비는 0원 이상이어야 합니다');
     if (discount < 0) throw new Error('할인 금액은 0원 이상이어야 합니다');
-    const total = menus.reduce((s, m) => s + menuTotal(m), 0) + deliveryFee - discount;
+    const total = menus.length
+      ? menus.reduce((s, m) => s + menuTotal(m), 0) + deliveryFee - discount
+      : totalOnly;
     if (total <= 0) throw new Error('합계가 0원 이하입니다. 금액을 확인하세요');
     return {
       date: input.date,
       vendor: String(input.vendor || '').trim() || '미기재',
       memo: String(input.memo || ''),
-      menus, deliveryFee, discount,
+      category: normalizeExpenseCategory(input.category),
+      menus, deliveryFee, discount, discountApplied,
+      totalOnly: menus.length ? 0 : totalOnly,
+      total,
       receipt: input.receipt || null,
       source: String(input.source || 'manual'),
       needsDetails: !!input.needsDetails,
@@ -641,6 +684,12 @@ export function createStore(options = {}) {
       receipt: input.receipt === undefined ? prev.receipt : input.receipt,
       source: input.source === undefined ? (prev.source || 'manual') : input.source,
       needsDetails: input.needsDetails === undefined ? !!prev.needsDetails : !!input.needsDetails,
+      category: input.category === undefined ? (prev.category || '') : input.category,
+      discountApplied: input.discountApplied === undefined
+        ? (input.discount === undefined ? prev.discountApplied : won(input.discount) > 0)
+        : input.discountApplied,
+      totalOnly: input.totalOnly === undefined && input.menus === undefined ? prev.totalOnly : input.totalOnly,
+      total: input.total === undefined && input.menus === undefined ? prev.total : input.total,
     });
     state.expenses[idx] = Object.assign({ id }, normalizeExpense(merged));
     persist();
@@ -1080,14 +1129,14 @@ export function createStore(options = {}) {
     get lastError() { return lastError; },
     setRole, currentMember, isTreasurer, canAccess, assertTreasurer,
     regularDues, year,
-    members, memberById, membersForPeriod, isSystemMember, isRegularTarget, addMember, updateMember, leaveMember, approveMember,
+    members, memberById, membersForPeriod, isSystemMember, isRegularTarget, isExemptForPeriod, addMember, updateMember, leaveMember, approveMember,
     rejectMember, reapplyMember, rejections, duesMonthTotal, memberPaymentsForMonth,
     events, eventById, addEvent, updateEvent, removeEvent,
     payments, addPayment, updatePayment, removePayment, allocatedFor, allocationDates,
     previewAllocation, duesForMember, duesSummary, memberDuesMonths, memberDuesSummary,
     specialStatus, memberSpecialStatuses, memberHistory,
     expenses, addExpense, updateExpense, removeExpense, attachReceipt, expenseTotal: expenseTotalOf, menuTotal,
-    bankAlerts, upsertBankAlert, applyBankAlert, linkBankAlert, ignoreBankAlert, removeBankAlert,
+    ensureOtherIncomeMember, bankAlerts, upsertBankAlert, applyBankAlert, linkBankAlert, ignoreBankAlert, removeBankAlert,
     notices, noticeById, addNotice, updateNotice, toggleNoticePin, removeNotice,
     compute, musicNoticeFor, checks, snapshot, switchStorage, reset, persist, getLastError, replaceState,
   };
