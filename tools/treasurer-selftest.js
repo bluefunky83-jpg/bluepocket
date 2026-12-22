@@ -1,6 +1,6 @@
 import { parseBankAlert, matchMember, alertHash } from '../js/bank-alert.js';
 import { parseReceiptJson, extractReceiptWithGemini } from '../js/receipt-ocr.js';
-import { createStore, emptyState, clone, expenseCategoryLabel, normalizeExpenseCategory, hasItemDiscountModel, menuSubtotal, menuDiscount, memberRoleTokens, roleTokenKind, serializeMemberRole, memberRoleLabel, ROLE_POSITIONS, ROLE_PARTS } from '../js/store.js';
+import { createStore, emptyState, clone, expenseCategoryLabel, normalizeExpenseCategory, hasItemDiscountModel, menuSubtotal, menuDiscount, memberRoleTokens, roleTokenKind, serializeMemberRole, memberRoleLabel, ROLE_POSITIONS, ROLE_PARTS, rolePositionTokens, migrateMemberChangeLogs } from '../js/store.js';
 import { mapServerState, normalizeServerPayment } from '../js/sync.js';
 import { backupJsonText, parseBackupJson, buildCsvZip } from '../js/treasurer-backup.js';
 import { unzipStored } from '../js/zip.js';
@@ -477,7 +477,7 @@ const rm = sRole.addMember({ name: '역할멤버', joined: '2026-10-01', role: s
 ok('v0.4.10 직책·파트: 회원 추가 role 문자열 저장', rm.role === '단장, 드럼, 일렉' && memberRoleLabel(rm) === '단장 · 드럼 · 일렉', rm.role);
 const rLogBefore = (rm.changeLogs || []).length;
 sRole.updateMember(rm.id, { role: serializeMemberRole(['건반', '고문', '트럼펫'], false) });
-ok('v0.4.10 변경 로그: 직책·파트 변경 로그', sRole.memberById(rm.id).changeLogs.length === rLogBefore + 1 && /직책·파트 변경: 단장 · 드럼 · 일렉 → 고문 · 건반 · 트럼펫/.test(sRole.memberById(rm.id).changeLogs.slice(-1)[0].text), sRole.memberById(rm.id).changeLogs);
+ok('v0.4.11 변경 로그: 직책 변경만 기록(단장 → 고문)', sRole.memberById(rm.id).changeLogs.length === rLogBefore + 1 && sRole.memberById(rm.id).changeLogs.slice(-1)[0].type === 'role' && sRole.memberById(rm.id).changeLogs.slice(-1)[0].text === '직책 변경: 단장 → 고문', sRole.memberById(rm.id).changeLogs);
 sRole.updateMember(rm.id, { role: '고문, 건반, 트럼펫' });
 ok('v0.4.10 변경 로그: 같은 역할 재저장은 로그 없음', sRole.memberById(rm.id).changeLogs.length === rLogBefore + 1);
 sRole.setMemberExemption(rm.id, { type: 'range', from: '2027-01', to: '2027-02' });
@@ -518,6 +518,70 @@ const logSrv = { id: 'M07', name: '로컬총무', status: 'active', role: '총�
 const merged10b = mapServerState({ members: [logSrv], payments: [], expenses: [], settings: { memberLogs: { M07: [{ at: '2026-12-23T00:00:00Z', type: 'exemption', text: '정기회비 면제 변경' }] } } }, { members: mergeLocal, settings: {} });
 ok('v0.4.10 동기화: 서버 회원 로그와 기기 로그 합치기', merged10b.members[0].changeLogs.length === 2 && merged10b.members[0].changeLogs[0].text === '다시 활성화' && merged10b.members[0].changeLogs[1].text === '정기회비 면제 변경', merged10b.members[0].changeLogs);
 ok('v0.4.10 동기화: 새 백엔드가 추가 면제 구간을 명시하면 서버 값 우선', Array.isArray(merged10b.members[0].exemptPeriods) && merged10b.members[0].exemptPeriods.length === 0, merged10b.members[0].exemptPeriods);
+
+
+/* 13. v0.4.11 — 6차: 회비 수입 합산·회원 로그 정책·타깃 마이그레이션 */
+const s6 = newStore();
+s6.addEvent({ name: '송년회', date: '2026-12-20', amount: 15000, attendees: ['M01', 'M02'], memo: '' });
+const ev6 = s6.events()[0];
+s6.addPayment({ memberId: 'M02', kind: 'regular', paidAt: '2026-12-03', amount: 40000, allocations: [{ period: '2026-11', amount: 20000 }, { period: '2026-12', amount: 20000 }] });
+s6.addPayment({ memberId: 'M02', kind: 'other', paidAt: '2026-12-04', amount: 3000, memo: '비정기' });
+s6.addPayment({ memberId: 'M01', kind: 'special', eventId: ev6.id, paidAt: '2026-12-20', amount: 15000, memo: '송년회' });
+const sys6 = s6.ensureOtherIncomeMember();
+s6.addPayment({ memberId: sys6.id, kind: 'other', paidAt: '2026-12-05', amount: 23, memo: '이자' });
+s6.addPayment({ memberId: 'M01', kind: 'regular', paidAt: '2025-12-30', amount: 20000, allocations: [{ period: '2025-12', amount: 20000 }] });
+const c6 = s6.compute();
+const dec6 = c6.months.find((m) => m.period === '2026-12');
+ok('v0.4.11 회비 탭 월 전체 회비 수입 = 홈 월수입(정기+비정기+특별+기타 M00, 배분 중복 없음)', s6.incomeForPeriod('2026-12') === dec6.income && dec6.income === 40000 + 3000 + 15000 + 23, [s6.incomeForPeriod('2026-12'), dec6.income]);
+ok('v0.4.11 회비 탭 연 전체 회비 수입 = 홈 연간 총수입(실제 입금일 기준)', s6.incomeForYear(2026) === c6.incomeTotal && c6.incomeTotal === 40000 + 3000 + 15000 + 23, [s6.incomeForYear(2026), c6.incomeTotal]);
+ok('v0.4.11 회비 수입 합산은 전년도 입금(2025-12-30)을 2026년에 넣지 않음', s6.incomeForPeriod('2026-11') === 0 && s6.incomeForYear(2026) === c6.incomeTotal);
+
+const s7 = newStore();
+const m7 = s7.addMember({ name: '로그시험', joined: '2026-10-01', role: serializeMemberRole(['일렉'], false) });
+const logCount = () => (s7.memberById(m7.id).changeLogs || []).length;
+ok('v0.4.11 파트만 변경(일렉→드럼)은 로그 없음', (() => { s7.updateMember(m7.id, { role: '드럼' }); return logCount() === 0; })(), s7.memberById(m7.id).changeLogs);
+s7.updateMember(m7.id, { name: '로그시험2', joined: '2026-10-02' });
+ok('v0.4.11 이름·가입일 변경은 로그 없음', logCount() === 0, s7.memberById(m7.id).changeLogs);
+s7.updateMember(m7.id, { role: '단장, 드럼' });
+ok('v0.4.11 직책 변경(없음→단장)은 로그 기록', logCount() === 1 && s7.memberById(m7.id).changeLogs[0].text === '직책 변경: 없음 → 단장', s7.memberById(m7.id).changeLogs);
+s7.updateMember(m7.id, { role: '고문, 보컬' });
+ok('v0.4.11 직책 변경(단장→고문) 로그 추가, 파트 변화는 로그 문구에 없음', logCount() === 2 && s7.memberById(m7.id).changeLogs[1].text === '직책 변경: 단장 → 고문' && !/파트/.test(s7.memberById(m7.id).changeLogs[1].text), s7.memberById(m7.id).changeLogs);
+s7.updateMember(m7.id, { role: '고문, 베이스' });
+ok('v0.4.11 직책 그대로·파트만 바뀌면 로그 없음', logCount() === 2, s7.memberById(m7.id).changeLogs);
+s7.setMemberExemption(m7.id, { type: 'range', from: '2027-01', to: '2027-02' });
+s7.leaveMember(m7.id, '2026-12-01');
+const react7 = s7.reactivateMember(m7.id, '2026-12-15');
+const logs7 = s7.memberById(m7.id).changeLogs;
+ok('v0.4.11 비활성화·면제·재활성화 로그는 유지', logs7.some((x) => x.type === 'deactivation' || x.type === 'deactivate') && logs7.some((x) => x.type === 'exemption') && logs7.some((x) => x.type === 'reactivate'), logs7.map((x) => x.type));
+ok('v0.4.11 현재 회원 직책·파트는 그대로 보존', s7.memberById(m7.id).role === '고문, 베이스', s7.memberById(m7.id).role);
+
+const mixedLogs = [
+  { at: '2026-12-01T00:00:00Z', type: 'role', text: '직책·파트 변경: 일렉 · 단장 → 단장 · 고문 · 일렉 · 건반 · 트럼펫' },
+  { at: '2026-12-02T00:00:00Z', type: 'role', text: '직책·파트 변경: 단장 · 드럼 · 일렉 → 고문 · 건반 · 트럼펫' },
+  { at: '2026-12-03T00:00:00Z', type: 'role', text: '직책·파트 변경: 일렉 → 드럼' },
+  { at: '2026-12-04T00:00:00Z', type: 'info', text: '이름 변경: 가 → 나' },
+  { at: '2026-12-05T00:00:00Z', type: 'info', text: '가입일 변경: 2026-10-01 → 2026-10-02' },
+  { at: '2026-12-06T00:00:00Z', type: 'deactivate', text: '비활성화 (2026-12-06 · 다음 달부터 정기회비 대상 제외)' },
+  { at: '2026-12-07T00:00:00Z', type: 'exemption', text: '정기회비 면제 변경: 없음 → 2027-01~2027-02 면제' },
+  { at: '2026-12-08T00:00:00Z', type: 'reactivate', text: '다시 활성화' },
+  { at: '2026-12-09T00:00:00Z', type: 'log', text: '무관한 감사 기록' },
+];
+const mig = migrateMemberChangeLogs(mixedLogs);
+ok('v0.4.11 마이그레이션: 혼합 직책+파트는 직책 변경만 보존', mig[0].type === 'role' && mig[0].text === '직책 변경: 단장 → 단장, 고문' && mig[0].at === mixedLogs[0].at, mig[0]);
+ok('v0.4.11 마이그레이션: 직책이 바뀐 항목(단장→고문) 보존', mig[1].text === '직책 변경: 단장 → 고문', mig[1]);
+ok('v0.4.11 마이그레이션: 파트만 바뀐 항목·이름·가입일 변경 제거', !mig.some((x) => /파트 변경|일렉 → 드럼|이름 변경|가입일 변경/.test(x.text)), mig.map((x) => x.text));
+ok('v0.4.11 마이그레이션: 비활성화·면제·재활성화·무관한 기록 보존', mig.some((x) => x.type === 'deactivate') && mig.some((x) => x.type === 'exemption') && mig.some((x) => x.type === 'reactivate') && mig.some((x) => x.type === 'log' && x.text === '무관한 감사 기록') && mig.length === 6, mig.length);
+ok('v0.4.11 마이그레이션: 두 번 실행해도 결과 동일(멱등)', eq(mig, migrateMemberChangeLogs(mig)));
+const sMig = newStore();
+const migM = sMig.addMember({ name: '정리대상', joined: '2026-10-01', role: '일렉' });
+sMig.updateMember(migM.id, { role: '일렉, 고문' });
+sMig.memberById(migM.id).changeLogs.push({ at: '2026-11-01T00:00:00Z', type: 'role', text: '직책·파트 변경: 일렉 → 드럼' });
+sMig.memberById(migM.id).changeLogs.push({ at: '2026-11-02T00:00:00Z', type: 'info', text: '이름 변경: 정리대상 → 정리후' });
+const preview = sMig.migrateMemberLogs({ apply: false });
+ok('v0.4.11 마이그레이션 미리보기는 기기 데이터를 바꾸지 않음', preview.changed === 1 && sMig.memberById(migM.id).changeLogs.length === 3, preview);
+const applied = sMig.migrateMemberLogs({ apply: true });
+const migMAfter = sMig.memberById(migM.id);
+ok('v0.4.11 마이그레이션 적용: 파트·이름 로그 제거, 직책 로그·현재 파트는 보존', applied.changed === 1 && migMAfter.changeLogs.length === 1 && migMAfter.changeLogs[0].text === '직책 변경: 없음 → 고문' && migMAfter.role === '일렉, 고문', [migMAfter.changeLogs, migMAfter.role]);
 
 (async () => {
   await testFetch();

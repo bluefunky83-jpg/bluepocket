@@ -1,0 +1,1185 @@
+#!/usr/bin/env python3
+"""블루포켓 v0.4.11 UI 통합 검증 — 6차 수정 10건.
+
+검증 항목(실제 앱 코드, 로컬 mock Apps Script):
+  1. 회원명단 우상단 이번달회비 버튼 제거 → '이번 달 회비' 요약 카드가 기존 모달을 연다(동적 금액)
+  2. 재실행 시 홈·현재 월, 다른 월 탭 진입 시 현재 월로 리셋(활성 탭 내 이동 유지·연도 경계)
+  3. 월 이동 좌우 스와이프(화살표·세로 스크롤 유지·오작동 방지·1~12월 경계)
+  4. 지출 카드 수정/삭제 아이콘 영수증 유무와 무관하게 오른쪽 끝 정렬
+  5. 지출 카드 기본 접힘 아코디언(카드별 독립·내부 버튼 클릭 시 토글 방지)
+  6. 회비 탭 연/월 전체 회비 수입 = 홈 총수입·월수입(정기+비정기+특별+기타 M00, 실제 입금일)
+  7. 회원 변경 로그 직책만 기록(파트·이름·가입일 미기록)
+  8. Durable outbox: 전송 전 영속화·전송 중 강제종료 복구·응답 유실·오프라인/수동 재시도만·
+     동시 수정 직렬화·구버전 재시도 차단·중복 재시도 멱등·기존 pending 마이그레이션
+  9. 영수증 교체: 교체 성공·구 캐시 무효화·구 파일 휴지통·실패 시 pending/기존 참조 보존·
+     응답 유실 재사용·정리 실패·base 불일치 차단·타기기 새 파일
+ 10. 지출 부분 수정 보존·저장 실패 시 로컬 대기/서버 이전 상태 유지·재시도 반영
+"""
+import base64
+import copy
+import functools
+import http.server
+import io
+import json
+import pathlib
+import shutil
+import socket
+import tempfile
+import threading
+import time
+
+from PIL import Image
+from playwright.sync_api import sync_playwright
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def jpeg_data_url(color=(230, 120, 40), size=(1200, 800)):
+    img = Image.new("RGB", size, color)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=90)
+    return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+def make_receipt_file(path, color):
+    Image.new("RGB", (1200, 800), color).save(str(path), format="JPEG", quality=92)
+
+
+class Stale(Exception):
+    pass
+
+
+class MockApi:
+    def __init__(self, fx):
+        self.lock = threading.Lock()
+        self.calls = []
+        self.meta = copy.deepcopy(fx["meta"])
+        self.settings = copy.deepcopy(fx.get("settings", {}))
+        self.op_state = copy.deepcopy(fx.get("opState", {}))
+        self.members = copy.deepcopy(fx["members"])
+        self.events = copy.deepcopy(fx.get("events", []))
+        self.payments = {p["id"]: copy.deepcopy(p) for p in fx.get("payments", [])}
+        self.expense_rows = {}
+        self.items = []
+        self.receipt_ops = {}
+        self.files = {}
+        for fid, data in fx.get("receipt_files", {}).items():
+            self.files[fid] = {"dataUrl": data, "trashed": False}
+        for e in fx.get("expenses", []):
+            self._store_expense(e)
+        self.upload_created = 0
+        self.uploads_by_expense = {}
+        self.calls_by_action = {}
+        # fault injection
+        self.offline_all = False
+        self.fail_counts = {}
+        self.fail_predicates = {}
+        self.response_lost_pred = None
+        self.delays = {}
+        self.fail_trash = False
+        self.reject_empty_token = True
+
+    def _store_expense(self, e):
+        eid = e["id"]
+        menus = e.get("menus") or []
+        item_model = any(isinstance(m, dict) and "discount" in m and m.get("discount") is not None for m in menus)
+        self.items = [it for it in self.items if it[0] != eid]
+        seq = 1
+        for m in menus:
+            mseq = seq
+            seq += 1
+            self.items.append([eid, mseq, "menu", "", m.get("name", ""), int(m.get("unitPrice") or 0), int(m.get("qty") or 0),
+                               int(m.get("discount") or 0) if item_model else ""])
+            for o in (m.get("options") or []):
+                self.items.append([eid, seq, "option", mseq, o.get("name", ""), int(o.get("unitPrice") or 0), int(o.get("qty") or 0), ""])
+                seq += 1
+        rid = ""
+        receipt = e.get("receipt")
+        if isinstance(receipt, dict) and receipt.get("id"):
+            rid = str(receipt["id"])
+            if rid not in self.files:
+                self.files[rid] = {"dataUrl": jpeg_data_url(), "trashed": False}
+        self.expense_rows[eid] = {
+            "id": eid, "date": e.get("date"), "vendor": e.get("vendor", ""), "memo": e.get("memo", ""),
+            "total": int(e.get("total", e.get("totalOnly", 0))), "receipt_id": rid,
+            "source": e.get("source", "manual"), "needsDetails": bool(e.get("needsDetails")),
+            "deliveryFee": int(e.get("deliveryFee") or 0),
+            "discount": 0 if item_model else int(e.get("discount") or 0),
+            "discountApplied": False if item_model else bool(e.get("discountApplied")),
+            "category": e.get("category", ""),
+        }
+
+    def state_expenses(self):
+        out = []
+        for eid, row in self.expense_rows.items():
+            own = [it for it in self.items if it[0] == eid]
+            menus = []
+            for it in sorted([x for x in own if x[2] == "menu"], key=lambda x: x[1]):
+                menu = {
+                    "id": "M%d" % it[1], "name": it[4], "qty": it[6], "unitPrice": it[5],
+                    "options": [
+                        {"id": "O%d" % o[1], "name": o[4], "qty": o[6], "unitPrice": o[5]}
+                        for o in sorted([x for x in own if x[2] == "option" and x[3] == it[1]], key=lambda x: x[1])
+                    ],
+                }
+                if it[7] != "" and it[7] is not None:
+                    menu["discount"] = int(it[7])
+                menus.append(menu)
+            receipt = None
+            if row["receipt_id"] and row["receipt_id"] in self.files and not self.files[row["receipt_id"]]["trashed"]:
+                receipt = {"id": row["receipt_id"], "width": None, "height": None, "bytes": None, "capturedAt": None}
+            out.append({
+                "id": eid, "date": row["date"], "vendor": row["vendor"], "memo": row["memo"], "menus": menus,
+                "deliveryFee": row["deliveryFee"], "discount": row["discount"], "discountApplied": row["discountApplied"],
+                "category": row["category"] or None, "totalOnly": 0 if menus else row["total"], "receipt": receipt,
+                "total": row["total"], "source": row["source"], "needsDetails": row["needsDetails"],
+            })
+        return out
+
+    def record(self, action, payload, raw):
+        self.calls.append((time.time(), action, copy.deepcopy(payload), copy.deepcopy(raw)))
+        self.calls_by_action[action] = self.calls_by_action.get(action, 0) + 1
+
+    def calls_of(self, action):
+        with self.lock:
+            return [c for c in self.calls if c[1] == action]
+
+    def should_fail(self, action, payload):
+        if self.offline_all:
+            return True
+        pred = self.fail_predicates.get(action)
+        if pred and pred(payload):
+            return True
+        if self.fail_counts.get(action, 0) > 0:
+            self.fail_counts[action] -= 1
+            return True
+        return False
+
+    def guard(self, key, payload):
+        op_id = str(payload.get("opId") or "")
+        rev = payload.get("rev")
+        rev = int(rev) if rev is not None and rev != "" else None
+        cur = self.op_state.get(key)
+        if op_id:
+            if cur and cur.get("opId") == op_id:
+                return {"key": key, "opId": op_id, "rev": rev, "cur": cur, "dup": True}
+            if cur and cur.get("rev") is not None and (rev is None or rev <= int(cur["rev"])):
+                raise Stale()
+        return {"key": key, "opId": op_id, "rev": rev, "cur": cur, "dup": False}
+
+    def commit(self, g, extra=None):
+        if not g["opId"] and g["rev"] is None:
+            # legacy write still bumps a synthetic revision
+            base = int((g["cur"] or {}).get("rev") or 0)
+            self.op_state[g["key"]] = {"opId": "", "rev": base + 1}
+            return
+        base = int((g["cur"] or {}).get("rev") or 0)
+        st = {"opId": g["opId"], "rev": g["rev"] if g["rev"] is not None else base + 1}
+        if extra:
+            st.update(extra)
+        self.op_state[g["key"]] = st
+
+    def handle(self, req):
+        action = req.get("action")
+        payload = req.get("payload") or {}
+        with self.lock:
+            self.record(action, payload, req)
+            if self.reject_empty_token and not req.get("token") and not req.get("idToken"):
+                return {"ok": False, "error": "FORBIDDEN_TOKEN", "message": "토큰이 없습니다"}
+        delay = self.delays.get(action, 0)
+        if delay:
+            time.sleep(delay)
+        with self.lock:
+            if self.should_fail(action, payload):
+                return {"ok": False, "error": "NETWORK", "message": "네트워크 오류"}
+        lost = False
+        if self.response_lost_pred and action != "state":
+            try:
+                lost = bool(self.response_lost_pred(action, payload))
+            except Exception:
+                lost = False
+        try:
+            with self.lock:
+                data = self.apply(action, payload)
+        except Stale:
+            return {"ok": False, "error": "STALE_REVISION", "message": "더 최신 저장이 있습니다"}
+        except ValueError as e:
+            code = str(e)
+            msg = "mock failure"
+            if code == "RECEIPT_BASE_MISMATCH":
+                msg = "영수증 기준 파일이 서버와 다릅니다"
+            return {"ok": False, "error": code, "message": msg}
+        if lost:
+            return {"ok": False, "error": "NETWORK_LOST", "message": "응답을 받지 못했습니다"}
+        return {"ok": True, "data": data}
+
+    def alive_file(self, fid):
+        return bool(fid) and fid in self.files and not self.files[fid]["trashed"]
+
+    def apply(self, action, payload):
+        if action == "state":
+            settings = copy.deepcopy(self.settings)
+            settings["opState"] = copy.deepcopy(self.op_state)
+            return {
+                "meta": dict(self.meta, buildVersion="v0.4.11"), "settings": settings,
+                "members": self.members, "events": self.events, "payments": list(self.payments.values()),
+                "expenses": self.state_expenses(), "notices": [], "rejections": [], "handovers": [],
+                "bankAlerts": [], "viewer": {"memberId": "M01", "isTreasurer": True, "status": "active"},
+            }
+        if action == "me":
+            return {"name": "테스터", "email": "tester@example.com"}
+        if action == "payments.save":
+            p = copy.deepcopy(payload)
+            pid = str(p.get("id") or ("P%03d" % (len(self.payments) + 1)))
+            p["id"] = pid
+            g = self.guard("payments:" + pid, p)
+            if g["dup"]:
+                return {"id": pid, "duplicate": True}
+            p.pop("opId", None)
+            p.pop("rev", None)
+            self.payments[pid] = p
+            self.commit(g, {"result": {"id": pid}})
+            return {"id": pid}
+        if action == "payments.delete":
+            pid = str(payload.get("id") or "")
+            g = self.guard("payments:" + pid, payload)
+            if g["dup"]:
+                return {"deleted": True, "duplicate": True}
+            if pid not in self.payments:
+                raise ValueError("NOT_FOUND")
+            self.payments.pop(pid, None)
+            self.commit(g, {"deleted": True})
+            return {"deleted": True}
+        if action == "expenses.save":
+            e = copy.deepcopy(payload)
+            eid = str(e.get("id") or ("E%03d" % (len(self.expense_rows) + 1)))
+            e["id"] = eid
+            g = self.guard("expenses:" + eid, e)
+            if g["dup"]:
+                cur = self.expense_rows.get(eid, {})
+                return {"id": eid, "total": cur.get("total"), "duplicate": True}
+            menus = e.get("menus") or []
+            item_model = any(isinstance(m, dict) and "discount" in m and m.get("discount") is not None for m in menus)
+            total = 0
+            for m in menus:
+                sub = int(m.get("unitPrice") or 0) * int(m.get("qty") or 0) + sum(int(o.get("unitPrice") or 0) * int(o.get("qty") or 0) for o in (m.get("options") or []))
+                total += sub - (int(m.get("discount") or 0) if item_model else 0)
+            total = (total + int(e.get("deliveryFee") or 0) - (0 if item_model else int(e.get("discount") or 0))) if menus else int(e.get("totalOnly") or e.get("total") or 0)
+            e["total"] = total
+            prev = self.expense_rows.get(eid, {})
+            receipt_id = prev.get("receipt_id", "")
+            saved = dict(e)
+            saved["receipt"] = None
+            self._store_expense(saved)
+            self.expense_rows[eid]["receipt_id"] = receipt_id
+            self.commit(g, {"result": {"id": eid, "total": total}})
+            return {"id": eid, "total": total}
+        if action == "expenses.delete":
+            eid = str(payload.get("id") or "")
+            g = self.guard("expenses:" + eid, payload)
+            if g["dup"]:
+                return {"deleted": True, "duplicate": True}
+            if eid not in self.expense_rows:
+                raise ValueError("NOT_FOUND")
+            self.expense_rows.pop(eid, None)
+            self.items = [it for it in self.items if it[0] != eid]
+            self.commit(g, {"deleted": True})
+            return {"deleted": True}
+        if action == "receipts.upload":
+            eid = str(payload.get("expenseId") or "")
+            if eid not in self.expense_rows:
+                raise ValueError("NOT_FOUND")
+            op_id = str(payload.get("opId") or "")
+            has_base = "baseFileId" in payload
+            base = str(payload.get("baseFileId") or "")
+            row = self.expense_rows[eid]
+            cur_id = str(row.get("receipt_id") or "")
+            st = self.receipt_ops.get(eid)
+            if op_id and st and st.get("opId") == op_id and self.alive_file(st.get("fileId")):
+                if cur_id != st["fileId"]:
+                    row["receipt_id"] = st["fileId"]
+                return {"fileId": st["fileId"], "reused": True, "opId": op_id}
+            cur_alive = self.alive_file(cur_id)
+            if op_id:
+                if cur_alive and has_base and base != cur_id:
+                    raise ValueError("RECEIPT_BASE_MISMATCH")
+            elif cur_alive:
+                return {"fileId": cur_id, "reused": True}
+            old_id = cur_id if cur_alive else ""
+            self.upload_created += 1
+            fid = "FILE%d" % (100 + self.upload_created)
+            self.files[fid] = {"dataUrl": payload.get("dataUrl") or "", "trashed": False}
+            row["receipt_id"] = fid
+            self.uploads_by_expense.setdefault(eid, []).append(fid)
+            self.receipt_ops[eid] = {"opId": op_id, "fileId": fid}
+            trash_old = False
+            cleanup_failed = False
+            if old_id and old_id != fid:
+                if self.fail_trash:
+                    cleanup_failed = True
+                else:
+                    self.files[old_id]["trashed"] = True
+                    trash_old = True
+            return {"fileId": fid, "opId": op_id, "reused": False,
+                    "replacedFileId": old_id if old_id and old_id != fid else "",
+                    "trashOld": trash_old, "cleanupFailed": cleanup_failed}
+        if action == "receipts.get":
+            eid = str(payload.get("expenseId") or "")
+            row = self.expense_rows.get(eid)
+            if not row or not self.alive_file(row.get("receipt_id")):
+                raise ValueError("NOT_FOUND")
+            fid = row["receipt_id"]
+            return {"mime": "image/jpeg", "dataUrl": self.files[fid]["dataUrl"]}
+        if action in ("members.save", "members.v2.save"):
+            p = copy.deepcopy(payload)
+            if p.get("id"):
+                cur = next((m for m in self.members if m["id"] == p["id"]), None)
+                if cur:
+                    for k in ("name", "joined", "role", "note", "exemptRegular", "exemptFrom", "exemptTo", "exemptPeriods"):
+                        if k in p:
+                            cur[k] = p[k]
+                    return {"id": cur["id"], "role": cur.get("role")}
+            new_id = "M%02dS" % (len(self.members) + 1)
+            self.members.append({"id": new_id, "name": p.get("name"), "email": "", "role": p.get("role") or "멤버",
+                                 "status": "active", "joined": p.get("joined"), "left": None,
+                                 "exemptRegular": bool(p.get("exemptRegular")), "exemptFrom": p.get("exemptFrom"),
+                                 "exemptTo": p.get("exemptTo"), "exemptPeriods": p.get("exemptPeriods") or [],
+                                 "treasurer": False})
+            return {"id": new_id}
+        if action == "members.approve":
+            m = next((x for x in self.members if x["id"] == payload.get("id")), None)
+            if m:
+                m["status"] = "active"; m["left"] = None
+            return {"id": payload.get("id")}
+        if action == "members.leave":
+            m = next((x for x in self.members if x["id"] == payload.get("id")), None)
+            if m:
+                m["status"] = "left"; m["left"] = "2026-12-22"
+            return {"id": payload.get("id")}
+        if action == "dues.save":
+            self.settings["duesHistory"] = copy.deepcopy(payload.get("duesHistory"))
+            self.settings["duesChangeLog"] = copy.deepcopy(payload.get("duesChangeLog") or [])
+            return {"duesHistory": payload.get("duesHistory"), "duesChangeLog": payload.get("duesChangeLog")}
+        if action in ("events.save", "events.delete", "bankAlerts.save", "bankAlerts.delete"):
+            return {"ok": True}
+        return {}
+
+    def other_device_expense(self, eid, memo, rev, op_id="other-device-op"):
+        with self.lock:
+            self.expense_rows[eid]["memo"] = memo
+            for it in self.items:
+                pass
+            cur = self.op_state.get("expenses:" + eid, {})
+            self.op_state["expenses:" + eid] = {"opId": op_id, "rev": rev,
+                                               "result": {"id": eid, "total": self.expense_rows[eid]["total"]}}
+            return cur
+
+
+class MockHandler(http.server.BaseHTTPRequestHandler):
+    def _cors(self):
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Headers", "*")
+        self.send_header("Access-Control-Allow-Methods", "POST, OPTIONS")
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self._cors()
+        self.end_headers()
+
+    def do_POST(self):
+        length = int(self.headers.get("content-length") or 0)
+        raw = self.rfile.read(length)
+        try:
+            req = json.loads(raw.decode("utf-8"))
+        except Exception:
+            req = {}
+        resp = self.server.mock.handle(req)
+        body = json.dumps(resp, ensure_ascii=False).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self._cors()
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *a, **k):
+        pass
+
+
+def fixture():
+    return {
+        "meta": {"band": "테스트밴드", "year": 2026, "schemaVersion": 2, "version": "1",
+                 "storage": {"sheetId": "S1", "receiptFolderId": "F1", "ownerEmail": "tester@example.com"},
+                 "dataMode": "connected", "buildVersion": "v0.4.11"},
+        "settings": {
+            "regularDues": 20000,
+            "duesHistory": [{"from": "2026-10", "amount": 25000, "at": "", "note": ""},
+                            {"from": "2027-01", "amount": 40000, "at": "", "note": ""}],
+            "duesChangeLog": [],
+        },
+        "members": [
+            {"id": "M01", "name": "테스터", "email": "", "role": "총무", "status": "active", "joined": "2026-10-01",
+             "left": None, "exemptRegular": False, "exemptFrom": None, "exemptTo": None, "treasurer": True},
+            {"id": "M02", "name": "김테스트", "email": "", "role": "일렉, 단장", "status": "active", "joined": "2026-10-01",
+             "left": None, "exemptRegular": False, "exemptFrom": None, "exemptTo": None, "treasurer": False},
+            {"id": "M03", "name": "박테스트", "email": "", "role": "건반", "status": "active", "joined": "2026-10-01",
+             "left": None, "exemptRegular": False, "exemptFrom": "2027-01", "exemptTo": "2027-03", "treasurer": False,
+             "changeLogs": [{"at": "2026-12-01T00:00:00.000Z", "type": "exemption", "text": "정기회비 면제 변경: 없음 → 2027-01~2027-03 면제"},
+                            {"at": "2026-12-02T00:00:00.000Z", "type": "role", "text": "직책·파트 변경: 일렉 → 드럼"}]},
+            {"id": "M05", "name": "오래전탈퇴", "email": "", "role": "드럼", "status": "left", "joined": "2026-10-01",
+             "left": "2026-10-15", "exemptRegular": False, "exemptFrom": None, "exemptTo": None, "treasurer": False},
+            {"id": "M00", "name": "기타수입", "email": "", "role": "시스템", "status": "system", "joined": "2026-10-01",
+             "left": None, "exemptRegular": True, "treasurer": False},
+        ],
+        "events": [
+            {"id": "EV1", "name": "송년회", "date": "2026-12-15", "amount": 15000, "attendees": ["M01", "M02"], "memo": ""},
+        ],
+        "payments": [
+            {"id": "P001", "memberId": "M02", "kind": "regular", "eventId": "", "paidAt": "2026-11-02", "amount": 40000,
+             "allocations": [{"period": "2026-10", "amount": 20000}, {"period": "2026-11", "amount": 20000}], "memo": "기존 정기"},
+            {"id": "P002", "memberId": "M02", "kind": "other", "eventId": "", "paidAt": "2026-12-02", "amount": 3000,
+             "allocations": [], "memo": "기존 비정기"},
+            {"id": "P003", "memberId": "M01", "kind": "special", "eventId": "EV1", "paidAt": "2026-12-15", "amount": 15000,
+             "allocations": [], "memo": "송년회 회비"},
+            {"id": "P004", "memberId": "M00", "kind": "other", "eventId": "", "paidAt": "2026-12-05", "amount": 23,
+             "allocations": [], "memo": "이자"},
+            {"id": "P005", "memberId": "M03", "kind": "regular", "eventId": "", "paidAt": "2026-11-10", "amount": 20000,
+             "allocations": [{"period": "2026-11", "amount": 20000}], "memo": "11월 정기"},
+            {"id": "P006", "memberId": "M02", "kind": "regular", "eventId": "", "paidAt": "2025-12-30", "amount": 20000,
+             "allocations": [{"period": "2025-12", "amount": 20000}], "memo": "전년도 정기"},
+        ],
+        "receipt_files": {"FILE1": jpeg_data_url((20, 80, 200)), "OTHERFILE": jpeg_data_url((200, 20, 20))},
+        "expenses": [
+            {"id": "E001", "date": "2026-12-10", "vendor": "테스트마트", "memo": "회의용 간식",
+             "menus": [
+                 {"id": "M1", "name": "생수", "qty": 2, "unitPrice": 1000, "options": [], "discount": 0},
+                 {"id": "M2", "name": "김밥", "qty": 2, "unitPrice": 3000, "options": [{"id": "O1", "name": "소스", "qty": 1, "unitPrice": 500}], "discount": 500},
+             ],
+             "deliveryFee": 1000, "discount": 0, "discountApplied": False, "total": 9000,
+             "receipt": None, "source": "manual", "needsDetails": False, "category": "regular"},
+            {"id": "E002", "date": "2026-12-11", "vendor": "영수증가게", "memo": "",
+             "menus": [{"id": "M1", "name": "김밥", "qty": 1, "unitPrice": 5000, "options": [], "discount": 0}],
+             "deliveryFee": 0, "discount": 0, "discountApplied": False, "total": 5000,
+             "receipt": {"id": "FILE1", "width": 800, "height": 600, "bytes": 12345, "capturedAt": "2026-12-11T10:00:00Z"},
+             "source": "manual", "needsDetails": False, "category": "irregular"},
+            {"id": "E003", "date": "2026-12-12", "vendor": "지출가게", "memo": "",
+             "menus": [{"id": "M1", "name": "종이컵", "qty": 1, "unitPrice": 3000, "options": [], "discount": 0}],
+             "deliveryFee": 0, "discount": 0, "discountApplied": False, "total": 3000,
+             "receipt": None, "source": "manual", "needsDetails": False, "category": "general"},
+        ],
+    }
+
+
+class Checker:
+    def __init__(self):
+        self.results = []
+
+    def ok(self, name, cond, detail=""):
+        self.results.append((name, bool(cond), str(detail)))
+        print(("PASS " if cond else "FAIL ") + name + ((" — " + str(detail)[:400]) if detail else ""))
+
+    def failed(self):
+        return [r for r in self.results if not r[1]]
+
+
+def wait_until(fn, timeout=8.0, interval=0.12):
+    end = time.time() + timeout
+    last = None
+    while time.time() < end:
+        try:
+            v = fn()
+            if v:
+                return v
+            last = v
+        except Exception as e:
+            last = e
+        time.sleep(interval)
+    return last
+
+
+def wait_inflight_done(page, timeout=8.0):
+    try:
+        return wait_until(lambda: page.evaluate("!!window.__bp && window.__bp.bgState.inflight === 0"), timeout, 0.1)
+    except Exception:
+        return False
+
+
+def wait_synced(page, timeout=8.0):
+    def settled():
+        return page.evaluate("!!window.__bp && window.__bp.bgState.inflight === 0 && window.__bp.readOutbox().length === 0 && document.getElementById('sync-status').hidden")
+    return wait_until(settled, timeout, 0.12)
+
+
+def wait_boot(page, timeout=10.0):
+    page.wait_for_function("window.__bp && !document.getElementById('app').hidden", timeout=int(timeout * 1000))
+
+
+def load_app(page, base, mock_port, token="test-token", fresh=True):
+    page.goto(base + "/index.html")
+    page.wait_for_timeout(150)
+    if fresh:
+        page.evaluate(
+            """(args) => {
+                localStorage.clear();
+                localStorage.setItem('bluepocket.connection.v1', JSON.stringify({
+                    appsScriptUrl: args.url, treasurerToken: args.token, mode: 'connected'
+                }));
+                localStorage.setItem('bluepocket.settings', JSON.stringify({
+                    theme: 'dark', scale: '1.0', treasurerOnly: true, showHiddenMenus: false
+                }));
+            }""",
+            {"url": "http://127.0.0.1:%d/exec" % mock_port, "token": token},
+        )
+    page.reload()
+    wait_boot(page)
+    wait_synced(page, 8)
+
+
+def open_tab(page, tab):
+    page.click('.tab[data-tab="%s"]' % tab)
+    page.wait_for_timeout(180)
+
+
+def period_of(page):
+    return page.evaluate("({tab: window.__bp.ui.tab, home: window.__bp.ui.homePeriod, dues: window.__bp.ui.duesPeriod, expense: window.__bp.ui.expensePeriod})")
+
+
+def swipe(page, selector, dx, dy=0, steps=4):
+    box = page.locator(selector).bounding_box()
+    cx = box["x"] + box["width"] / 2
+    cy = box["y"] + box["height"] / 2
+    page.mouse.move(cx, cy)
+    page.mouse.down()
+    for i in range(1, steps + 1):
+        page.mouse.move(cx + dx * i / steps, cy + dy * i / steps)
+    page.mouse.up()
+    page.wait_for_timeout(180)
+
+
+def outbox_entries(page):
+    return page.evaluate("window.__bp.readOutbox()")
+
+
+def main():
+    fx = fixture()
+    mock = MockApi(fx)
+    mock_port = free_port()
+    mock_server = http.server.ThreadingHTTPServer(("127.0.0.1", mock_port), MockHandler)
+    mock_server.mock = mock
+    threading.Thread(target=mock_server.serve_forever, daemon=True).start()
+
+    app_port = free_port()
+    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(ROOT))
+    app_server = http.server.ThreadingHTTPServer(("127.0.0.1", app_port), handler)
+    app_server.log_message = lambda *a, **k: None
+    threading.Thread(target=app_server.serve_forever, daemon=True).start()
+
+    chk = Checker()
+    errors = []
+    tmpdir = pathlib.Path(tempfile.mkdtemp(prefix="bp_v0411_"))
+    r1 = tmpdir / "r1.jpg"; make_receipt_file(r1, (20, 200, 60))
+    r2 = tmpdir / "r2.jpg"; make_receipt_file(r2, (200, 200, 20))
+    r3 = tmpdir / "r3.jpg"; make_receipt_file(r3, (120, 20, 200))
+    r4 = tmpdir / "r4.jpg"; make_receipt_file(r4, (20, 200, 200))
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch()
+            context = browser.new_context(viewport={"width": 390, "height": 844}, service_workers="block")
+            page = context.new_page()
+            page.on("pageerror", lambda e: errors.append(str(e)))
+            base = "http://127.0.0.1:%d" % app_port
+            load_app(page, base, mock_port)
+
+            # =========================================================
+            # Item 1. 회원명단 '이번 달 회비' 요약 카드 → 정기회비 모달
+            # =========================================================
+            open_tab(page, "members")
+            item1 = page.evaluate(
+                """() => {
+                    const headBtn = document.querySelector('.members-head [data-action]');
+                    const card = document.querySelector('.stat[data-action="open-dues-info"]');
+                    const view = document.getElementById('view').getBoundingClientRect();
+                    const cr = card ? card.getBoundingClientRect() : null;
+                    return { headBtn: !!headBtn, headText: document.querySelector('.members-head')?.innerText || '',
+                             hasCard: !!card, text: card ? card.innerText.replace(/\\n/g, ' ') : '',
+                             inGrid: !!(card && card.closest('.stat-grid')),
+                             right: cr ? view.right - cr.right : null, due: window.__bp.store.duesForPeriod('2026-12') };
+                }"""
+            )
+            chk.ok("1 회원명단 우상단 '이번달회비' 버튼 제거", not item1["headBtn"] and "이번달회비" not in page.inner_text("#view"), item1["headText"])
+            chk.ok("1 '이번 달 회비' 요약 카드가 클릭 가능·동적 금액 반영(25,000원)", item1["hasCard"] and item1["inGrid"] and "이번 달 회비" in item1["text"] and "25,000원" in item1["text"] and item1["due"] == 25000, item1)
+            page.click('.stat[data-action="open-dues-info"]')
+            page.wait_for_timeout(160)
+            chk.ok("1 요약 카드 탭 → 기존 정기회비 모달(적용월·금액 변경·변경 로그)", (not page.evaluate("document.getElementById('sheet').hidden")) and page.inner_text("#sheet-title") == "이번달회비" and "적용 시작월" in page.inner_text("#sheet-body") and "2026년 10월부터" in page.inner_text("#sheet-body") and "25,000원" in page.inner_text("#sheet-body") and page.locator('[data-action="edit-dues"]').count() > 0, page.inner_text("#sheet-body")[:180].replace("\n", " | "))
+            page.click("#sheet-close"); page.wait_for_timeout(80)
+
+            # =========================================================
+            # Item 2. 재실행=홈·현재 월 / 다른 월 탭 진입 시 현재 월 리셋 / 연도 경계
+            # =========================================================
+            open_tab(page, "dues")
+            page.click('[data-action="month"][data-scope="dues"][data-dir="-1"]')
+            page.wait_for_timeout(120)
+            chk.ok("2 활성 탭(회비) 안에서 월 이동은 유지(2026-11)", period_of(page)["dues"] == "2026-11" and "2026년 11월" in page.inner_text(".month-nav-label"))
+            open_tab(page, "expense")
+            chk.ok("2 다른 월 탭(지출) 진입 시 현재 달력 월(2026-12)로 리셋", period_of(page)["expense"] == "2026-12" and period_of(page)["dues"] == "2026-11")
+            page.click('[data-action="month"][data-scope="expense"][data-dir="-1"]'); page.wait_for_timeout(120)
+            chk.ok("2 지출 탭 안에서 과거 월 이동 유지(2026-11)", period_of(page)["expense"] == "2026-11")
+            open_tab(page, "members")
+            open_tab(page, "expense")
+            chk.ok("2 과거 월을 보던 탭을 다시 진입하면 현재 월(2026-12)로 리셋", period_of(page)["expense"] == "2026-12" and "2026년 12월" in page.inner_text(".month-nav-label"), period_of(page))
+            page.click('[data-action="month"][data-scope="expense"][data-dir="-1"]'); page.wait_for_timeout(120)
+            # 활성 탭에 머문 채 탭을 다시 눌러도(같은 탭) 월 유지
+            page.click('.tab[data-tab="expense"]'); page.wait_for_timeout(120)
+            chk.ok("2 활성 탭 자체를 다시 눌러도 의도적 월 이동 유지", period_of(page)["expense"] == "2026-11")
+            # 콜드 스타트: 지출 탭·과거 월 상태에서 재실행 → 홈·현재 월
+            page.evaluate("window.__bp.ui.tab = 'expense'; window.__bp.ui.expensePeriod = '2026-11'; window.__bp.ui.duesPeriod = '2026-10'; window.__bp.render();")
+            page.reload(); wait_boot(page); wait_synced(page, 6)
+            p2 = period_of(page)
+            chk.ok("2 앱 재실행(콜드 스타트) → 홈 탭·현재 달력 월(2026-12)로 열기", p2["tab"] == "home" and p2["expense"] == "2026-12" and p2["dues"] == "2026-12" and p2["home"] == "2026-12" and page.evaluate("document.querySelector('.tab[data-tab=\"home\"]').classList.contains('active')"), p2)
+            yb = page.evaluate("""() => ({
+                dec26: window.__bp.periodForToday('2026-12-22', 2026),
+                jan27: window.__bp.periodForToday('2027-01-05', 2026),
+                dec25: window.__bp.periodForToday('2025-12-31', 2026),
+                jan27self: window.__bp.periodForToday('2027-01-05', 2027)
+            })""")
+            chk.ok("2 연도 경계: 장부 연도 밖 달력 월은 유효 월(1~12월)로 고정", yb == {"dec26": "2026-12", "jan27": "2026-12", "dec25": "2026-01", "jan27self": "2027-01"}, yb)
+
+            # =========================================================
+            # Item 3. 월 이동 좌우 스와이프
+            # =========================================================
+            open_tab(page, "dues")
+            # 2026-12(12월 경계): 왼쪽(다음 달)으로 밀어도 이동 없음
+            swipe(page, '[data-month-nav="dues"]', -90)
+            chk.ok("3 12월에서 다음 달 스와이프 → 유효 기간 경계로 이동 없음", period_of(page)["dues"] == "2026-12")
+            # 오른쪽(이전 달)으로 밀기 → 2026-11
+            swipe(page, '[data-month-nav="dues"]', 90)
+            chk.ok("3 오른쪽 스와이프 → 이전 달(2026-11)", period_of(page)["dues"] == "2026-11" and "2026년 11월" in page.inner_text(".month-nav-label"))
+            # 세로 스크롤 의도(세로 이동 큼) → 이동 없음
+            swipe(page, '[data-month-nav="dues"]', 70, dy=120)
+            chk.ok("3 세로 스크롤 제스처는 월 이동으로 오인하지 않음", period_of(page)["dues"] == "2026-11")
+            # 짧은 가로 이동 → 이동 없음(오작동 방지)
+            swipe(page, '[data-month-nav="dues"]', -20)
+            chk.ok("3 짧은 가로 이동은 무시(오작동 방지)", period_of(page)["dues"] == "2026-11")
+            # 화살표 버튼 유지
+            page.click('[data-action="month"][data-scope="dues"][data-dir="-1"]'); page.wait_for_timeout(120)
+            chk.ok("3 화살표 버튼 유지(2026-10)", period_of(page)["dues"] == "2026-10")
+            # 1월 경계: 이전 달 스와이프 불가
+            page.evaluate("window.__bp.ui.duesPeriod = '2026-01'; window.__bp.render();")
+            page.wait_for_timeout(120)
+            swipe(page, '[data-month-nav="dues"]', 90)
+            chk.ok("3 1월에서 이전 달 스와이프 → 1월 경계 유지", period_of(page)["dues"] == "2026-01" and page.evaluate("document.querySelector('[data-action=\"month\"][data-scope=\"dues\"][data-dir=\"-1\"]').disabled"))
+            # 유효 범위 12월로 복귀
+            page.evaluate("window.__bp.ui.duesPeriod = '2026-12'; window.__bp.render();"); page.wait_for_timeout(100)
+
+            # =========================================================
+            # Item 4·5. 지출 카드 기본 접힘 아코디언·정렬
+            # =========================================================
+            open_tab(page, "expense")
+            cards = page.evaluate(
+                """() => [...document.querySelectorAll('.exp-card')].map(c => ({
+                    id: c.dataset.expId,
+                    collapsed: c.classList.contains('is-collapsed'),
+                    bodyHidden: c.querySelector('.exp-body').hidden,
+                    toggleVisible: !!c.querySelector('.exp-toggle') && c.querySelector('.exp-toggle').checkVisibility(),
+                    expanded: c.querySelector('.exp-toggle')?.getAttribute('aria-expanded'),
+                    headText: c.querySelector('.exp-head')?.innerText.replace(/\\n/g, ' '),
+                    allText: c.innerText.replace(/\\n/g, ' '),
+                    vendor: c.querySelector('.exp-vendor')?.innerText || '',
+                    badge: c.querySelector('.badge-cat')?.innerText || '',
+                    date: c.querySelector('.exp-meta')?.innerText || '',
+                    total: c.querySelector('.exp-total')?.innerText || ''
+                }))"""
+            )
+            chk.ok("5 지출 카드 기본 접힘(모든 카드 .exp-body 숨김·aria-expanded=false)", len(cards) == 3 and all(c["collapsed"] and c["bodyHidden"] and c["expanded"] == "false" for c in cards), cards)
+            chk.ok("5 접힌 카드에는 사용처·구분 배지·날짜·총액만 보이고 품목·메모·영수증·수정/삭제는 숨김", all(("생수" not in c["allText"] and "회의용 간식" not in c["allText"] and "영수증 보기" not in c["allText"] and "수정" not in c["allText"]) for c in cards) and all(c["vendor"] and c["badge"] and c["date"] and c["total"] for c in cards), [c["allText"] for c in cards])
+            # 카드별 독립 토글
+            page.click('.exp-card[data-exp-id="E001"] .exp-toggle'); page.wait_for_timeout(120)
+            st1 = page.evaluate("""() => ({open: ['E001','E002','E003'].map(id => { const c = document.querySelector('.exp-card[data-exp-id="'+id+'"]'); return [id, !c.querySelector('.exp-body').hidden, c.querySelector('.exp-toggle').getAttribute('aria-expanded')]; })})""")
+            chk.ok("5 카드 탭 → E001만 펼쳐짐(카드별 독립)", st1["open"] == [["E001", True, "true"], ["E002", False, "false"], ["E003", False, "false"]], st1)
+            e1_vis = page.evaluate("""() => { const c = document.querySelector('.exp-card[data-exp-id="E001"]'); return { text: c.innerText.replace(/\\n/g, ' '), hasReceiptBtn: !!c.querySelector('[data-action="view-receipt"]'), hasNoReceiptText: c.innerText.includes('영수증 없음'), hasItems: [...c.querySelectorAll('.items .item-name')].map(x => x.innerText), hasActions: !!c.querySelector('.exp-actions') && c.querySelector('.exp-actions').checkVisibility() }; }""")
+            chk.ok("5 펼치면 품목·옵션·할인 표시, 영수증 없음이면 영수증 버튼 없음·'영수증 없음' 문구 없음", "생수" in e1_vis["hasItems"] and "소스" in e1_vis["hasItems"] and "품목 할인" in e1_vis["text"] and not e1_vis["hasReceiptBtn"] and not e1_vis["hasNoReceiptText"] and e1_vis["hasActions"], e1_vis)
+            # 내부 버튼(수정) 클릭 시 카드 토글 방지
+            page.click('.exp-card[data-exp-id="E001"] [data-action="edit-expense"]')
+            page.wait_for_timeout(160)
+            chk.ok("5 내부 수정 버튼 클릭 → 지출 수정 모달, 카드는 펼침 유지(토글 방지)", page.inner_text("#sheet-title") == "지출 기록 수정" and page.evaluate("!document.querySelector('.exp-card[data-exp-id=\"E001\"] .exp-body').hidden"))
+            page.click("#sheet-close"); page.wait_for_timeout(100)
+            # E002 펼쳐서 영수증 버튼 클릭 → 영수증 모달, 카드 유지
+            page.click('.exp-card[data-exp-id="E002"] .exp-toggle'); page.wait_for_timeout(120)
+            page.click('[data-action="view-receipt"][data-id="E002"]')
+            loaded = wait_until(lambda: page.evaluate("(() => { const i = document.getElementById('zoom-img'); return !!(i && i.src && i.src.startsWith('blob:')); })()"), 4)
+            chk.ok("5 E002 영수증 보기 클릭 → 영수증 모달·카드 펼침 유지", loaded and page.evaluate("!document.querySelector('.exp-card[data-exp-id=\"E002\"] .exp-body').hidden"))
+            page.click("#sheet-close"); page.wait_for_timeout(100)
+            # Item 4: 수정·삭제 아이콘 오른쪽 끝 정렬(영수증 유무 무관)
+            align = page.evaluate(
+                """() => ['E001','E002'].map(id => {
+                    const c = document.querySelector('.exp-card[data-exp-id="'+id+'"]');
+                    const card = c.getBoundingClientRect();
+                    const act = c.querySelector('.exp-actions').getBoundingClientRect();
+                    const cs = getComputedStyle(c);
+                    const innerRight = card.right - parseFloat(cs.paddingRight) - parseFloat(cs.borderRightWidth);
+                    const editBtn = c.querySelector('[data-action="edit-expense"]').getBoundingClientRect();
+                    const delBtn = c.querySelector('[data-action="delete-expense"]').getBoundingClientRect();
+                    return { id, gap: Math.abs(innerRight - act.right), editRight: editBtn.right, delRight: delBtn.right, actLeft: act.left, cardLeft: card.left };
+                })"""
+            )
+            chk.ok("4 영수증 유무와 무관하게 수정·삭제 아이콘이 카드 오른쪽 끝에 정렬", all(a["gap"] <= 1.5 and a["delRight"] >= a["editRight"] - 0.5 for a in align) and abs(align[0]["gap"] - align[1]["gap"]) <= 0.5, align)
+            # 접기: 카드 헤더 다시 탭
+            page.click('.exp-card[data-exp-id="E001"] .exp-toggle'); page.wait_for_timeout(100)
+            chk.ok("5 카드 헤더 다시 탭 → 접힘 복귀", page.evaluate("document.querySelector('.exp-card[data-exp-id=\"E001\"] .exp-body').hidden"))
+
+            # =========================================================
+            # Item 6. 회비 탭 연/월 전체 회비 수입 = 홈 총수입·월수입
+            # =========================================================
+            open_tab(page, "home")
+            home_vals = page.evaluate("""() => { const rows = [...document.querySelectorAll('.annual-row')].map(r => r.innerText.replace(/\\n/g, ' ')); const stats = [...document.querySelectorAll('.stat')].map(s => s.innerText.replace(/\\n/g, ' ')); return { rows, stats, incomeTotal: window.__bp.store.compute().incomeTotal, decIncome: window.__bp.store.compute().months.find(m => m.period === '2026-12').income }; }""")
+            chk.ok("6 홈 연간 총수입·이번 달 수입 기준값(78,023원 / 18,023원)", home_vals["incomeTotal"] == 78023 and home_vals["decIncome"] == 18023 and any("78,023원" in r for r in home_vals["rows"]) and any("이번 달 수입" in s and "18,023원" in s for s in home_vals["stats"]), home_vals)
+            open_tab(page, "dues")
+            dues_stats = page.evaluate("[...document.querySelectorAll('.stat-grid .stat')].map(s => s.innerText.replace(/\\n/g, ' '))")
+            chk.ok("6 회비 탭 2026년 전체 회비 수입 78,023원·12월 18,023원(정기+비정기+특별+기타 M00)", any("2026년 전체 회비 수입" in s and "78,023원" in s for s in dues_stats) and any("12월 전체 회비 수입" in s and "18,023원" in s for s in dues_stats), dues_stats)
+            page.click('[data-action="month"][data-scope="dues"][data-dir="-1"]'); page.wait_for_timeout(120)
+            dues_nov = page.evaluate("[...document.querySelectorAll('.stat-grid .stat')].map(s => s.innerText.replace(/\\n/g, ' '))")
+            chk.ok("6 11월: 연 전체 78,023원·월 60,000원 = 홈 월수입", any("78,023원" in s for s in dues_nov) and any("11월 전체 회비 수입" in s and "60,000원" in s for s in dues_nov) and page.evaluate("window.__bp.store.compute().months.find(m => m.period === '2026-11').income") == 60000, dues_nov)
+            chk.ok("6 하단 당월 정기회비 요약은 별도 유지(전체 회비 수입과 분리)", page.evaluate("document.querySelector('.dues-amount')?.innerText.replace(/[^0-9]/g, '')") == str(page.evaluate("window.__bp.store.duesSummary('2026-11').amount")), page.inner_text(".dues-hero").replace("\n", " "))
+            # 정기회비 요약 금액(allocated)과 전체 회비 수입이 다름을 확인
+            chk.ok("6 월 전체 회비 수입(60,000)과 정기회비 배분 합계는 서로 다른 값(중복 합산 없음)", page.evaluate("window.__bp.store.duesSummary('2026-11').amount") != 60000)
+            page.evaluate("window.__bp.ui.duesPeriod = '2026-12'; window.__bp.render();"); page.wait_for_timeout(100)
+
+            # =========================================================
+            # Item 7. 회원 변경 로그 — 직책만 기록(파트·이름·가입일 미기록)
+            # =========================================================
+            open_tab(page, "members")
+            # 기존 합성 로그(M03: 면제+옛 파트 로그)는 아직 마이그레이션 전이므로 로그 모달에는 그대로 보인다.
+            m7 = page.evaluate(
+                """() => {
+                    const st = window.__bp.store;
+                    const m = st.addMember({ name: '로그검사', joined: '2026-10-01', role: '일렉' });
+                    const count = () => (st.memberById(m.id).changeLogs || []).length;
+                    const r = { id: m.id };
+                    st.updateMember(m.id, { role: '드럼' });
+                    r.afterPart = count();
+                    st.updateMember(m.id, { name: '로그검사2', joined: '2026-10-02' });
+                    r.afterNameJoin = count();
+                    st.updateMember(m.id, { role: '단장, 드럼' });
+                    r.afterPos = count(); r.log1 = (st.memberById(m.id).changeLogs || []).slice(-1)[0];
+                    st.updateMember(m.id, { role: '고문, 드럼' });
+                    r.afterPos2 = count(); r.log2 = (st.memberById(m.id).changeLogs || []).slice(-1)[0];
+                    st.updateMember(m.id, { role: '고문, 베이스' });
+                    r.afterPart2 = count();
+                    return r;
+                }"""
+            )
+            chk.ok("7 파트만 변경·이름·가입일 변경은 로그 없음", m7["afterPart"] == 0 and m7["afterNameJoin"] == 0 and m7["afterPart2"] == 2, m7)
+            chk.ok("7 직책 변경만 기록(없음→단장, 단장→고문)", m7["log1"]["type"] == "role" and m7["log1"]["text"] == "직책 변경: 없음 → 단장" and m7["log2"]["text"] == "직책 변경: 단장 → 고문" and "파트" not in m7["log1"]["text"] + m7["log2"]["text"], [m7["log1"], m7["log2"]])
+            page.evaluate("window.__bp.render()"); page.wait_for_timeout(120)
+            chk.ok("7 직책 로그가 생긴 회원만 명단에 로그 아이콘 표시", page.evaluate("(id) => !!document.querySelector('.member-row[data-id=\"' + id + '\"] .member-log-btn')", m7["id"]))
+
+            # =========================================================
+            # Item 8. Durable outbox — 전송 전 영속화·전송 중 강제종료
+            # =========================================================
+            mock.delays["payments.save"] = 2.5
+            open_tab(page, "dues")
+            page.click('[data-action="add-payment"]'); page.wait_for_timeout(160)
+            page.click('.member-chip[data-id="M02"]')
+            page.fill("#pay-paid-at", "2026-12-18")
+            page.fill("#pay-amount", "7000")
+            page.fill("#pay-memo", "전송중강제종료")
+            page.evaluate("document.querySelector('form[data-form=\"payment\"]').requestSubmit()")
+            wait_until(lambda: page.evaluate("document.getElementById('sheet').hidden"), 2)
+            # POST가 진행 중인 동안(응답 전) 이미 outbox에 영속화돼 있어야 한다
+            mid = page.evaluate("(() => { const o = window.__bp.readOutbox(); return { inflight: window.__bp.bgState.inflight, out: o.map(x => ({id:x.id, action:x.action, opId:x.opId, rev:x.rev, payload:x.payload, synced: !!window.__bp.store.payments().find(p=>p.memo==='전송중강제종료')})), raw: localStorage.getItem('bluepocket.outbox.v1') }; })()")
+            chk.ok("8 최초 백그라운드 전송 전에 outbox를 영속화(write-ahead, 응답 대기 중)", mid["inflight"] >= 1 and len(mid["out"]) == 1 and mid["out"][0]["action"] == "payments.save" and mid["out"][0]["opId"] and mid["out"][0]["rev"] == 1 and mid["out"][0]["payload"].get("memo") == "전송중강제종료" and mid["out"][0]["synced"], mid)
+            pending_pid = mid["out"][0]["payload"].get("id")
+            # 응답 전 강제 종료(재시작)
+            page.reload(); wait_boot(page); page.wait_for_timeout(450)
+            after_reload = page.evaluate("""(pid) => { const o = window.__bp.readOutbox(); return { out: o.length, action: o[0] && o[0].action, opId: o[0] && o[0].opId, local: !!window.__bp.store.payments().find(p => p.id === pid), memo: window.__bp.store.payments().find(p => p.id === pid)?.memo, tab: window.__bp.ui.tab, period: window.__bp.ui.expensePeriod }; }""", pending_pid)
+            chk.ok("8 전송 중 강제 종료 후 재시작: 로컬 변경·대기 항목 유지, 서버 refresh가 덮지 않음", after_reload["out"] == 1 and after_reload["action"] == "payments.save" and after_reload["local"] is True and after_reload["memo"] == "전송중강제종료" and after_reload["tab"] == "home" and after_reload["period"] == "2026-12", after_reload)
+            # 잠시 뒤 서버 요청이 처리되더라도 자동 재시도/refresh로 목록이 사라지면 안 된다
+            page.wait_for_timeout(2300)
+            mock.delays["payments.save"] = 0
+            still = page.evaluate("window.__bp.readOutbox().length")
+            # 원래 요청이 중단돼 서버에 없을 수도, 커밋됐을 수도 있다. 수동 재시도 후에는 정확히 1건.
+            open_tab(page, "settings")
+            page.evaluate("document.querySelector('details.acc-outbox').open = true"); page.wait_for_timeout(120)
+            out_txt = page.inner_text("details.acc-outbox")
+            chk.ok("8 실패·중단 항목은 수동 재시도만(상태 문구에 자동 재시도 안내 없음)", still == 1 and "재시도" in out_txt and "잠시 뒤" not in page.inner_text("#sync-status") + out_txt, (still, out_txt[:180].replace("\n", " | ")))
+            page.click('[data-action="retry-outbox"]')
+            wait_until(lambda: page.evaluate("window.__bp.readOutbox().length") == 0, 5)
+            wait_inflight_done(page, 4)
+            srv = [v for v in mock.payments.values() if v.get("id") == pending_pid]
+            chk.ok("8 수동 재시도 → 서버 성공 확인 후 제거·서버에 정확히 1건", page.evaluate("window.__bp.readOutbox().length") == 0 and len(srv) == 1 and srv[0].get("memo") == "전송중강제종료", srv)
+
+            # ---------- 8b. 응답 유실(서버 커밋 후 응답 없음) → 수동 재시도 중복 없음 ----------
+            mock.response_lost_pred = lambda action, payload: action == "payments.save" and payload.get("memo") == "응답유실입금"
+            open_tab(page, "dues")
+            page.click('[data-action="add-payment"]'); page.wait_for_timeout(150)
+            page.click('.member-chip[data-id="M02"]')
+            page.fill("#pay-paid-at", "2026-12-19")
+            page.fill("#pay-amount", "6000")
+            page.fill("#pay-memo", "응답유실입금")
+            page.evaluate("document.querySelector('form[data-form=\"payment\"]').requestSubmit()")
+            wait_until(lambda: page.evaluate("document.getElementById('sheet').hidden"), 2)
+            lost_entry = wait_until(lambda: page.evaluate("window.__bp.readOutbox().find(x => x.action === 'payments.save' && x.payload.memo === '응답유실입금')"), 4)
+            wait_inflight_done(page, 4)
+            lost_id = lost_entry["payload"]["id"] if lost_entry else None
+            srv_after_lost = [v for v in mock.payments.values() if v.get("id") == lost_id]
+            chk.ok("8 응답 유실: 서버에는 커밋됐지만 응답을 못 받아 대기 항목 유지(로컬은 즉시 저장)", len(srv_after_lost) == 1 and page.evaluate("window.__bp.readOutbox().length") >= 1 and bool(page.evaluate("window.__bp.store.payments().find(p => p.id === '%s')" % lost_id)), (len(srv_after_lost), len(outbox_entries(page))))
+            mock.response_lost_pred = None
+            open_tab(page, "settings")
+            page.evaluate("document.querySelector('details.acc-outbox').open = true"); page.wait_for_timeout(120)
+            page.click('[data-action="retry-outbox"]')
+            wait_until(lambda: page.evaluate("window.__bp.readOutbox().length") == 0, 5)
+            wait_inflight_done(page, 4)
+            same_id_calls = [v for v in mock.payments.values() if v.get("memo") == "응답유실입금"]
+            chk.ok("8 응답 유실 수동 재시도 → 같은 opId 중복 적용 없음(서버 1건 유지)·성공 후 제거", page.evaluate("window.__bp.readOutbox().length") == 0 and len(same_id_calls) == 1 and len([k for k in mock.payments if k == lost_id]) == 1, same_id_calls)
+
+            # ---------- 8c. 오프라인 저장 → 재시작 → 온라인 복귀해도 자동 재시도 없음 → 수동 재시도 ----------
+            mock.offline_all = True
+            open_tab(page, "dues")
+            page.click('[data-action="add-payment"]'); page.wait_for_timeout(150)
+            page.click('.member-chip[data-id="M02"]')
+            page.fill("#pay-paid-at", "2026-12-20")
+            page.fill("#pay-amount", "6500")
+            page.fill("#pay-memo", "오프라인입금")
+            page.evaluate("document.querySelector('form[data-form=\"payment\"]').requestSubmit()")
+            wait_until(lambda: page.evaluate("document.getElementById('sheet').hidden"), 2)
+            off_entry = wait_until(lambda: page.evaluate("window.__bp.readOutbox().find(x => x.action === 'payments.save' && x.payload.memo === '오프라인입금' && x.lastError)"), 4)
+            wait_inflight_done(page, 4)
+            chk.ok("8 오프라인 저장 → 로컬 즉시 저장·대기 항목(실패 사유)", bool(off_entry) and off_entry["lastError"] == "네트워크 오류" and page.evaluate("!!window.__bp.store.payments().find(p => p.memo === '오프라인입금')"), off_entry and off_entry.get("lastError"))
+            page.reload(); wait_boot(page); page.wait_for_timeout(400)
+            mock.offline_all = False
+            page.evaluate("window.dispatchEvent(new Event('online')); window.dispatchEvent(new Event('focus')); document.dispatchEvent(new Event('visibilitychange'));")
+            page.wait_for_timeout(1200)
+            chk.ok("8 재시작·온라인 복귀 뒤에도 자동 재시도 없음(대기 유지)", page.evaluate("window.__bp.readOutbox().length") == 1 and page.evaluate("window.__bp.readOutbox()[0].payload.memo === '오프라인입금'"))
+            open_tab(page, "settings")
+            page.evaluate("document.querySelector('details.acc-outbox').open = true"); page.wait_for_timeout(120)
+            page.click('[data-action="retry-outbox"]')
+            wait_until(lambda: page.evaluate("window.__bp.readOutbox().length") == 0, 5)
+            wait_inflight_done(page, 4)
+            chk.ok("8 수동 재시도 → 서버 반영·대기 제거", any(v.get("memo") == "오프라인입금" for v in mock.payments.values()) and page.evaluate("window.__bp.readOutbox().length") == 0)
+
+            # ---------- 8d. 동시 수정(빠른 연속 수정) 직렬화·최신 유지 ----------
+            open_tab(page, "expense")
+            page.evaluate("window.__bp.ui.expensePeriod = '2026-12'; window.__bp.render();"); page.wait_for_timeout(120)
+            mock.delays["expenses.save"] = 0.7
+            # 첫 번째 수정
+            page.evaluate("window.__bp.setExpenseCardOpen('E003', true)"); page.wait_for_timeout(80)
+            page.click('[data-action="edit-expense"][data-id="E003"]'); page.wait_for_timeout(150)
+            page.fill("#exp-memo", "동시수정1")
+            page.evaluate("document.querySelector('form[data-form=\"expense\"]').requestSubmit()")
+            wait_until(lambda: page.evaluate("document.getElementById('sheet').hidden"), 2)
+            first_entry = page.evaluate("window.__bp.readOutbox().find(x => x.action === 'expenses.save' && x.payload.id === 'E003')")
+            # 응답 전에 곧바로 두 번째 수정
+            page.evaluate("window.__bp.setExpenseCardOpen('E003', true)"); page.wait_for_timeout(80)
+            page.click('[data-action="edit-expense"][data-id="E003"]'); page.wait_for_timeout(120)
+            page.fill("#exp-memo", "동시수정2")
+            page.evaluate("document.querySelector('form[data-form=\"expense\"]').requestSubmit()")
+            wait_until(lambda: page.evaluate("document.getElementById('sheet').hidden"), 2)
+            mid2 = page.evaluate("window.__bp.readOutbox().filter(x => x.action === 'expenses.save' && x.payload.id === 'E003')")
+            chk.ok("8 같은 레코드 연속 수정은 대기 항목 1개로 최신 payload·새 opId·높은 rev로 교체", len(mid2) == 1 and mid2[0]["payload"]["memo"] == "동시수정2" and mid2[0]["opId"] != first_entry["opId"] and mid2[0]["rev"] > first_entry["rev"], (first_entry and [first_entry["opId"], first_entry["rev"]], mid2 and [(mid2[0]["opId"], mid2[0]["rev"])]))
+            wait_until(lambda: page.evaluate("window.__bp.readOutbox().length === 0 && window.__bp.bgState.inflight === 0"), 6)
+            mock.delays["expenses.save"] = 0
+            wait_inflight_done(page, 5)
+            erow = mock.expense_rows.get("E003", {})
+            chk.ok("8 동시 수정 직렬화 → 서버 최종값이 최신 수정(동시수정2), 대기 0", erow.get("memo") == "동시수정2" and page.evaluate("window.__bp.readOutbox().length") == 0, erow.get("memo"))
+
+            # ---------- 8e. 구버전(낮은 rev) 재시도 차단 ----------
+            mock.offline_all = True
+            page.evaluate("window.__bp.setExpenseCardOpen('E003', true)"); page.wait_for_timeout(80)
+            page.click('[data-action="edit-expense"][data-id="E003"]'); page.wait_for_timeout(150)
+            page.fill("#exp-memo", "구버전수정")
+            page.evaluate("document.querySelector('form[data-form=\"expense\"]').requestSubmit()")
+            wait_until(lambda: page.evaluate("document.getElementById('sheet').hidden"), 2)
+            stale_entry = wait_until(lambda: page.evaluate("window.__bp.readOutbox().find(x => x.action === 'expenses.save' && x.payload.memo === '구버전수정' && x.lastError)"), 4)
+            wait_inflight_done(page, 4)
+            mock.offline_all = False
+            # 다른 기기가 서버에 더 높은 rev(5)로 최신 수정을 저장한 상태를 만든다
+            mock.other_device_expense("E003", "최신서버수정", 5)
+            open_tab(page, "settings")
+            page.evaluate("document.querySelector('details.acc-outbox').open = true"); page.wait_for_timeout(120)
+            page.click('[data-action="retry-outbox"]')
+            wait_until(lambda: page.evaluate("window.__bp.readOutbox().length") == 0, 5)
+            wait_inflight_done(page, 4)
+            chk.ok("8 구버전 rev 재시도는 서버에서 거절되어 최신 서버 수정을 덮지 않음", mock.expense_rows["E003"]["memo"] == "최신서버수정" and page.evaluate("window.__bp.readOutbox().length") == 0, mock.expense_rows["E003"]["memo"])
+            # 서버 리비전을 동기화하면 다음 수정은 더 높은 rev로 성공
+            page.evaluate("window.__bp.refreshFromServer({quiet:true})")
+            page.wait_for_timeout(350)
+            rev_after = page.evaluate("window.__bp.readOpRevs()['expenses:E003']")
+            chk.ok("8 refresh 후 서버 리비전(5)을 기기 카운터에 반영", rev_after >= 5, rev_after)
+
+            # ---------- 8f. 기존 pending 데이터(구버전 outbox) 호환 마이그레이션 ----------
+            page.evaluate(
+                """() => {
+                    const st = window.__bp.store;
+                    st.ensureOtherIncomeMember();
+                    // 기존 형식(opId/rev 필드 없음)의 대기 입금 1건 + 로컬 레코드
+                    st.state.payments.push({ id: 'POLD', memberId: 'M02', kind: 'other', paidAt: '2026-12-21', amount: 5555, allocations: [], memo: '기존대기' });
+                    st.persist();
+                    const old = [{ id: 'oldob1', action: 'payments.save',
+                        payload: { id: 'POLD', memberId: 'M02', kind: 'other', paidAt: '2026-12-21', amount: 5555, allocations: [], memo: '기존대기' },
+                        kind: 'payment', kindLabel: '입금', amount: 5555, summary: '기존대기', at: '2026-12-21T01:00:00.000Z', attempts: 1, lastError: '네트워크 오류', imageKey: '' }];
+                    localStorage.setItem('bluepocket.outbox.v1', JSON.stringify(old));
+                }"""
+            )
+            page.reload(); wait_boot(page); page.wait_for_timeout(350)
+            mig_out = page.evaluate("window.__bp.readOutbox()[0]")
+            chk.ok("8 기존 pending 항목 호환 마이그레이션: payload 유지·고정 legacy opId·rev 1", mig_out and mig_out["payload"]["memo"] == "기존대기" and mig_out["opId"] == "legacy_oldob1" and mig_out["rev"] == 1 and mig_out["legacy"] is True and page.evaluate("!!window.__bp.store.payments().find(p => p.id === 'POLD')"), mig_out)
+            open_tab(page, "settings")
+            page.evaluate("document.querySelector('details.acc-outbox').open = true"); page.wait_for_timeout(120)
+            page.click('[data-action="retry-outbox"]')
+            wait_until(lambda: page.evaluate("window.__bp.readOutbox().length") == 0, 5)
+            wait_inflight_done(page, 4)
+            sent_old = [c for c in mock.calls_of("payments.save") if c[2].get("id") == "POLD"]
+            chk.ok("8 기존 pending 수동 재시도 → 서버 반영·제거", bool(sent_old) and any(v.get("memo") == "기존대기" for v in mock.payments.values()) and page.evaluate("window.__bp.readOutbox().length") == 0, sent_old[-1][2] if sent_old else None)
+
+            # =========================================================
+            # Item 9. 영수증 교체(Q20)
+            # =========================================================
+            # 먼저 E002의 기존 영수증(FILE1)을 열어 캐시를 채운다
+            open_tab(page, "expense")
+            page.evaluate("window.__bp.ui.expensePeriod = '2026-12'; window.__bp.render();"); page.wait_for_timeout(120)
+            page.evaluate("window.__bp.setExpenseCardOpen('E002', true)"); page.wait_for_timeout(80)
+            old_cache_before = page.evaluate("""async () => { const e = window.__bp.store.expenses().find(x => x.id === 'E002'); const k = window.__bp.receiptCacheKey('E002', e.receipt); const b = await window.__bp.idb.get(k); return { key: k, has: !!b }; }""")
+            page.click('[data-action="view-receipt"][data-id="E002"]')
+            wait_until(lambda: page.evaluate("(() => { const i = document.getElementById('zoom-img'); return !!(i && i.src && i.src.startsWith('blob:')); })()"), 4)
+            page.click("#sheet-close"); page.wait_for_timeout(100)
+            chk.ok("9 사전조건: FILE1 영수증 캐시 존재", old_cache_before["has"] and "FILE1" in old_cache_before["key"], old_cache_before)
+
+            # ---------- 9a. 교체 성공: 전송 전 pending 영속화 → 새 파일·구 파일 휴지통·구 캐시 무효화 ----------
+            mock.delays["receipts.upload"] = 0.8
+            mock.delays["expenses.save"] = 0.4
+            page.click('[data-action="edit-expense"][data-id="E002"]'); page.wait_for_timeout(180)
+            page.locator("input[data-receipt-input]").first.set_input_files(str(r1))
+            wait_until(lambda: page.evaluate("(() => { const st = document.getElementById('ocr-status'); return st && /사진은 첨부|영수증에서 읽음|읽지 못|키를 설정/.test(st.textContent); })()"), 6)
+            page.wait_for_timeout(150)
+            pending_ctx = page.evaluate("window.__bp.openSheet && (() => { return null; })()")
+            page.evaluate("document.querySelector('form[data-form=\"expense\"]').requestSubmit()")
+            wait_until(lambda: page.evaluate("document.getElementById('sheet').hidden"), 2)
+            imm = page.evaluate("""async () => {
+                const e = window.__bp.store.expenses().find(x => x.id === 'E002');
+                const out = window.__bp.readOutbox().map(x => ({ action: x.action, opId: x.opId, rev: x.rev, payload: x.payload }));
+                let blob = null; try { blob = await window.__bp.idb.get(window.__bp.pendingReceiptImageKey('E002')); } catch (err) {}
+                return { receipt: e.receipt, out, pendingBlob: blob ? blob.size : 0 };
+            }""")
+            up_entry = next((x for x in imm["out"] if x["action"] == "receipts.upload"), None)
+            exp_entry = next((x for x in imm["out"] if x["action"] == "expenses.save"), None)
+            chk.ok("9 교체 저장 즉시: 로컬은 새 이미지·pending 유지, 기존 유효 서버 참조(FILE1) 보존", imm["receipt"] and imm["receipt"].get("pending") is True and imm["receipt"].get("id") == "FILE1" and imm["receipt"].get("uploaded") is True and imm["receipt"].get("width") and imm["receipt"]["width"] <= 1000 and imm["receipt"].get("bytes", 0) <= 380 * 1024, imm["receipt"])
+            chk.ok("9 전송 전 outbox에 expenses.save → receipts.upload 의존성·교체 계약(baseFileId=FILE1, mode=replace, opId) 영속화 + pending Blob 영속화", exp_entry is not None and up_entry is not None and up_entry["payload"].get("baseFileId") == "FILE1" and up_entry["payload"].get("mode") == "replace" and up_entry["opId"] and imm["pendingBlob"] > 0 and [x["action"] for x in imm["out"]][:2] == ["expenses.save", "receipts.upload"], (up_entry, imm["pendingBlob"]))
+            # 업로드 응답 전에도 pending 이미지가 열려야 한다
+            page.evaluate("window.__bp.openReceiptView('E002')"); page.wait_for_timeout(180)
+            pending_src = page.evaluate("document.getElementById('zoom-img') && document.getElementById('zoom-img').src")
+            page.click("#sheet-close"); page.wait_for_timeout(80)
+            chk.ok("9 교체 전송 중 영수증 보기는 새 pending 이미지(기기) 우선 표시", bool(pending_src and pending_src.startswith("blob:")))
+            wait_until(lambda: page.evaluate("window.__bp.readOutbox().length === 0 && window.__bp.bgState.inflight === 0"), 7)
+            mock.delays["receipts.upload"] = 0
+            mock.delays["expenses.save"] = 0
+            wait_inflight_done(page, 4)
+            rep1 = page.evaluate("""async () => {
+                const e = window.__bp.store.expenses().find(x => x.id === 'E002');
+                const oldKey = window.__bp.receiptCacheKey('E002', { id: 'FILE1' });
+                const newKey = window.__bp.receiptCacheKey('E002', e.receipt);
+                return { receipt: e.receipt, oldCache: !!(await window.__bp.idb.get(oldKey)), newCache: !!(await window.__bp.idb.get(newKey)), pending: !!(await window.__bp.idb.get(window.__bp.pendingReceiptImageKey('E002'))), newKey };
+            }""")
+            new_fid = rep1["receipt"].get("id") if rep1["receipt"] else None
+            uploads_e2 = mock.uploads_by_expense.get("E002", [])
+            chk.ok("9 교체 성공: 새 파일ID·uploaded·pending 해제, 서버 시트 receipt_id도 새 파일", rep1["receipt"] and new_fid and new_fid != "FILE1" and rep1["receipt"].get("uploaded") is True and rep1["receipt"].get("pending") is False and mock.expense_rows["E002"]["receipt_id"] == new_fid, rep1["receipt"])
+            chk.ok("9 구 FILE1 캐시 무효화·새 파일 캐시 저장·pending 정리", rep1["oldCache"] is False and rep1["newCache"] is True and rep1["pending"] is False, rep1)
+            chk.ok("9 구 Drive 파일(FILE1) 휴지통 정리·별도 아카이브 없음", mock.files["FILE1"]["trashed"] is True and len(uploads_e2) == 1, (mock.files["FILE1"]["trashed"], uploads_e2))
+            # 업로드 요청 payload에 계약 필드가 실렸는지 확인
+            up_calls = mock.calls_of("receipts.upload")
+            last_up = up_calls[-1][2] if up_calls else {}
+            chk.ok("9 receipts.upload 요청에 opId·baseFileId·mode 포함(구 fileId 재사용 아님)", last_up.get("baseFileId") == "FILE1" and last_up.get("mode") == "replace" and bool(last_up.get("opId")), {k: last_up.get(k) for k in ("opId", "baseFileId", "mode")})
+
+            # ---------- 9b. 교체 실패 보존 → 수동 재시도 시 옛 fileId를 성공으로 오인하지 않음 ----------
+            mock.fail_counts["receipts.upload"] = 1
+            page.click('[data-action="edit-expense"][data-id="E002"]'); page.wait_for_timeout(180)
+            page.locator("input[data-receipt-input]").first.set_input_files(str(r2))
+            wait_until(lambda: page.evaluate("(() => { const st = document.getElementById('ocr-status'); return st && /사진은 첨부|영수증에서 읽음|읽지 못|키를 설정/.test(st.textContent); })()"), 6)
+            page.wait_for_timeout(150)
+            page.evaluate("document.querySelector('form[data-form=\"expense\"]').requestSubmit()")
+            wait_until(lambda: page.evaluate("document.getElementById('sheet').hidden"), 2)
+            failed_entry = wait_until(lambda: page.evaluate("window.__bp.readOutbox().find(x => x.action === 'receipts.upload' && x.lastError)"), 4)
+            wait_inflight_done(page, 4)
+            after_fail = page.evaluate("""async () => { const e = window.__bp.store.expenses().find(x => x.id === 'E002'); const b = await window.__bp.idb.get(window.__bp.pendingReceiptImageKey('E002')); const o = window.__bp.readOutbox().find(x => x.action === 'receipts.upload'); return { receipt: e.receipt, pendingBlob: b ? b.size : 0, entry: o && { opId: o.opId, baseFileId: o.payload.baseFileId, mode: o.payload.mode, lastError: o.lastError } }; }""")
+            chk.ok("9 교체 실패: 새 pending 이미지·대기 항목 유지, 기존 유효 서버 참조(이전 새 파일) 보존", after_fail["receipt"] and after_fail["receipt"].get("pending") is True and after_fail["receipt"].get("id") == new_fid and after_fail["pendingBlob"] > 0 and after_fail["entry"] and after_fail["entry"]["baseFileId"] == new_fid and after_fail["entry"]["mode"] == "replace", after_fail)
+            chk.ok("9 교체 실패 시 서버 시트·Drive 파일은 이전 유효 참조 그대로", mock.expense_rows["E002"]["receipt_id"] == new_fid and mock.files[new_fid]["trashed"] is False)
+            uploads_before_retry = len(mock.uploads_by_expense.get("E002", []))
+            open_tab(page, "settings")
+            page.evaluate("document.querySelector('details.acc-outbox').open = true"); page.wait_for_timeout(120)
+            page.click('[data-action="retry-outbox"]')
+            wait_until(lambda: page.evaluate("window.__bp.readOutbox().length") == 0, 5)
+            wait_inflight_done(page, 4)
+            rep2 = page.evaluate("window.__bp.store.expenses().find(x => x.id === 'E002').receipt")
+            uploads_after_retry = len(mock.uploads_by_expense.get("E002", []))
+            chk.ok("9 교체 실패 수동 재시도 → 새 파일 생성·확정(옛 fileId를 성공으로 오인하지 않음)", rep2 and rep2.get("id") != new_fid and rep2.get("id") != "FILE1" and rep2.get("pending") is False and rep2.get("uploaded") is True and uploads_after_retry == uploads_before_retry + 1 and mock.expense_rows["E002"]["receipt_id"] == rep2.get("id"), rep2)
+            chk.ok("9 재시도 성공 후 이전 파일(new_fid) 휴지통·새 파일 캐시", mock.files[new_fid]["trashed"] is True and page.evaluate("""async () => { const e = window.__bp.store.expenses().find(x => x.id === 'E002'); return !!(await window.__bp.idb.get(window.__bp.receiptCacheKey('E002', e.receipt))); }"""))
+            cur_fid = rep2.get("id")
+
+            # ---------- 9c. 응답 유실 교체: 같은 opId 재시도는 새 파일 재사용(중복 파일 0) ----------
+            mock.response_lost_pred = lambda action, payload: action == "receipts.upload" and payload.get("baseFileId") == cur_fid
+            page.click('.tab[data-tab="expense"]'); page.wait_for_timeout(160)
+            page.evaluate("window.__bp.ui.expensePeriod = '2026-12'; window.__bp.render();"); page.wait_for_timeout(100)
+            page.evaluate("window.__bp.setExpenseCardOpen('E002', true)"); page.wait_for_timeout(80)
+            page.click('[data-action="edit-expense"][data-id="E002"]'); page.wait_for_timeout(170)
+            page.locator("input[data-receipt-input]").first.set_input_files(str(r3))
+            wait_until(lambda: page.evaluate("(() => { const st = document.getElementById('ocr-status'); return st && /사진은 첨부|영수증에서 읽음|읽지 못|키를 설정/.test(st.textContent); })()"), 6)
+            page.wait_for_timeout(150)
+            page.evaluate("document.querySelector('form[data-form=\"expense\"]').requestSubmit()")
+            wait_until(lambda: page.evaluate("document.getElementById('sheet').hidden"), 2)
+            lost_up_entry = wait_until(lambda: page.evaluate("window.__bp.readOutbox().find(x => x.action === 'receipts.upload' && x.payload.baseFileId === '%s')" % cur_fid), 4)
+            wait_inflight_done(page, 5)
+            lost_up_count = len(mock.uploads_by_expense.get("E002", []))
+            srv_after_lost2 = mock.expense_rows["E002"]["receipt_id"]
+            lost_op_id = lost_up_entry["opId"] if lost_up_entry else None
+            chk.ok("9 교체 응답 유실: 서버엔 새 파일이 붙었지만 클라이언트는 응답 못 받아 대기 유지", lost_up_entry is not None and srv_after_lost2 != cur_fid and page.evaluate("window.__bp.readOutbox().some(x => x.action === 'receipts.upload')"), (lost_up_count, srv_after_lost2))
+            mock.response_lost_pred = None
+            open_tab(page, "settings")
+            page.evaluate("document.querySelector('details.acc-outbox').open = true"); page.wait_for_timeout(120)
+            page.click('[data-action="retry-outbox"]')
+            wait_until(lambda: page.evaluate("window.__bp.readOutbox().length") == 0, 5)
+            wait_inflight_done(page, 4)
+            after_lost_retry = page.evaluate("window.__bp.store.expenses().find(x => x.id === 'E002').receipt")
+            chk.ok("9 같은 opId 재시도 → 응답 유실로 만든 파일 재사용(중복 파일 0), 로컬 최종 ID 일치", len(mock.uploads_by_expense.get("E002", [])) == lost_up_count and after_lost_retry and after_lost_retry.get("id") == srv_after_lost2 and after_lost_retry.get("pending") is False and mock.expense_rows["E002"]["receipt_id"] == srv_after_lost2, (len(mock.uploads_by_expense.get("E002", [])), lost_up_count, after_lost_retry))
+            cur_fid = srv_after_lost2
+
+            # ---------- 9d. 구 파일 정리(휴지통) 실패해도 교체는 성공 ----------
+            mock.fail_trash = True
+            page.click('.tab[data-tab="expense"]'); page.wait_for_timeout(160)
+            page.evaluate("window.__bp.setExpenseCardOpen('E002', true)"); page.wait_for_timeout(80)
+            page.click('[data-action="edit-expense"][data-id="E002"]'); page.wait_for_timeout(170)
+            page.locator("input[data-receipt-input]").first.set_input_files(str(r4))
+            wait_until(lambda: page.evaluate("(() => { const st = document.getElementById('ocr-status'); return st && /사진은 첨부|영수증에서 읽음|읽지 못|키를 설정/.test(st.textContent); })()"), 6)
+            page.wait_for_timeout(150)
+            page.evaluate("document.querySelector('form[data-form=\"expense\"]').requestSubmit()")
+            wait_until(lambda: page.evaluate("document.getElementById('sheet').hidden"), 2)
+            wait_until(lambda: page.evaluate("window.__bp.readOutbox().length === 0 && window.__bp.bgState.inflight === 0"), 6)
+            wait_inflight_done(page, 4)
+            mock.fail_trash = False
+            rep3 = page.evaluate("window.__bp.store.expenses().find(x => x.id === 'E002').receipt")
+            chk.ok("9 구 파일 정리 실패해도 새 파일 교체·시트 갱신은 성공(cleanupFailed)", rep3 and rep3.get("id") != cur_fid and rep3.get("pending") is False and mock.expense_rows["E002"]["receipt_id"] == rep3.get("id") and mock.files[cur_fid]["trashed"] is False, (rep3, mock.files.get(cur_fid)))
+            cur_fid = rep3.get("id")
+
+            # ---------- 9e. 구버전 교체 재시도(base 불일치) 차단 ----------
+            mock.offline_all = True
+            page.evaluate("window.__bp.setExpenseCardOpen('E002', true)"); page.wait_for_timeout(80)
+            page.click('[data-action="edit-expense"][data-id="E002"]'); page.wait_for_timeout(170)
+            page.locator("input[data-receipt-input]").first.set_input_files(str(r1))
+            wait_until(lambda: page.evaluate("(() => { const st = document.getElementById('ocr-status'); return st && /사진은 첨부|영수증에서 읽음|읽지 못|키를 설정/.test(st.textContent); })()"), 6)
+            page.wait_for_timeout(150)
+            page.evaluate("document.querySelector('form[data-form=\"expense\"]').requestSubmit()")
+            wait_until(lambda: page.evaluate("document.getElementById('sheet').hidden"), 2)
+            pending_mis = wait_until(lambda: page.evaluate("window.__bp.readOutbox().find(x => x.action === 'receipts.upload' && x.lastError)"), 4)
+            wait_inflight_done(page, 4)
+            mock.offline_all = False
+            # 다른 기기가 서버 영수증을 OTHERFILE로 먼저 교체했다고 가정
+            mock.files["OTHERFILE"] = {"dataUrl": jpeg_data_url((10, 10, 10)), "trashed": False}
+            mock.expense_rows["E002"]["receipt_id"] = "OTHERFILE"
+            mock.receipt_ops["E002"] = {"opId": "other-receipt-op", "fileId": "OTHERFILE"}
+            uploads_before_mis = len(mock.uploads_by_expense.get("E002", []))
+            open_tab(page, "settings")
+            page.evaluate("document.querySelector('details.acc-outbox').open = true"); page.wait_for_timeout(120)
+            page.click('[data-action="retry-outbox"]')
+            wait_until(lambda: page.evaluate("window.__bp.readOutbox().some(x => x.action === 'receipts.upload' && /다릅니다|BASE/.test(x.lastError || '')) || window.__bp.readOutbox().length === 0"), 5)
+            after_mis = page.evaluate("window.__bp.readOutbox()")
+            chk.ok("9 baseFileId 불일치(구버전 교체 재시도) → 새 파일·덮어쓰기 없이 차단, 서버는 최신 파일 유지", mock.expense_rows["E002"]["receipt_id"] == "OTHERFILE" and len(mock.uploads_by_expense.get("E002", [])) == uploads_before_mis and mock.files["OTHERFILE"]["trashed"] is False and any(x["action"] == "receipts.upload" for x in after_mis), (mock.expense_rows["E002"]["receipt_id"], uploads_before_mis, len(mock.uploads_by_expense.get("E002", [])), [x.get("lastError") for x in after_mis]))
+            # 이 대기 항목은 정리해 다음 시나리오로
+            page.evaluate("window.__bp.writeOutbox([]); window.__bp.updateSyncStatus();")
+            # 서버 상태를 최신(OTHERFILE)으로 클라이언트에 맞춘다
+            page.evaluate("window.__bp.refreshFromServer({quiet:true})"); page.wait_for_timeout(350)
+
+            # ---------- 9f. 다른 기기 동기화 후 새 파일 사용 ----------
+            ctx2 = browser.new_context(viewport={"width": 390, "height": 844}, service_workers="block")
+            page2 = ctx2.new_page(); page2.on("pageerror", lambda e: errors.append("ctx2:" + str(e)))
+            load_app(page2, base, mock_port)
+            open_tab(page2, "expense")
+            page2.evaluate("window.__bp.ui.expensePeriod = '2026-12'; window.__bp.render();"); page2.wait_for_timeout(120)
+            page2.evaluate("window.__bp.setExpenseCardOpen('E002', true)"); page2.wait_for_timeout(80)
+            other_rec = page2.evaluate("window.__bp.store.expenses().find(x => x.id === 'E002').receipt")
+            gets_before = len(mock.calls_of("receipts.get"))
+            page2.click('[data-action="view-receipt"][data-id="E002"]')
+            wait_until(lambda: page2.evaluate("(() => { const i = document.getElementById('zoom-img'); return !!(i && i.src && i.src.startsWith('blob:')); })()"), 4)
+            other_metric = page2.evaluate("window.__bp.receiptMetrics[window.__bp.receiptMetrics.length - 1]")
+            chk.ok("9 다른 기기: 동기화 후 새 파일ID 사용·서버에서 새 파일 받음(옛 캐시 재사용 없음)", other_rec and other_rec.get("id") == "OTHERFILE" and other_metric and other_metric.get("fileId") == "OTHERFILE" and len(mock.calls_of("receipts.get")) == gets_before + 1, (other_rec, other_metric))
+            ctx2.close()
+
+            # =========================================================
+            # Item 10. 지출 정합성 — 부분 수정 보존·실패 시 로컬 대기/재시도
+            # =========================================================
+            open_tab(page, "expense")
+            page.evaluate("window.__bp.ui.expensePeriod = '2026-12'; window.__bp.render();"); page.wait_for_timeout(120)
+            before_e1 = page.evaluate("window.__bp.store.expenses().find(x => x.id === 'E001')")
+            page.evaluate("window.__bp.setExpenseCardOpen('E001', true)"); page.wait_for_timeout(80)
+            page.click('[data-action="edit-expense"][data-id="E001"]'); page.wait_for_timeout(170)
+            # 사용처·메모만 수정(품목·옵션·할인 입력칸은 건드리지 않음)
+            page.fill("#exp-memo", "부분수정메모")
+            page.evaluate("document.querySelector('form[data-form=\"expense\"]').requestSubmit()")
+            wait_until(lambda: page.evaluate("document.getElementById('sheet').hidden"), 2)
+            wait_until(lambda: page.evaluate("window.__bp.readOutbox().length === 0 && window.__bp.bgState.inflight === 0"), 5)
+            wait_inflight_done(page, 4)
+            after_e1 = page.evaluate("window.__bp.store.expenses().find(x => x.id === 'E001')")
+            def slim_menus(ms):
+                return [{"name": m["name"], "qty": m["qty"], "unitPrice": m["unitPrice"], "discount": m.get("discount"),
+                         "options": [{"name": o["name"], "qty": o["qty"], "unitPrice": o["unitPrice"]} for o in (m.get("options") or [])]} for m in ms]
+            chk.ok("10 부분 수정(메모만) 후 품목·옵션·할인·배송비·합계 보존(로컬)", after_e1["memo"] == "부분수정메모" and slim_menus(after_e1["menus"]) == slim_menus(before_e1["menus"]) and after_e1["deliveryFee"] == before_e1["deliveryFee"] and after_e1["total"] == before_e1["total"] == 9000, after_e1["menus"])
+            srv_e1 = mock.state_expenses()
+            srv_e1 = next(x for x in srv_e1 if x["id"] == "E001")
+            chk.ok("10 부분 수정 후 서버 저장 품목·옵션·할인 보존(정합)", srv_e1["memo"] == "부분수정메모" and srv_e1["total"] == 9000 and len(srv_e1["menus"]) == 2 and srv_e1["menus"][0]["options"] == [] and srv_e1["menus"][1]["options"][0]["name"] == "소스" and srv_e1["menus"][1]["discount"] == 500 and srv_e1["deliveryFee"] == 1000, srv_e1)
+
+            # 저장 실패: 서버 이전 유효 상태 유지 + 로컬 대기 수정 유지 → 수동 재시도로 반영
+            mock.fail_counts["expenses.save"] = 1
+            page.evaluate("window.__bp.setExpenseCardOpen('E001', true)"); page.wait_for_timeout(80)
+            page.click('[data-action="edit-expense"][data-id="E001"]'); page.wait_for_timeout(170)
+            page.fill("#exp-memo", "실패후재시도")
+            page.evaluate("document.querySelector('form[data-form=\"expense\"]').requestSubmit()")
+            wait_until(lambda: page.evaluate("document.getElementById('sheet').hidden"), 2)
+            fail_e = wait_until(lambda: page.evaluate("window.__bp.readOutbox().find(x => x.action === 'expenses.save' && x.payload.memo === '실패후재시도' && x.lastError)"), 4)
+            wait_inflight_done(page, 4)
+            local_fail = page.evaluate("window.__bp.store.expenses().find(x => x.id === 'E001')")
+            srv_fail = next(x for x in mock.state_expenses() if x["id"] == "E001")
+            chk.ok("10 저장 실패: 로컬 대기 수정·서버 이전 유효 상태 유지", bool(fail_e) and local_fail["memo"] == "실패후재시도" and srv_fail["memo"] == "부분수정메모" and page.evaluate("window.__bp.readOutbox().length") >= 1, (local_fail["memo"], srv_fail["memo"]))
+            open_tab(page, "settings")
+            page.evaluate("document.querySelector('details.acc-outbox').open = true"); page.wait_for_timeout(120)
+            page.click('[data-action="retry-outbox"]')
+            wait_until(lambda: page.evaluate("window.__bp.readOutbox().length") == 0, 5)
+            wait_inflight_done(page, 4)
+            srv_ok = next(x for x in mock.state_expenses() if x["id"] == "E001")
+            chk.ok("10 수동 재시도 → 최신 수정 반영·품목/합계 정합 유지", srv_ok["memo"] == "실패후재시도" and srv_ok["total"] == 9000 and len(srv_ok["menus"]) == 2 and srv_ok["menus"][1]["discount"] == 500, srv_ok)
+
+            # =========================================================
+            # 회귀: 화면 넘침·페이지 오류
+            # =========================================================
+            overflow_ok = True
+            for tab in ["home", "members", "dues", "expense", "settings"]:
+                open_tab(page, tab)
+                for sc in ["1.0", "1.3"]:
+                    page.evaluate("(sc) => { document.documentElement.style.zoom = sc; }", sc)
+                    page.wait_for_timeout(60)
+                    ov = page.evaluate("document.documentElement.scrollWidth - window.innerWidth")
+                    if ov > 1:
+                        overflow_ok = False
+            page.evaluate("document.documentElement.style.zoom = '1.0'")
+            chk.ok("회귀: 100~130% 배율에서 전 탭 가로 넘침 없음", overflow_ok)
+
+            browser.close()
+    finally:
+        mock_server.shutdown()
+        app_server.shutdown()
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+    chk.ok("페이지 오류 없음", not errors, errors)
+    failed = chk.failed()
+    print("\n%d/%d passed" % (len(chk.results) - len(failed), len(chk.results)))
+    if failed:
+        print("실패:", ", ".join(r[0] for r in failed))
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

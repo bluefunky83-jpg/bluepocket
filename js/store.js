@@ -99,6 +99,43 @@ export function memberRoleTokens(m) {
 export function roleTokenKind(token) {
   return ROLE_POSITIONS.includes(token) ? 'position' : 'part';
 }
+/** 역할 문자열에서 직책(총무·단장·고문) 토큰만 고정 순서로 뽑는다. 변경 로그는 직책만 기록한다(v0.4.11). */
+export function rolePositionTokens(v) {
+  const set = new Set(splitRoleTokens(v));
+  return ROLE_POSITIONS.filter((t) => set.has(t));
+}
+/**
+ * v0.4.11 회원 변경 로그 마이그레이션(순수 함수).
+ *  - 예전 '직책·파트 변경: A → B' 항목은 직책(총무·단장·고문) 변화가 있을 때만 '직책 변경'으로 보존한다.
+ *  - 파트만 바뀐 항목, 이름·가입일 변경 항목은 제거한다.
+ *  - 비활성화·다시 활성화·면제 변경과 그 밖의 감사 기록은 그대로 보존한다.
+ *  - 회원의 현재 직책·파트(member.role)는 건드리지 않는다.
+ */
+export function migrateMemberChangeLogs(list) {
+  const out = [];
+  (Array.isArray(list) ? list : []).forEach((x) => {
+    if (typeof x === 'string') { if (x) out.push({ at: '', type: 'log', text: x }); return; }
+    if (!x) return;
+    const e = { at: String(x.at || ''), type: String(x.type || 'log'), text: String(x.text || '') };
+    const t = e.text.trim();
+    if (!t) return;
+    const mixed = /^직책\s*[·,]?\s*파트\s*변경\s*:\s*(.*?)\s*→\s*(.*)$/.exec(t);
+    if (mixed) {
+      const before = rolePositionTokens(mixed[1]);
+      const after = rolePositionTokens(mixed[2]);
+      if (JSON.stringify(before) !== JSON.stringify(after)) {
+        out.push({ at: e.at, type: 'role', text: `직책 변경: ${before.join(', ') || '없음'} → ${after.join(', ') || '없음'}` });
+      }
+      return;
+    }
+    if (/^(이름|가입일)\s*변경\s*:/.test(t)) return;
+    if (e.type === 'role' || e.type === 'part') {
+      if (/파트\s*변경/.test(t) && !/직책\s*변경/.test(t)) return;
+    }
+    out.push(e);
+  });
+  return out;
+}
 /** 선택한 토큰을 저장용 role 문자열로. 비어 있으면 '총무'/'멤버'로 보존한다. */
 export function serializeMemberRole(tokens, treasurer = false) {
   const raw = splitRoleTokens(tokens).filter((t) => t && t !== '총무' && t !== '멤버' && t !== '시스템');
@@ -616,8 +653,7 @@ export function createStore(options = {}) {
     if (next.name != null && !String(next.name).trim()) throw new Error('이름을 입력하세요');
     if (next.joined != null && !/^\d{4}-\d{2}-\d{2}$/.test(String(next.joined))) throw new Error('가입일을 YYYY-MM-DD 형식으로 입력하세요');
     const beforeRole = memberRoleLabel(m);
-    const beforeName = m.name;
-    const beforeJoined = m.joined;
+    const beforePositions = rolePositionTokens(m.role);
     /* 면제 필드는 같이 넘어올 때만 바꾼다(예전 앱의 exemptRegular 체크박스 호환). */
     if (Object.prototype.hasOwnProperty.call(next, 'exemptRegular') || Object.prototype.hasOwnProperty.call(next, 'exemptFrom') || Object.prototype.hasOwnProperty.call(next, 'exemptTo')) {
       const from = next.exemptFrom && /^\d{4}-\d{2}$/.test(String(next.exemptFrom)) ? String(next.exemptFrom) : null;
@@ -629,15 +665,14 @@ export function createStore(options = {}) {
       delete next.exemptRegular; delete next.exemptFrom; delete next.exemptTo;
     }
     Object.assign(m, next);
+    /* v0.4.11: 변경 로그는 직책(총무·단장·고문) 변경만 남긴다. 악기 파트·이름·가입일 변경은 기록하지 않는다. */
     if (next.role != null) {
-      const afterRole = memberRoleLabel(m);
-      if (afterRole !== beforeRole) {
-        pushMemberLog(m, 'role', `직책·파트 변경: ${beforeRole} → ${afterRole}`);
-        m.roleLocalAt = new Date().toISOString();
+      const afterPositions = rolePositionTokens(m.role);
+      if (JSON.stringify(afterPositions) !== JSON.stringify(beforePositions)) {
+        pushMemberLog(m, 'role', `직책 변경: ${beforePositions.join(', ') || '없음'} → ${afterPositions.join(', ') || '없음'}`);
       }
+      if (memberRoleLabel(m) !== beforeRole) m.roleLocalAt = new Date().toISOString();
     }
-    if (next.name != null && m.name !== beforeName) pushMemberLog(m, 'info', `이름 변경: ${beforeName} → ${m.name}`);
-    if (next.joined != null && m.joined !== beforeJoined) pushMemberLog(m, 'info', `가입일 변경: ${beforeJoined || '—'} → ${m.joined}`);
     persist();
     return m;
   }
@@ -1435,6 +1470,13 @@ export function createStore(options = {}) {
   function incomeOn(dateStr) {
     return state.payments.filter((p) => p.paidAt === dateStr).reduce((s, p) => s + won(p.amount), 0);
   }
+  /* v0.4.11: 실제 입금일(paidAt) 기준 수입 — 정기·비정기·특별(행사 연동)·기타수입(M00) 모두 포함, 배분 중복 없음 */
+  function incomeForPeriod(period) {
+    return state.payments.filter((p) => ym(p.paidAt) === String(period)).reduce((s, p) => s + won(p.amount), 0);
+  }
+  function incomeForYear(y = year()) {
+    return state.payments.filter((p) => String(p.paidAt || '').slice(0, 4) === String(y)).reduce((s, p) => s + won(p.amount), 0);
+  }
 
   function compute() {
     const y = year();
@@ -1588,6 +1630,23 @@ export function createStore(options = {}) {
     return out;
   }
 
+  /** v0.4.11: 기기의 기존 회원 변경 로그를 타깃 마이그레이션한다. apply:true일 때만 저장소에 반영한다. */
+  function migrateMemberLogs(opts = {}) {
+    assertTreasurer('회원 로그 마이그레이션');
+    const apply = !!(opts && opts.apply === true);
+    const changes = [];
+    state.members.forEach((m) => {
+      if (!m || !Array.isArray(m.changeLogs) || !m.changeLogs.length) return;
+      const after = migrateMemberChangeLogs(m.changeLogs);
+      if (JSON.stringify(after) !== JSON.stringify(m.changeLogs)) {
+        changes.push({ id: m.id, name: m.name, before: m.changeLogs.length, after: after.length });
+        if (apply) m.changeLogs = after;
+      }
+    });
+    if (apply && changes.length) persist();
+    return { applied: apply, changed: changes.length, changes };
+  }
+
   function snapshot() { return clone(state); }
 
   /** 인수인계 전용: 복사·검증을 마친 대상 저장소로 원자적으로 전환한다.
@@ -1678,7 +1737,8 @@ export function createStore(options = {}) {
     expenses, addExpense, updateExpense, removeExpense, attachReceipt, expenseTotal: expenseTotalOf, menuTotal, menuSubtotal, menuDiscount, hasItemDiscountModel,
     ensureOtherIncomeMember, bankAlerts, upsertBankAlert, applyBankAlert, linkBankAlert, ignoreBankAlert, removeBankAlert,
     notices, noticeById, addNotice, updateNotice, toggleNoticePin, removeNotice,
-    compute, musicNoticeFor, checks, snapshot, switchStorage, reset, persist, getLastError, replaceState,
+    compute, incomeForPeriod, incomeForYear, musicNoticeFor, checks, snapshot, switchStorage, reset, persist, getLastError, replaceState,
+    migrateMemberLogs,
   };
 }
 

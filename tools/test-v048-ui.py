@@ -389,7 +389,8 @@ def main():
             chk.ok("T6 회비 탭에서 정기회비 규칙·변경 로그 섹션 제거", "적용 시작월" not in dues_text and "변경 로그" not in dues_text, dues_text[:200].replace("\n", " "))
             page.click('.tab[data-tab="members"]')
             page.wait_for_timeout(200)
-            chk.ok("T6 회원명단 우상단 이번달회비 버튼", page.evaluate("!!document.querySelector('[data-action=\"open-dues-info\"]')") and "이번달회비" in page.inner_text("#view"))
+            # v0.4.11: 우상단 버튼 제거, '이번 달 회비' 요약 카드가 모달을 연다
+            chk.ok("T6 회원명단 '이번 달 회비' 요약 카드 클릭 가능", page.evaluate("!!document.querySelector('.stat[data-action=\"open-dues-info\"]') && !document.querySelector('.members-head [data-action]')") and "이번 달 회비" in page.inner_text("#view"))
             page.click('[data-action="open-dues-info"]')
             page.wait_for_timeout(200)
             chk.ok("T6 이번달회비 모달 가운데", center_info(page)["modal"])
@@ -602,7 +603,11 @@ def main():
             mock.build_version = "v0.4.8"
             page.evaluate("window.__bp.refreshFromServer({quiet:true})")
             page.wait_for_timeout(300)
-            flushed = wait_until(lambda: page.evaluate("(() => { const b = [...document.querySelectorAll('button')].find(x => x.id === 'outbox-flush-btn'); if (!b) return 0; b.click(); return 1; })()"), 2)
+            # v0.4.11: 자동 재시도 없음 → 설정의 미전송 기록에서 수동 전체 재시도
+            chk.ok("T11 새 백엔드 배포 후 수동 재시도 전까지 대기 유지", page.evaluate("window.__bp.readOutbox().length") >= 1)
+            page.click('.tab[data-tab="settings"]'); page.wait_for_timeout(200)
+            page.evaluate("document.querySelector('details.acc-outbox').open = true"); page.wait_for_timeout(120)
+            flushed = wait_until(lambda: page.evaluate("(() => { const b = document.querySelector('#outbox-flush-all'); if (!b) return 0; b.click(); return 1; })()"), 2)
             drained = wait_until(lambda: page.evaluate("window.__bp.readOutbox().length") == 0, 6)
             chk.ok("T11 새 백엔드 배포 후 대기 쓰기 전송 성공", drained and len(mock.calls_of("members.v2.save")) >= 1, page.evaluate("window.__bp.readOutbox()"))
 

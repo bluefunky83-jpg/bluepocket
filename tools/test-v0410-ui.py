@@ -432,6 +432,9 @@ def main():
             chk.ok("1 영수증 보기 버튼만 표시(빈 네모 썸네일·img 없음)",
                    receipt_info["hasBtn"] and receipt_info["text"] == "영수증 보기" and receipt_info["imgs"] == 0 and receipt_info["thumbs"] == 0 and receipt_info["btnH"] <= 28, receipt_info)
             chk.ok("3 지출 탭 11월 배지 비정기모임", receipt_info["badge"] == "비정기모임", receipt_info["badge"])
+            # v0.4.11 지출 카드 기본 접힘 → 펼쳐서 영수증 보기
+            page.click('.exp-card[data-exp-id="E002"] .exp-toggle')
+            page.wait_for_timeout(120)
             page.click('[data-action="view-receipt"][data-id="E002"]')
             loaded = wait_until(lambda: page.evaluate("(() => { const i = document.getElementById('zoom-img'); return !!(i && i.src && i.src.startsWith('blob:')); })()"), 4)
             chk.ok("1 영수증 보기 버튼 누르면 영수증 모달 표시", loaded and not page.evaluate("document.getElementById('sheet').hidden"))
@@ -488,9 +491,10 @@ def main():
             # ---------- Item 5. 회원명단 이번달회비 모달 ----------
             page.click('.tab[data-tab="members"]')
             page.wait_for_timeout(200)
-            btn = page.evaluate("(() => { const b = document.querySelector('[data-action=\"open-dues-info\"]'); if (!b) return null; const r = b.getBoundingClientRect(); const v = document.querySelector('#view').getBoundingClientRect(); return { text: b.textContent.trim(), right: r.right, viewRight: v.right, top: r.top }; })()")
-            chk.ok("5 회원명단 우상단 '이번달회비' 버튼", btn and btn["text"] == "이번달회비" and btn["viewRight"] - btn["right"] < 30, btn)
-            page.click('[data-action="open-dues-info"]')
+            # v0.4.11: 우상단 '이번달회비' 버튼 제거 → '이번 달 회비' 요약 카드가 기존 모달을 연다
+            btn = page.evaluate("(() => { const b = document.querySelector('.stat[data-action=\"open-dues-info\"]'); const headBtn = document.querySelector('.members-head [data-action]'); return { hasCard: !!b, text: b ? b.textContent.trim() : '', headBtn: !!headBtn }; })()")
+            chk.ok("5 회원명단 우상단 '이번달회비' 버튼 제거·요약 카드 클릭 가능", btn["hasCard"] and not btn["headBtn"] and "이번 달 회비" in btn["text"] and "20,000원" in btn["text"], btn)
+            page.click('.stat[data-action="open-dues-info"]')
             page.wait_for_timeout(200)
             ci = center_info(page)
             info_txt = page.inner_text("#sheet-body")
@@ -550,7 +554,7 @@ def main():
             chk.ok("8 배지 색상은 총 2종(accent/part)만 사용", len(set(b for _, b in badges_m02b)) == 2)
             wait_until(lambda: any(c[2].get("id") == "M02" and c[2].get("role") == "단장, 고문, 일렉, 건반, 트럼펫" for c in mock.calls_of("members.save") + mock.calls_of("members.v2.save")), 4)
             chk.ok("8 서버 members.save에 role 문자열 전송", any(c[2].get("id") == "M02" and c[2].get("role") == "단장, 고문, 일렉, 건반, 트럼펫" for c in mock.calls_of("members.save") + mock.calls_of("members.v2.save")))
-            chk.ok("11 직책·파트 변경 로그 기록", any(l.get("type") == "role" and "직책·파트 변경" in l.get("text", "") for l in m02.get("changeLogs") or []), m02.get("changeLogs"))
+            chk.ok("11 직책 변경 로그 기록(파트 변경은 기록하지 않음)", any(l.get("type") == "role" and "직책 변경: 단장 → 단장, 고문" in l.get("text", "") for l in m02.get("changeLogs") or []) and not any("파트 변경" in l.get("text", "") for l in m02.get("changeLogs") or []), m02.get("changeLogs"))
             chk.ok("11 변경 로그 생기면 M02 이름 옆 메모장 아이콘 표시", page.evaluate("!!document.querySelector('.member-row[data-id=\"M02\"] .member-log-btn')"))
             wait_synced(page)
             # 총무 + 건반 (treasurer 권한 연동)

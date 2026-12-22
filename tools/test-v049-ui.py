@@ -68,6 +68,7 @@ class MockApi:
         self.items = []
         self.items_header = ["지출ID", "순번", "종류", "부모순번", "이름", "단가", "수량"]  # H열(할인) 헤더 공백
         self.receipt_blobs = {"FILE1": tiny_png_data_url()}
+        self.receipt_ops = {}
         self.upload_created = 0
         self.uploads_by_expense = {}
         for e in fx.get("expenses", []):
@@ -227,12 +228,24 @@ class MockApi:
             data_url = payload.get("dataUrl") or ""
             if eid not in self.expense_rows:
                 raise ValueError("NOT_FOUND")
+            op_id = str(payload.get("opId") or "")
+            st = self.receipt_ops.get(eid)
+            cur_id = self.expense_rows[eid].get("receipt_id") or ""
+            if op_id and st and st.get("opId") == op_id and st.get("fileId"):
+                return {"fileId": st["fileId"], "reused": True, "opId": op_id}
+            if op_id:
+                if cur_id and "baseFileId" in payload and str(payload.get("baseFileId") or "") != cur_id:
+                    raise ValueError("RECEIPT_BASE_MISMATCH")
+            elif cur_id:
+                return {"fileId": cur_id, "reused": True}
+            old_id = cur_id
             self.upload_created += 1
             fid = "FILE%d" % (100 + self.upload_created)
             self.receipt_blobs[fid] = data_url
             self.expense_rows[eid]["receipt_id"] = fid
             self.uploads_by_expense.setdefault(eid, []).append(fid)
-            return {"fileId": fid}
+            self.receipt_ops[eid] = {"opId": op_id, "fileId": fid}
+            return {"fileId": fid, "opId": op_id, "replacedFileId": old_id if old_id and old_id != fid else "", "trashOld": bool(old_id)}
         if action == "receipts.get":
             eid = str(payload.get("expenseId") or "")
             row = self.expense_rows.get(eid)
@@ -568,6 +581,7 @@ def main():
             page.evaluate("window.__bp.ui.tab = 'expense'; window.__bp.ui.expensePeriod = '2026-11'; window.__bp.render();")
             page.wait_for_timeout(180)
             get_before = len(mock.calls_of("receipts.get"))
+            page.evaluate("window.__bp.setExpenseCardOpen('E002', true)")
             page.click('[data-action="view-receipt"][data-id="E002"]')
             loaded = wait_until(lambda: page.evaluate("(() => { const img = document.getElementById('zoom-img'); return img && img.src && img.src.startsWith('blob:') && !document.getElementById('receipt-load-note').hidden ? null : (img && img.src.startsWith('blob:') ? true : null); })()"), 4)
             chk.ok("T5 서버에서 첫 영수증 로딩", loaded and len(mock.calls_of("receipts.get")) == get_before + 1, len(mock.calls_of("receipts.get")) - get_before)
@@ -576,6 +590,7 @@ def main():
             cache_info = page.evaluate("""async () => { const key = window.__bp.receiptCacheKey('E002', window.__bp.store.expenses().find(e => e.id === 'E002').receipt); const b = await window.__bp.idb.get(key); return { key, size: b ? b.size : 0 }; }""")
             chk.ok("T5 서버 성공 영수증을 IndexedDB에 캐시(파일ID·컨텍스트 키)", cache_info["size"] > 0 and "FILE1" in cache_info["key"], cache_info)
             page.click("#sheet-close"); page.wait_for_timeout(100)
+            page.evaluate("window.__bp.setExpenseCardOpen('E002', true)")
             page.click('[data-action="view-receipt"][data-id="E002"]')
             wait_until(lambda: page.evaluate("(() => { const img = document.getElementById('zoom-img'); return img && img.src && img.src.startsWith('blob:'); })()"), 3)
             chk.ok("T5 재오픈 시 서버 호출 없이 캐시에서 즉시 표시", len(mock.calls_of("receipts.get")) == get_before + 1)
@@ -589,6 +604,7 @@ def main():
             page.wait_for_timeout(350)
             page.evaluate("window.__bp.ui.tab = 'expense'; window.__bp.ui.expensePeriod = '2026-11'; window.__bp.render();")
             page.wait_for_timeout(150)
+            page.evaluate("window.__bp.setExpenseCardOpen('E002', true)")
             page.click('[data-action="view-receipt"][data-id="E002"]')
             wait_until(lambda: len(mock.calls_of("receipts.get")) == get_before + 2, 4)
             chk.ok("T5 파일ID가 바뀌면 이전 캐시 재사용 안 하고 새로 받음", len(mock.calls_of("receipts.get")) == get_before + 2)
@@ -598,6 +614,7 @@ def main():
             page.evaluate("window.__bp.ui.tab = 'expense'; window.__bp.ui.expensePeriod = '2026-11'; window.__bp.render();")
             page.wait_for_timeout(150)
             c2 = len(mock.calls_of("receipts.get"))
+            page.evaluate("window.__bp.setExpenseCardOpen('E002', true)")
             page.click('[data-action="view-receipt"][data-id="E002"]')
             wait_until(lambda: len(mock.calls_of("receipts.get")) == c2 + 1, 4)
             chk.ok("T5 토큰/계정 컨텍스트가 바뀌면 캐시 분리(서버에서 다시 받음)", len(mock.calls_of("receipts.get")) == c2 + 1)
@@ -752,9 +769,15 @@ def main():
             lost_created = len(mock.uploads_by_expense.get(lost_exp["id"], []))
             mock.response_lost_pred = None
             page.reload(); page.wait_for_function("window.__bp && !document.getElementById('app').hidden", timeout=10000); page.wait_for_timeout(900)
+            # v0.4.11: 자동 재시도 없음 — 재시작 뒤에도 대기 항목이 남아 있어야 하고 수동 재시도로만 보낸다.
+            stuck = page.evaluate("window.__bp.readOutbox().some(x => x.action === 'receipts.upload') && !!window.__bp.store.expenses().find(e => e.vendor === '응답유실가게' && e.receipt && e.receipt.pending)")
+            chk.ok("T7 v0.4.11 재시작 후 자동 재시도 없이 응답 유실 영수증 대기 유지", stuck)
+            page.click('.tab[data-tab="settings"]'); page.wait_for_timeout(200)
+            page.evaluate("document.querySelector('details.acc-outbox').open = true"); page.wait_for_timeout(120)
+            page.click('[data-action="retry-outbox"]')
             wait_until(lambda: not page.evaluate("window.__bp.readOutbox().some(x => x.action === 'receipts.upload')"), 6)
             lost_after = page.evaluate("window.__bp.store.expenses().find(e => e.vendor === '응답유실가게')")
-            chk.ok("T7 응답 유실 재시도 → 서버 파일ID 확인 후 재사용(영수증 파일 중복 생성 0)", lost_created == 1 and len(mock.uploads_by_expense.get(lost_exp["id"], [])) == 1 and bool(lost_after["receipt"].get("id")) and not lost_after["receipt"].get("pending") and mock.expense_rows[lost_exp["id"]]["receipt_id"] == lost_after["receipt"]["id"], (lost_created, mock.uploads_by_expense.get(lost_exp["id"]), lost_after.get("receipt")))
+            chk.ok("T7 응답 유실 수동 재시도 → 같은 opId 재사용(영수증 파일 중복 생성 0)", lost_created == 1 and len(mock.uploads_by_expense.get(lost_exp["id"], [])) == 1 and bool(lost_after["receipt"].get("id")) and not lost_after["receipt"].get("pending") and mock.expense_rows[lost_exp["id"]]["receipt_id"] == lost_after["receipt"]["id"], (lost_created, mock.uploads_by_expense.get(lost_exp["id"]), lost_after.get("receipt")))
 
             # ---------- T8. 품목 할인 스키마(H열 헤더 공백) 격리 테스트 ----------
             chk.ok("T8 모의 지출항목 헤더는 H열(할인) 공백", len(mock.items_header) == 7)

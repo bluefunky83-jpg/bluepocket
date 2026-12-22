@@ -301,6 +301,7 @@ svg { display: block; }
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
   background: var(--surface); border: 1px solid var(--border); border-radius: 15px;
   padding: 8px 8px; margin-bottom: 10px;
+  touch-action: pan-y; user-select: none; -webkit-user-select: none;
 }
 .month-nav .month-label { font-size: 14px; font-weight: 750; }
 .month-nav small { display: block; font-size: 10.5px; color: var(--muted); font-weight: 600; }
@@ -330,10 +331,17 @@ svg { display: block; }
 .chip.left { color: var(--muted-2); text-decoration: line-through; }
 
 /* expense card */
-.exp-head { display: flex; align-items: flex-start; gap: 10px; }
-.exp-vendor { font-size: 14.5px; font-weight: 750; }
+.exp-head { display: flex; align-items: center; gap: 10px; width: 100%; }
+button.exp-toggle { background: none; border: 0; padding: 0; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.exp-head-main { flex: 1; min-width: 0; display: block; }
+.exp-vendor { font-size: 14.5px; font-weight: 750; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .exp-meta { font-size: 11.5px; color: var(--muted); margin-top: 2px; display: flex; gap: 8px; flex-wrap: wrap; }
 .exp-total { font-size: 15px; font-weight: 800; flex: none; }
+.exp-chev { color: var(--muted); width: 16px; height: 16px; flex: none; transition: transform .15s; }
+.exp-card.is-open .exp-chev { transform: rotate(180deg); }
+.exp-body { margin-top: 4px; }
+.exp-body[hidden] { display: none; }
+.exp-memo-line { font-size: 12px; color: var(--muted); margin-top: 8px; overflow-wrap: anywhere; }
 .items { margin-top: 10px; border-top: 1px dashed var(--border); padding-top: 8px; display: flex; flex-direction: column; gap: 5px; }
 .item { display: flex; align-items: baseline; gap: 8px; font-size: 12.5px; }
 .item-name { flex: 1; min-width: 0; color: var(--text-2); overflow-wrap: anywhere; }
@@ -342,6 +350,7 @@ svg { display: block; }
 .item-sum { flex: none; font-weight: 650; min-width: 62px; text-align: right; }
 .item-sum.neg { color: var(--neg); }
 .exp-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+.exp-foot .exp-actions { margin-left: auto; }
 .receipt-thumb {
   width: 44px; height: 44px; border-radius: 10px; border: 1px solid var(--border);
   object-fit: cover; background: var(--surface-3); flex: none;
@@ -595,7 +604,7 @@ button.stat { font: inherit; color: inherit; text-align: left; cursor: pointer; 
 
 .item-opt .item-name { padding-left: 11px; font-size: 11.5px; color: var(--muted); }
 .item-opt .item-calc, .item-opt .item-sum { font-size: 10.5px; color: var(--muted); }
-.exp-actions { display: flex; gap: 5px; flex: none; }
+.exp-actions { display: flex; gap: 5px; flex: none; margin-left: auto; }
 .receipt-line { display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--muted); background: none; border: 0; padding: 0; cursor: pointer; font-family: inherit; text-align: left; }
 
 /* 고정 추가 버튼 */
