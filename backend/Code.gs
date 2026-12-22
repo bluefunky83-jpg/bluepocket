@@ -43,7 +43,7 @@ const T = {
   events: { name: '모임', headers: ['ID', '이름', '날짜', '1인당', '참석자', '메모'] },
   payments: { name: '입금', headers: ['ID', '멤버ID', '구분', '모임ID', '입금일', '금액', '배분', '메모', '기록자', '기록시각'] },
   expenses: { name: '지출', headers: ['ID', '날짜', '집행처', '메모', '합계', '영수증파일ID', '기록자', '기록시각', '출처', '세부필요', '배달비', '할인', '구분'] },
-  items: { name: '지출항목', headers: ['지출ID', '순번', '종류', '부모순번', '이름', '단가', '수량'] },
+  items: { name: '지출항목', headers: ['지출ID', '순번', '종류', '부모순번', '이름', '단가', '수량', '할인'] },
   notices: { name: '공지', headers: ['ID', '제목', '내용', '고정', '악보', '계좌', '작성시각', '수정시각'] },
   rejections: { name: '거절이력', headers: ['ID', '멤버ID', '이름', '이메일', '거절일', '사유', '처리자'] },
   settings: { name: '설정', headers: ['키', '값'] },
@@ -277,12 +277,15 @@ function expenses_() {
     const own = items.filter((it) => String(it[0]) === id);
     const menus = [];
     own.filter((it) => String(it[2]) === 'menu').sort((a, b) => Number(a[1]) - Number(b[1])).forEach((it) => {
-      menus.push({
+      const menu = {
         id: 'M' + it[1], name: String(it[4] || ''), qty: Number(it[6]) || 0, unitPrice: num_(it[5]),
         options: own.filter((o) => String(o[2]) === 'option' && Number(o[3]) === Number(it[1]))
           .sort((a, b) => Number(a[1]) - Number(b[1]))
           .map((o) => ({ id: 'O' + o[1], name: String(o[4] || ''), qty: Number(o[6]) || 0, unitPrice: num_(o[5]) })),
-      });
+      };
+      /* 품목별 할인(v0.4.7~): 할인 열이 비어 있는 예전 행은 필드를 넣지 않아 품목별 할인 모델이 아님을 표시한다. */
+      if (it[7] !== '' && it[7] != null) menu.discount = num_(it[7]);
+      menus.push(menu);
     });
     return {
       id, date: dateStr_(r[1]), vendor: String(r[2] || ''), memo: String(r[3] || ''),
@@ -359,7 +362,7 @@ function stateFor_(who) {
     meta: {
       band: '청바지밴드', year: Number(getSetting_('YEAR')) || new Date().getFullYear(),
       schemaVersion: 2, version: String(getSetting_('VERSION') || '1'),
-      storage: storage_(), dataMode: 'connected', buildVersion: 'v0.4.6',
+      storage: storage_(), dataMode: 'connected', buildVersion: 'v0.4.7',
     },
     settings: settingsPublic_(), members, events: events_(), payments: payments_(), expenses: expenses_(),
     notices: notices_(), rejections: who.isTreasurer ? rejections_() : [], handovers: who.isTreasurer ? handovers_() : [],
@@ -460,16 +463,26 @@ function saveExpense_(who, e) {
     const menus = (e.menus || []).filter((m) => String(m.name || '').trim());
     const totalOnly = menus.length ? 0 : num_(e.totalOnly != null ? e.totalOnly : e.total);
     if (!menus.length && !(totalOnly > 0)) throw new Error('NO_ITEMS');
+    /* 품목별 할인 모델(v0.4.7~): 품목에 discount 필드가 있으면 품목마다 할인을 빼고 계산한다.
+       예전 클라이언트(품목에 discount 없음)는 지출 전체 할인(e.discount)을 그대로 쓴다. */
+    const itemDiscountModel = menus.some((m) => m && Object.prototype.hasOwnProperty.call(m, 'discount') && m.discount !== undefined && m.discount !== null);
     let total = 0;
     menus.forEach((m) => {
       if (!(Number(m.qty) > 0)) throw new Error('INVALID_QTY');
-      total += num_(m.unitPrice) * Number(m.qty);
+      let menuSub = num_(m.unitPrice) * Number(m.qty);
       (m.options || []).forEach((o) => {
         if (String(o.name || '').trim() && !(Number(o.qty) > 0)) throw new Error('INVALID_QTY');
-        total += num_(o.unitPrice) * Number(o.qty);
+        menuSub += num_(o.unitPrice) * Number(o.qty);
       });
+      if (itemDiscountModel) {
+        const md = num_(m.discount);
+        if (md < 0 || md > menuSub) throw new Error('INVALID_DISCOUNT');
+        total += menuSub - md;
+      } else {
+        total += menuSub;
+      }
     });
-    const discount = e.discountApplied === false ? 0 : num_(e.discount);
+    const discount = itemDiscountModel ? 0 : (e.discountApplied === false ? 0 : num_(e.discount));
     total = menus.length ? total + num_(e.deliveryFee) - discount : totalOnly;
     if (total <= 0) throw new Error('INVALID_TOTAL');
     const id = String(e.id || '') || nextId_('E');
@@ -488,10 +501,12 @@ function saveExpense_(who, e) {
     let seq = 1;
     menus.forEach((m) => {
       const menuSeq = seq++;
-      itemSh.appendRow([id, menuSeq, 'menu', '', String(m.name).trim(), num_(m.unitPrice), Number(m.qty) || 0]);
+      /* 예전 전체 할인 모델이면 할인 열을 비워 둬서, 다시 읽을 때 품목별 할인 모델로 오해하지 않게 한다. */
+      const mdCell = itemDiscountModel ? num_(m.discount) : '';
+      itemSh.appendRow([id, menuSeq, 'menu', '', String(m.name).trim(), num_(m.unitPrice), Number(m.qty) || 0, mdCell]);
       (m.options || []).forEach((o) => {
         if (!String(o.name || '').trim()) return;
-        itemSh.appendRow([id, seq++, 'option', menuSeq, String(o.name).trim(), num_(o.unitPrice), Number(o.qty) || 0]);
+        itemSh.appendRow([id, seq++, 'option', menuSeq, String(o.name).trim(), num_(o.unitPrice), Number(o.qty) || 0, '']);
       });
     });
     bumpVersion_();
@@ -887,12 +902,15 @@ function writeTab_(key, rows) {
 
 function expenseTotal_(e) {
   if (!(e.menus || []).length) return num_(e.totalOnly != null ? e.totalOnly : e.total);
+  const itemDiscountModel = (e.menus || []).some((m) => m && Object.prototype.hasOwnProperty.call(m, 'discount') && m.discount !== undefined && m.discount !== null);
   let total = 0;
   (e.menus || []).forEach((m) => {
-    total += num_(m.unitPrice) * (Number(m.qty) || 0);
-    (m.options || []).forEach((o) => { total += num_(o.unitPrice) * (Number(o.qty) || 0); });
+    let menuSub = num_(m.unitPrice) * (Number(m.qty) || 0);
+    (m.options || []).forEach((o) => { menuSub += num_(o.unitPrice) * (Number(o.qty) || 0); });
+    total += itemDiscountModel ? (menuSub - num_(m.discount)) : menuSub;
   });
-  return total + num_(e.deliveryFee) - (e.discountApplied === false ? 0 : num_(e.discount));
+  const legacyDiscount = itemDiscountModel ? 0 : (e.discountApplied === false ? 0 : num_(e.discount));
+  return total + num_(e.deliveryFee) - legacyDiscount;
 }
 
 /** JSON 백업을 이 시트에 복원한다. 설정·토큰·감사로그는 건드리지 않는다. */
@@ -917,20 +935,22 @@ function restoreState_(who, state) {
     const itemRows = [];
     const expenseRows = (state.expenses || []).map((e) => {
       const id = String(e.id);
+      const itemDiscountModel = (e.menus || []).some((m) => m && Object.prototype.hasOwnProperty.call(m, 'discount') && m.discount !== undefined && m.discount !== null);
       let seq = 1;
       (e.menus || []).forEach((m) => {
         const menuSeq = seq++;
-        itemRows.push([id, menuSeq, 'menu', '', String(m.name || ''), num_(m.unitPrice), Number(m.qty) || 0]);
+        itemRows.push([id, menuSeq, 'menu', '', String(m.name || ''), num_(m.unitPrice), Number(m.qty) || 0,
+          itemDiscountModel ? num_(m.discount) : '']);
         (m.options || []).forEach((o) => {
           if (!String(o.name || '').trim()) return;
-          itemRows.push([id, seq++, 'option', menuSeq, String(o.name || '').trim(), num_(o.unitPrice), Number(o.qty) || 0]);
+          itemRows.push([id, seq++, 'option', menuSeq, String(o.name || '').trim(), num_(o.unitPrice), Number(o.qty) || 0, '']);
         });
       });
       return [id, dateStr_(e.date), String(e.vendor || ''), String(e.memo || ''), expenseTotal_(e),
         (e.receipt && e.receipt.id) ? String(e.receipt.id) : '', who.email, nowIso_(),
         String(e.source || 'manual'), e.needsDetails ? 'Y' : '',
         (e.menus || []).length ? num_(e.deliveryFee) : 0,
-        (e.menus || []).length && e.discountApplied !== false ? num_(e.discount) : 0,
+        (e.menus || []).length && !itemDiscountModel && e.discountApplied !== false ? num_(e.discount) : 0,
         EXPENSE_CATEGORY[expenseCategoryKey_(e.category)] || ''];
     });
     const noticeRows = (state.notices || []).map((n) => [String(n.id), String(n.title || ''), String(n.body || ''),

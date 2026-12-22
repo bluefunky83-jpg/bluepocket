@@ -10,11 +10,12 @@ export const DEFAULT_OCR_MODELS = ['gemini-2.5-flash', 'gemini-2.0-flash'];
 const PROMPT = [
   '이미지에 있는 한국 영수증을 읽고 아래 JSON만 출력하세요. 설명 문장이나 코드 블록은 쓰지 마세요.',
   '{"vendor":"가게명(없으면 빈 문자열)","itemsSummary":"주요 품목을 짧게 쉼표로 요약(3~6개, 없으면 빈 문자열)",'
-    + '"items":[{"name":"품목명","unitPrice":단가 숫자,"qty":수량 숫자,'
+    + '"items":[{"name":"품목명","unitPrice":단가 숫자,"qty":수량 숫자,"discount":그 품목의 할인액 숫자(없으면 0),'
     + '"options":[{"name":"옵션명","unitPrice":단가 숫자,"qty":수량 숫자}]}],'
-    + '"deliveryFee":배송비/배달비 숫자(없으면 0),"discount":할인액 숫자(없으면 0),'
+    + '"deliveryFee":배송비/배달비 숫자(없으면 0),"discount":품목에 붙지 않은 주문 전체 할인액 숫자(없으면 0),'
     + '"total":숫자만(원 단위 정수, 없으면 0),"date":"YYYY-MM-DD(없으면 빈 문자열)"}',
   '품목 단가는 행 합계가 아니라 1개 가격으로 적고, 옵션은 그 품목 아래에 넣으세요. 배송비는 주문 전체에 한 번만 적으세요.',
+  '할인이 특정 품목에 붙어 있으면 그 품목의 items[].discount에 적고, 주문 전체에 걸린 할인만 최상위 discount에 적으세요. 같은 금액을 두 곳에 중복으로 넣지 마세요.',
   '금액은 합계/결제금액/받을금액을 우선하고, 할인·부가세를 합계에 중복 반영하지 마세요. 읽을 수 없는 품목은 만들지 마세요.',
 ].join('\n');
 
@@ -33,6 +34,7 @@ function normalizeItems(raw) {
       name: String((m && m.name) || '').trim(),
       unitPrice: num(m && (m.unitPrice != null ? m.unitPrice : m.price)),
       qty: qty(m && m.qty),
+      discount: num(m && m.discount),
       options: (Array.isArray(m && m.options) ? m.options : [])
         .map((o) => ({
           name: String((o && o.name) || '').trim(),

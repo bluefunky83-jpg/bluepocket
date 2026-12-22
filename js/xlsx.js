@@ -193,9 +193,14 @@ export function buildLedgerWorkbook({ members, payments, expenses, meta, compute
     (e.menus || []).forEach((menu) => {
       rows.push({ name: menu.name, unitPrice: Math.round(menu.unitPrice), qty: Number(menu.qty) });
       (menu.options || []).forEach((o) => rows.push({ name: '  ' + o.name, unitPrice: Math.round(o.unitPrice), qty: Number(o.qty) }));
+      if (Object.prototype.hasOwnProperty.call(menu, 'discount') && Math.round(Number(menu.discount) || 0) > 0) {
+        rows.push({ name: '  ' + menu.name + ' 할인', unitPrice: -Math.round(menu.discount), qty: 1 });
+      }
     });
     if (e.deliveryFee) rows.push({ name: '배달비', unitPrice: Math.round(e.deliveryFee), qty: 1 });
-    if (e.discount) rows.push({ name: '할인', unitPrice: -Math.round(e.discount), qty: 1 });
+    if (e.discount && !(e.menus || []).some((m) => Object.prototype.hasOwnProperty.call(m, 'discount'))) {
+      rows.push({ name: '할인', unitPrice: -Math.round(e.discount), qty: 1 });
+    }
     rows.forEach((row, i) => {
       if (i === 0) {
         set(s2, r, 2, { v: dateSerial(e.date), s: S.DATE });

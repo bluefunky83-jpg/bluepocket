@@ -45,13 +45,27 @@ function toCsv(headers, rows) {
 function allocText(p) {
   return (p.allocations || []).map((a) => `${a.period}:${a.amount}`).join(';');
 }
+function itemDiscountOf(m) {
+  return m && Object.prototype.hasOwnProperty.call(m, 'discount') ? Math.max(0, Math.round(Number(m.discount) || 0)) : 0;
+}
+function expenseCsvTotal(e) {
+  const menus = e.menus || [];
+  if (!menus.length) return Math.round(Number(e.totalOnly != null ? e.totalOnly : e.total) || 0);
+  const itemModel = menus.some((m) => m && Object.prototype.hasOwnProperty.call(m, 'discount'));
+  const items = menus.reduce((s, m) => s + Number(m.unitPrice || 0) * Number(m.qty || 0)
+    + (m.options || []).reduce((x, o) => x + Number(o.unitPrice || 0) * Number(o.qty || 0), 0)
+    - (itemModel ? itemDiscountOf(m) : 0), 0);
+  const legacy = itemModel ? 0 : Number(e.discount || 0);
+  return items + Number(e.deliveryFee || 0) - legacy;
+}
 function itemText(e) {
   const parts = (e.menus || []).map((m) => {
     const opts = (m.options || []).map((o) => `${o.name}×${o.qty}@${o.unitPrice}`).join('/');
-    return `${m.name}×${m.qty}@${m.unitPrice}${opts ? '(' + opts + ')' : ''}`;
+    const disc = itemDiscountOf(m) ? ` [할인 ${itemDiscountOf(m)}]` : '';
+    return `${m.name}×${m.qty}@${m.unitPrice}${opts ? '(' + opts + ')' : ''}${disc}`;
   });
   if (e.deliveryFee) parts.push(`배달비:${e.deliveryFee}`);
-  if (e.discount) parts.push(`할인:${e.discount}`);
+  if (e.discount && !(e.menus || []).some((m) => Object.prototype.hasOwnProperty.call(m, 'discount'))) parts.push(`할인:${e.discount}`);
   return parts.join(' / ');
 }
 
@@ -67,10 +81,7 @@ export function buildCsvFiles(state) {
     ['지출ID', '날짜', '집행처', '메모', '합계', '품목', '영수증파일ID', '출처'],
     (state.expenses || []).slice().sort((a, b) => String(a.date).localeCompare(String(b.date)))
       .map((e) => {
-        const total = (e.menus || []).reduce((s, m) => s + Number(m.unitPrice || 0) * Number(m.qty || 0)
-          + (m.options || []).reduce((x, o) => x + Number(o.unitPrice || 0) * Number(o.qty || 0), 0), 0)
-          + Number(e.deliveryFee || 0) - Number(e.discount || 0);
-        return [e.id, e.date, e.vendor || '', e.memo || '', total, itemText(e), e.receipt?.id || '', e.source || ''];
+        return [e.id, e.date, e.vendor || '', e.memo || '', expenseCsvTotal(e), itemText(e), e.receipt?.id || '', e.source || ''];
       })
   );
   const membersCsv = toCsv(

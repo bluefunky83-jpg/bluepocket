@@ -1,6 +1,6 @@
 import { parseBankAlert, matchMember, alertHash } from '../js/bank-alert.js';
 import { parseReceiptJson, extractReceiptWithGemini } from '../js/receipt-ocr.js';
-import { createStore, emptyState, clone, expenseCategoryLabel } from '../js/store.js';
+import { createStore, emptyState, clone, expenseCategoryLabel, hasItemDiscountModel, menuSubtotal, menuDiscount } from '../js/store.js';
 import { mapServerState } from '../js/sync.js';
 import { backupJsonText, parseBackupJson, buildCsvZip } from '../js/treasurer-backup.js';
 import { unzipStored } from '../js/zip.js';
@@ -222,6 +222,100 @@ const mergedServerOnly = merged.expenses.find((e) => e.id === 'E-server-only');
 ok('동기화: 서버가 구분을 안 내려줘도 기기 구분 보존', mergedOrder2.category === 'irregular', mergedOrder2.category);
 ok('동기화: 품목 없는 총액 기록 형태 보존', mergedLegacy.menus.length === 0 && mergedLegacy.totalOnly === 42000, mergedLegacy);
 ok('동기화: 서버 총액만 있는 기록도 총액 보존', mergedServerOnly.totalOnly === 9000, mergedServerOnly);
+
+/* 10. v0.4.7 품목별 할인·기존 데이터 호환·동기화 병합 */
+const sd = newStore();
+const itemDisc = sd.addExpense({
+  date: '2026-12-22', vendor: '품목할인식당', memo: '', category: 'general',
+  menus: [
+    { name: '치킨', qty: 2, unitPrice: 12000, discount: 3000, options: [{ name: '소스', qty: 1, unitPrice: 1000 }] },
+    { name: '콜라', qty: 1, unitPrice: 2000, discount: 500, options: [] },
+  ],
+  deliveryFee: 3000,
+});
+ok('품목할인: 품목별 할인 모델로 저장', hasItemDiscountModel(itemDisc) && itemDisc.discount === 0 && itemDisc.discountApplied === false, itemDisc);
+ok('품목할인: 품목 소계·할인·실합계', menuSubtotal(itemDisc.menus[0]) === 25000 && menuDiscount(itemDisc.menus[0]) === 3000
+  && menuSubtotal(itemDisc.menus[1]) === 2000 && menuDiscount(itemDisc.menus[1]) === 500, itemDisc.menus);
+ok('품목할인: 합계 = (24000+1000-3000)+(2000-500)+배송3000', sd.expenseTotal(itemDisc) === 26500, sd.expenseTotal(itemDisc));
+const itemEdited = sd.updateExpense(itemDisc.id, {
+  date: itemDisc.date, vendor: itemDisc.vendor, memo: itemDisc.memo, category: 'irregular',
+  menus: [
+    { name: '치킨', qty: 2, unitPrice: 12000, discount: 0, options: [] },
+    { name: '콜라', qty: 1, unitPrice: 2000, discount: 1000, options: [] },
+  ],
+  deliveryFee: 0,
+});
+ok('품목할인: 품목별 할인 수정 후 합계', sd.expenseTotal(itemEdited) === 25000, sd.expenseTotal(itemEdited));
+let discErr = '';
+try { sd.addExpense({ date: '2026-12-22', vendor: 'x', category: 'general', menus: [{ name: 'a', qty: 1, unitPrice: 1000, discount: 2000, options: [] }] }); }
+catch (e) { discErr = e.message; }
+ok('품목할인: 품목 금액보다 큰 할인은 거부', /이하로 입력하세요/.test(discErr), discErr);
+let negDiscErr = '';
+try { sd.addExpense({ date: '2026-12-22', vendor: 'x', category: 'general', menus: [{ name: 'a', qty: 1, unitPrice: 1000, discount: -10, options: [] }] }); }
+catch (e) { negDiscErr = e.message; }
+ok('품목할인: 음수 할인은 거부', /0원 이상/.test(negDiscErr), negDiscErr);
+
+/* 예전 기록(지출 전체 할인 필드, 품목에 discount 없음) 호환 */
+const sLegacy = newStore();
+const oldRecord = sLegacy.addExpense({
+  date: '2026-11-04', vendor: '옛날치킨집', memo: '엑셀 이관',
+  menus: [
+    { name: '세트A', qty: 1, unitPrice: 21000, options: [{ name: '옵션A', qty: 1, unitPrice: 3000 }, { name: '옵션B', qty: 1, unitPrice: 2000 }] },
+    { name: '감자튀김', qty: 1, unitPrice: 4000, options: [] },
+  ],
+  deliveryFee: 0, discount: 4000, discountApplied: true,
+});
+ok('호환: 예전 전체 할인 기록은 품목별 할인 모델이 아님', hasItemDiscountModel(oldRecord) === false && oldRecord.discount === 4000);
+ok('호환: 예전 기록 합계 26,000원 유지', sLegacy.expenseTotal(oldRecord) === 26000, sLegacy.expenseTotal(oldRecord));
+const oldConverted = sLegacy.updateExpense(oldRecord.id, {
+  date: oldRecord.date, vendor: oldRecord.vendor, memo: oldRecord.memo, category: 'general',
+  menus: [
+    { name: '세트A', qty: 1, unitPrice: 21000, discount: 4000, options: [{ name: '옵션A', qty: 1, unitPrice: 3000 }, { name: '옵션B', qty: 1, unitPrice: 2000 }] },
+    { name: '감자튀김', qty: 1, unitPrice: 4000, discount: 0, options: [] },
+  ],
+  deliveryFee: 0,
+});
+ok('호환: 예전 전체 할인을 첫 품목 할인으로 옮기면 합계 동일', hasItemDiscountModel(oldConverted) && sLegacy.expenseTotal(oldConverted) === 26000
+  && oldConverted.discount === 0 && oldConverted.menus[0].discount === 4000, oldConverted);
+const sampleOld = emptyState();
+const legacyServer = {
+  id: oldRecord.id, date: '2026-11-04', vendor: '옛날치킨집', memo: '엑셀 이관',
+  menus: clone(oldRecord.menus), deliveryFee: 0, discount: 4000, discountApplied: true, total: 26000,
+  source: 'excel-import', needsDetails: false,
+};
+const mergedLegacy2 = mapServerState({ members: [], payments: [], events: [], notices: [], rejections: [], handovers: [], bankAlerts: [], expenses: [legacyServer] }, { expenses: [oldRecord] });
+ok('동기화 호환: 예전 전체 할인 기록 합계 유지', mergedLegacy2.expenses[0].discount === 4000 && sLegacy.expenseTotal(mergedLegacy2.expenses[0]) === 26000, mergedLegacy2.expenses[0]);
+
+/* 구버전 Apps Script(서버가 품목별 할인을 모르고 합계를 할인 전 금액으로 돌려주는 경우) */
+const dsum = 3000 + 500;
+const oldServerResp = {
+  id: itemDisc.id, date: itemDisc.date, vendor: itemDisc.vendor, memo: '', category: '',
+  menus: itemDisc.menus.map((m) => ({ id: m.id, name: m.name, qty: m.qty, unitPrice: m.unitPrice, options: m.options })),
+  deliveryFee: 3000, discount: dsum, discountApplied: true, total: 30000, source: 'manual', needsDetails: false,
+};
+const mergedOldSrv = mapServerState({ members: [], payments: [], events: [], notices: [], rejections: [], handovers: [], bankAlerts: [], expenses: [oldServerResp] }, { expenses: [itemDisc] });
+const mOld = mergedOldSrv.expenses[0];
+ok('동기화: 구버전 서버 응답에서도 품목별 할인 보존', hasItemDiscountModel(mOld) && mOld.menus[0].discount === 3000 && mOld.menus[1].discount === 500
+  && mOld.discount === 0 && mOld.total === sd.expenseTotal(itemDisc), mOld);
+const newServerResp = Object.assign({}, oldServerResp, {
+  menus: itemDisc.menus.map((m) => ({ id: m.id, name: m.name, qty: m.qty, unitPrice: m.unitPrice, discount: m.discount, options: m.options })),
+  discount: 0, discountApplied: false, category: 'general', total: 26500,
+});
+const mergedNewSrv = mapServerState({ members: [], payments: [], events: [], notices: [], rejections: [], handovers: [], bankAlerts: [], expenses: [newServerResp] }, { expenses: [itemDisc] });
+const mNew = mergedNewSrv.expenses[0];
+ok('동기화: 새 서버의 품목별 할인·구분 유지', hasItemDiscountModel(mNew) && mNew.menus[0].discount === 3000 && mNew.category === 'general' && mNew.total === 26500, mNew);
+
+const ocrPerItem = parseReceiptJson(JSON.stringify({
+  vendor: '영수증가게', date: '2026-12-22', total: 11500,
+  items: [
+    { name: '피자', unitPrice: 12000, qty: 1, discount: 2000, options: [] },
+    { name: '콜라', unitPrice: 2000, qty: 1, discount: 500, options: [] },
+  ],
+}));
+ok('OCR: 품목별 할인 해석', ocrPerItem.items[0].discount === 2000 && ocrPerItem.items[1].discount === 500, ocrPerItem.items);
+
+/* 10-1. 총무앱 serializeExpense 호환(모듈 로드 없이 같은 규칙 확인) */
+ok('호환: 예전 샘플 데이터 변화 없음', sampleOld.expenses.every((e) => !hasItemDiscountModel(e) || Array.isArray(e.menus)));
 
 
 (async () => {

@@ -32,6 +32,27 @@ export function normalizeExpenseCategory(v) {
   return hit ? hit.key : '';
 }
 
+/** 품목별 할인 모델(v0.4.7~)인지: 품목에 discount 필드가 있으면 품목별 할인.
+ *  v0.4.6까지의 기록은 품목에 discount 필드가 없고 지출 전체 discount 필드를 쓴다. */
+export function hasItemDiscountModel(e) {
+  return !!e && (e.menus || []).some((m) => m && Object.prototype.hasOwnProperty.call(m, 'discount'));
+}
+/** 품목 한 줄 합계(단가×수량 + 옵션, 할인 전) */
+export function menuSubtotal(menu) {
+  const own = won(menu.unitPrice) * (Number(menu.qty) || 0);
+  const opts = (menu.options || []).reduce((s, o) => s + won(o.unitPrice) * (Number(o.qty) || 0), 0);
+  return own + opts;
+}
+/** 품목별 할인 금액(품목별 할인 모델일 때만) */
+export function menuDiscount(menu) {
+  if (!menu || !Object.prototype.hasOwnProperty.call(menu, 'discount')) return 0;
+  return Math.max(0, won(menu.discount));
+}
+/** 품목 실합계(품목 할인 차감 후) */
+export function menuTotal(menu) {
+  return menuSubtotal(menu) - menuDiscount(menu);
+}
+
 const STORAGE_KEY = 'bluepocket.state.v2';
 const SETTINGS_KEY = 'bluepocket.settings';
 
@@ -606,31 +627,35 @@ export function createStore(options = {}) {
   /* ---------------- 지출 ---------------- */
   function expenses() { return state.expenses.slice(); }
 
-  function menuTotal(menu) {
-    const own = won(menu.unitPrice) * (Number(menu.qty) || 0);
-    const opts = (menu.options || []).reduce((s, o) => s + won(o.unitPrice) * (Number(o.qty) || 0), 0);
-    return own + opts;
-  }
   function expenseTotal(e) {
     const menus = e.menus || [];
     /* 품목 없이 총액만 있는 기존 기록은 총액을 그대로 보존한다(배송·할인 중복 반영 금지). */
     if (!menus.length) return won(e.totalOnly != null ? e.totalOnly : e.total);
-    const discount = e.discountApplied === false ? 0 : won(e.discount);
-    return menus.reduce((s, m) => s + menuTotal(m), 0) + won(e.deliveryFee) - discount;
+    const itemModel = hasItemDiscountModel(e);
+    /* 예전 기록(지출 전체 할인)은 그대로 차감하고, 품목별 할인 기록에서는 쓰지 않는다. */
+    const legacyDiscount = itemModel ? 0 : (e.discountApplied === false ? 0 : won(e.discount));
+    return menus.reduce((s, m) => s + menuTotal(m), 0) + won(e.deliveryFee) - legacyDiscount;
   }
 
   function normalizeExpense(input) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(input.date || '')) throw new Error('날짜를 입력하세요');
-    const menus = (input.menus || [])
-      .map((menu, i) => ({
-        id: menu.id || `M${i + 1}`,
-        name: String(menu.name || '').trim(),
-        qty: Number(menu.qty),
-        unitPrice: won(menu.unitPrice),
-        options: (menu.options || [])
-          .map((o, j) => ({ id: o.id || `O${i + 1}-${j + 1}`, name: String(o.name || '').trim(), qty: Number(o.qty), unitPrice: won(o.unitPrice) }))
-          .filter((o) => o.name),
-      }))
+    const rawMenus = Array.isArray(input.menus) ? input.menus : [];
+    /* 품목 중 하나라도 discount 필드를 가지면 품목별 할인 모델로 저장한다. */
+    const itemDiscountInput = rawMenus.some((m) => m && Object.prototype.hasOwnProperty.call(m, 'discount') && m.discount !== undefined);
+    const menus = rawMenus
+      .map((menu, i) => {
+        const next = {
+          id: menu.id || `M${i + 1}`,
+          name: String(menu.name || '').trim(),
+          qty: Number(menu.qty),
+          unitPrice: won(menu.unitPrice),
+          options: (menu.options || [])
+            .map((o, j) => ({ id: o.id || `O${i + 1}-${j + 1}`, name: String(o.name || '').trim(), qty: Number(o.qty), unitPrice: won(o.unitPrice) }))
+            .filter((o) => o.name),
+        };
+        if (itemDiscountInput) next.discount = won(menu.discount);
+        return next;
+      })
       .filter((menu) => menu.name);
     const totalOnly = menus.length ? 0 : won(input.totalOnly != null ? input.totalOnly : input.total);
     if (!menus.length && !(totalOnly > 0)) throw new Error('품목을 1개 이상 입력하거나 총액을 입력하세요');
@@ -642,11 +667,21 @@ export function createStore(options = {}) {
         if (o.unitPrice < 0) throw new Error(`'${o.name}' 옵션 단가는 0원 이상이어야 합니다`);
       });
     });
+    /* 품목별 할인 모델: 품목마다 할인 금액을 검증한다. */
+    if (itemDiscountInput) {
+      menus.forEach((menu) => {
+        if (!(menu.discount >= 0)) throw new Error(`'${menu.name}' 할인 금액은 0원 이상이어야 합니다`);
+        const sub = menuSubtotal(menu);
+        if (menu.discount > sub) throw new Error(`'${menu.name}' 할인은 품목 금액(${fmtWon(sub)}원) 이하로 입력하세요`);
+      });
+    }
     const deliveryFee = menus.length ? won(input.deliveryFee) : 0;
-    const discountApplied = menus.length
+    /* 예전 전체 할인 필드는 품목별 할인 모델이 아닐 때만 보존한다. */
+    const legacyModel = menus.length && !itemDiscountInput;
+    const discountApplied = legacyModel
       ? (input.discountApplied === undefined ? won(input.discount) > 0 : !!input.discountApplied)
       : false;
-    const discount = discountApplied ? won(input.discount) : 0;
+    const discount = legacyModel && discountApplied ? won(input.discount) : 0;
     if (deliveryFee < 0) throw new Error('배송비는 0원 이상이어야 합니다');
     if (discount < 0) throw new Error('할인 금액은 0원 이상이어야 합니다');
     const total = menus.length
@@ -1135,7 +1170,7 @@ export function createStore(options = {}) {
     payments, addPayment, updatePayment, removePayment, allocatedFor, allocationDates,
     previewAllocation, duesForMember, duesSummary, memberDuesMonths, memberDuesSummary,
     specialStatus, memberSpecialStatuses, memberHistory,
-    expenses, addExpense, updateExpense, removeExpense, attachReceipt, expenseTotal: expenseTotalOf, menuTotal,
+    expenses, addExpense, updateExpense, removeExpense, attachReceipt, expenseTotal: expenseTotalOf, menuTotal, menuSubtotal, menuDiscount, hasItemDiscountModel,
     ensureOtherIncomeMember, bankAlerts, upsertBankAlert, applyBankAlert, linkBankAlert, ignoreBankAlert, removeBankAlert,
     notices, noticeById, addNotice, updateNotice, toggleNoticePin, removeNotice,
     compute, musicNoticeFor, checks, snapshot, switchStorage, reset, persist, getLastError, replaceState,

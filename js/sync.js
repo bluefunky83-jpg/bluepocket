@@ -7,20 +7,35 @@
  *  - 로그인 토큰은 api 모듈 메모리에만 있다.
  */
 
-function computedTotal(e) {
+function hasOwn(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
+function hasItemDiscountModel(e) {
+  return !!e && (e.menus || []).some((m) => m && hasOwn(m, 'discount') && m.discount !== undefined);
+}
+function menuDiscountOf(m) {
+  return m && hasOwn(m, 'discount') ? Math.max(0, Math.round(Number(m.discount) || 0)) : 0;
+}
+
+/** 지출 합계(서버 버전 호환용). opts.ignoreItemDiscount=true면 품목별 할인을 빼지 않은 금액을 구한다. */
+function computedTotal(e, opts = {}) {
   const menus = e.menus || [];
   if (!menus.length) return Math.round(Number(e.totalOnly != null ? e.totalOnly : e.total) || 0);
-  const discount = e.discountApplied === false ? 0 : Math.round(Number(e.discount) || 0);
-  return menus.reduce((sum, m) => sum
-    + Math.round(Number(m.unitPrice) || 0) * (Number(m.qty) || 0)
-    + (m.options || []).reduce((os, o) => os + Math.round(Number(o.unitPrice) || 0) * (Number(o.qty) || 0), 0), 0)
-    + Math.round(Number(e.deliveryFee) || 0) - discount;
+  const itemModel = hasItemDiscountModel(e);
+  let total = 0;
+  menus.forEach((m) => {
+    total += Math.round(Number(m.unitPrice) || 0) * (Number(m.qty) || 0);
+    total += (m.options || []).reduce((os, o) => os + Math.round(Number(o.unitPrice) || 0) * (Number(o.qty) || 0), 0);
+    if (!opts.ignoreItemDiscount && itemModel) total -= menuDiscountOf(m);
+  });
+  const legacyDiscount = itemModel ? 0 : (e.discountApplied === false ? 0 : Math.round(Number(e.discount) || 0));
+  return total + Math.round(Number(e.deliveryFee) || 0) - legacyDiscount;
 }
 
 /**
- * 서버가 아직 내려주지 않는 값(지출 구분 등)과 품목 없는 총액 기록,
+ * 서버가 아직 내려주지 않는 값(지출 구분·품목별 할인 등)과 품목 없는 총액 기록,
  * 옵션 연결이 끊겨 합계가 어긋난 응답은 기기에 저장된 같은 기록으로 보존한다.
  * 서버 합계와 기기 합계가 같을 때만 품목을 되살려, 다른 편집을 덮지 않는다.
+ * 구버전 Apps Script는 품목별 할인을 모르고 합계를 할인 전 금액으로 돌려주므로,
+ * 그 경우(서버 합계 = 기기 할인 전 금액)에도 기기의 품목별 할인을 보존한다.
  */
 function mergeExpenses(serverList, localList) {
   const localById = new Map((localList || []).map((e) => [String(e.id), e]));
@@ -33,19 +48,27 @@ function mergeExpenses(serverList, localList) {
     }
     const serverTotal = Math.round(Number(e.total) || 0);
     if (!(e.menus || []).length && serverTotal > 0) e.totalOnly = serverTotal;
-    if (local && serverTotal > 0 && computedTotal(local) === serverTotal) {
-      if (Number(local.totalOnly) > 0 && !(local.menus || []).length) {
-        e.menus = [];
-        e.totalOnly = Number(local.totalOnly);
-        e.deliveryFee = 0;
-        e.discount = 0;
-        e.discountApplied = false;
-      } else if (computedTotal(e) !== serverTotal && (local.menus || []).length) {
-        e.menus = JSON.parse(JSON.stringify(local.menus));
-        e.deliveryFee = local.deliveryFee || 0;
-        e.discount = local.discount || 0;
-        e.discountApplied = local.discountApplied;
-        e.totalOnly = 0;
+    if (local && serverTotal > 0) {
+      const localNet = computedTotal(local);
+      const localGross = computedTotal(local, { ignoreItemDiscount: true });
+      const matched = localNet === serverTotal || localGross === serverTotal;
+      if (matched) {
+        if (Number(local.totalOnly) > 0 && !(local.menus || []).length) {
+          e.menus = [];
+          e.totalOnly = Number(local.totalOnly);
+          e.deliveryFee = 0;
+          e.discount = 0;
+          e.discountApplied = false;
+        } else if ((local.menus || []).length
+          && (computedTotal(e) !== localNet || (hasItemDiscountModel(local) && !hasItemDiscountModel(e)))) {
+          e.menus = JSON.parse(JSON.stringify(local.menus));
+          e.deliveryFee = local.deliveryFee || 0;
+          e.discount = hasItemDiscountModel(local) ? 0 : (local.discount || 0);
+          e.discountApplied = hasItemDiscountModel(local) ? false : local.discountApplied;
+          e.totalOnly = 0;
+          e.total = localNet;
+          if (!e.category && local.category) e.category = local.category;
+        }
       }
     }
     return e;

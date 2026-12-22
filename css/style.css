@@ -787,21 +787,54 @@ code {
 }
 .dues-member-btn { width: 100%; background: none; border-left: 0; border-right: 0; border-top: 0; color: inherit; font: inherit; text-align: left; cursor: pointer; }
 
-/* ---------- v0.4.6 지출 모달·구분·품목 편집 ---------- */
+/* ---------- v0.4.7 모든 팝업 가운데 모달 · 모바일 키보드 대응 ---------- */
 .sheet.sheet-modal {
-  left: 12px; right: 12px; bottom: auto; top: 50%;
+  left: 12px; right: 12px; bottom: auto;
+  top: var(--modal-mid, 50%);
   transform: translateY(-50%);
   max-width: 536px; margin: 0 auto;
-  border-bottom: 1px solid var(--border);
+  border: 1px solid var(--border);
   border-radius: 20px;
-  max-height: calc(100dvh - 24px);
+  box-shadow: 0 18px 50px rgba(2, 6, 18, .55);
+  max-height: var(--modal-max, calc(100dvh - 24px));
   padding-bottom: 0;
   animation: modalIn .2s ease;
 }
 @keyframes modalIn { from { transform: translateY(calc(-50% + 10px)); opacity: .6; } to { transform: translateY(-50%); opacity: 1; } }
 .sheet-modal .sheet-grip { display: none; }
-.sheet-modal .sheet-head { padding-top: 12px; }
-.sheet-modal .sheet-body { padding-bottom: 12px; }
+.sheet-modal .sheet-head { flex: none; padding-top: 12px; }
+.sheet-modal .sheet-body {
+  flex: 1 1 auto; min-height: 0;
+  padding-bottom: 14px;
+  overflow-y: auto; -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain; touch-action: pan-y;
+}
+
+/* 동기화 상태 줄(상단) */
+.sync-status {
+  display: flex; align-items: center; gap: 6px;
+  max-width: 560px; margin: 0 auto;
+  padding: 6px 14px; font-size: 11px; color: var(--muted);
+  border-bottom: 1px solid var(--border); background: var(--bg-soft);
+}
+.sync-status .sync-ic { width: 13px; height: 13px; flex: none; }
+.sync-status.sync-done { color: var(--muted); }
+.sync-status.sync-done .sync-ic { color: var(--pos); }
+.sync-status.sync-syncing .sync-ic { color: var(--accent-2); animation: syncSpin 1s linear infinite; }
+.sync-status.sync-pending { color: var(--warn); }
+.sync-status.sync-pending .sync-ic { color: var(--warn); }
+.sync-status.sync-error { color: var(--neg); }
+.sync-status.sync-error .sync-ic { color: var(--neg); }
+@keyframes syncSpin { to { transform: rotate(360deg); } }
+
+/* 품목별 할인 입력 */
+.menu-disc { display: flex; margin-top: 6px; }
+.menu-disc label {
+  flex: 1; min-width: 0; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  font-size: 10.5px; font-weight: 700; color: var(--muted);
+}
+.menu-disc input { width: 104px; padding: 6px 8px; font-size: 11.5px; border-radius: 8px; background: var(--surface); }
+.item-disc .item-sum.neg { color: var(--neg); }
 
 .cat-row { display: flex; gap: 6px; }
 .cat-chip {

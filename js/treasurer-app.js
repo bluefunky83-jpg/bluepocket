@@ -1,5 +1,5 @@
 /**
- * 블루포켓 v0.4.6 — 총무 1인 전용 화면.
+ * 블루포켓 v0.4.7 — 총무 1인 전용 화면.
  *
  * - 로그인 없이 바로 총무 대시보드로 들어간다(설정에서 기존 로그인·전체 메뉴 모드로 전환 가능).
  * - 악보함·멤버 승인·공지/알림 탭은 기본 숨김. 하단 메뉴는 홈·회비·지출·설정 4개.
@@ -10,7 +10,7 @@
 
 import {
   createStore, fmtWon, fmtDate, won, kstPeriod, kstDateStr, monthLabel,
-  EXPENSE_CATEGORIES, expenseCategoryLabel,
+  EXPENSE_CATEGORIES, expenseCategoryLabel, hasItemDiscountModel, menuSubtotal,
 } from './store.js';
 import { bootConfig, isConnected, setConfig, clearConfig, ApiClient, validateAppsScriptUrl } from './api.js';
 import { mapServerState } from './sync.js';
@@ -56,6 +56,11 @@ const ui = {
 let sheetCtx = {};
 let syncBusy = false;
 let nativeChecked = false;
+
+/* 백그라운드 서버 반영 큐(v0.4.7): 기기 저장은 즉시, 구글 시트 반영은 뒤에서 순서대로 진행한다. */
+let bgChain = Promise.resolve();
+const bgState = { inflight: 0 };
+let outboxRetryTimer = null;
 
 /* ------------------------------------------------------------------ */
 /* 공통 유틸                                                          */
@@ -132,11 +137,23 @@ function stampNow() {
 }
 
 function serializeExpense(e) {
-  const menus = (e.menus || []).map((m) => ({
-    name: m.name, qty: m.qty, unitPrice: m.unitPrice,
-    options: (m.options || []).map((o) => ({ name: o.name, qty: o.qty, unitPrice: o.unitPrice })),
-  }));
+  const ownMenus = e.menus || [];
+  const itemModel = hasItemDiscountModel(e);
+  const menus = ownMenus.map((m) => {
+    const out = {
+      name: m.name, qty: m.qty, unitPrice: m.unitPrice,
+      options: (m.options || []).map((o) => ({ name: o.name, qty: o.qty, unitPrice: o.unitPrice })),
+    };
+    if (Object.prototype.hasOwnProperty.call(m, 'discount')) out.discount = won(m.discount);
+    return out;
+  });
   const totalOnly = menus.length ? 0 : won(e.totalOnly != null ? e.totalOnly : e.total);
+  /* 품목별 할인 기록도 예전 Apps Script(지출 전체 할인만 지원)가 같은 합계를 계산하도록
+     할인 합계를 기존 할인 필드에 함께 보낸다. 새 백엔드는 품목별 할인을 우선한다. */
+  const itemDiscountSum = menus.length && itemModel
+    ? ownMenus.reduce((s, m) => s + Math.max(0, won(m.discount)), 0) : 0;
+  const legacyDiscount = menus.length && !itemModel && e.discountApplied !== false ? won(e.discount) : 0;
+  const discount = itemModel ? itemDiscountSum : legacyDiscount;
   return {
     id: e.id, date: e.date, vendor: e.vendor, memo: e.memo,
     category: e.category || '',
@@ -148,8 +165,8 @@ function serializeExpense(e) {
     totalOnly,
     total: store.expenseTotal(e),
     deliveryFee: menus.length ? (e.deliveryFee || 0) : 0,
-    discount: menus.length && e.discountApplied !== false ? (e.discount || 0) : 0,
-    discountApplied: menus.length ? e.discountApplied !== false && !!(e.discountApplied || e.discount) : false,
+    discount,
+    discountApplied: menus.length ? (itemModel ? itemDiscountSum > 0 : (e.discountApplied !== false && !!(e.discountApplied || e.discount))) : false,
     source: e.source || 'manual', needsDetails: !!e.needsDetails,
   };
 }
@@ -325,12 +342,90 @@ function readOutbox() {
 function writeOutbox(list) {
   try { localStorage.setItem(OUTBOX_KEY, JSON.stringify(list.slice(-100))); } catch (e) {}
 }
+function outboxKeyOf(action, payload) {
+  return `${action}:${payload && (payload.id || payload.key || '')}`;
+}
 function enqueueOutbox(action, payload) {
   const list = readOutbox();
-  const key = `${action}:${payload && (payload.id || payload.key || '')}`;
-  if (key !== `${action}:` && list.some((x) => `${x.action}:${x.payload && (x.payload.id || x.payload.key || '')}` === key)) return;
-  list.push({ action, payload: JSON.parse(JSON.stringify(payload || {})), at: new Date().toISOString() });
+  const key = outboxKeyOf(action, payload);
+  const copy = JSON.parse(JSON.stringify(payload || {}));
+  if (key !== `${action}:`) {
+    /* 같은 기록을 다시 저장하면 대기열의 예전 내용을 최신 내용으로 바꾼다(데이터 유실 방지). */
+    const idx = list.findIndex((x) => outboxKeyOf(x.action, x.payload) === key);
+    if (idx >= 0) {
+      list[idx] = { action, payload: copy, at: new Date().toISOString() };
+      writeOutbox(list);
+      return;
+    }
+  }
+  list.push({ action, payload: copy, at: new Date().toISOString() });
   writeOutbox(list);
+}
+
+function nowTimeStr() {
+  return new Date().toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' });
+}
+
+/** 지금 진행 중인 백그라운드 서버 쓰기 체인이 끝날 때까지 기다린다. */
+async function waitForBackground() {
+  let p;
+  do { p = bgChain; await p; } while (p !== bgChain);
+}
+
+function noteServerSuccess() {
+  ui.sync.status = 'connected';
+  ui.sync.error = '';
+  ui.sync.lastSync = nowTimeStr();
+}
+
+/** 서버 쓰기 하나를 백그라운드 체인에 넣는다. 실패하면 outbox에 보존한다. */
+function serverWriteInBackground(action, payload) {
+  if (!CONNECTED || !api) return Promise.resolve();
+  const copy = JSON.parse(JSON.stringify(payload || {}));
+  return runInBackground(async () => {
+    if (!CONNECTED || !api) return;
+    try {
+      await api.post(action, copy);
+      noteServerSuccess();
+    } catch (e) {
+      enqueueOutbox(action, copy);
+      if (e && e.tokenRejected) ui.sync.error = '총무 토큰이 맞지 않습니다. 설정을 확인해 주세요.';
+    }
+  });
+}
+
+/** 백그라운드 작업(순서 보장). 작업 안에서 오류를 처리하고, 끝나면 동기화 상태를 갱신한다. */
+function runInBackground(task) {
+  bgState.inflight += 1;
+  updateSyncStatus();
+  const run = async () => {
+    try {
+      await task();
+    } catch (e) {
+      if (e && e.tokenRejected) ui.sync.error = '총무 토큰이 맞지 않습니다. 설정을 확인해 주세요.';
+    } finally {
+      bgState.inflight = Math.max(0, bgState.inflight - 1);
+      updateSyncStatus();
+      if (bgState.inflight === 0 && readOutbox().length) scheduleOutboxRetry();
+    }
+  };
+  bgChain = bgChain.then(run);
+  return bgChain;
+}
+
+/** 실패한 대기 쓰기를 잠시 뒤 한 번 더 조용히 재전송한다. */
+function scheduleOutboxRetry() {
+  if (outboxRetryTimer) return;
+  outboxRetryTimer = setTimeout(async () => {
+    outboxRetryTimer = null;
+    if (!CONNECTED || !api) { updateSyncStatus(); return; }
+    try {
+      await waitForBackground();
+      const n = await flushOutbox();
+      if (n) noteServerSuccess();
+    } catch (e) { /* 실패는 대기 N건 표시로 남는다 */ }
+    updateSyncStatus();
+  }, 15000);
 }
 
 async function serverWrite(action, payload) {
@@ -372,16 +467,23 @@ async function refreshFromServer({ quiet = false } = {}) {
   if (syncBusy) return false;
   syncBusy = true;
   ui.sync.status = 'connecting';
-  if (!quiet) render();
+  if (!quiet) render(); else updateSyncStatus();
   try {
+    /* 먼저 기기에서 시작된 백그라운드 쓰기를 끝내고 대기열을 비운 뒤에 서버 상태를 읽는다. */
+    await waitForBackground();
     await flushOutbox();
     const data = await api.post('state', {});
+    if (readOutbox().length) {
+      /* 아직 서버에 못 보낸 기기 변경이 있으면 서버 상태로 덮지 않는다(데이터 유실 방지). */
+      noteServerSuccess();
+      syncBusy = false;
+      updateSyncStatus();
+      return false;
+    }
     const next = mapServerState(data, store.state);
     store.replaceState(next);
     ensureTreasurerSession();
-    ui.sync.status = 'connected';
-    ui.sync.error = '';
-    ui.sync.lastSync = new Date().toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' });
+    noteServerSuccess();
     if (!quiet) toast('구글 시트와 동기화했습니다');
     syncBusy = false;
     render();
@@ -412,9 +514,10 @@ async function applyParsedAlert(parsed) {
     toast('이미 반영된 알림입니다');
     return res;
   }
-  if (res.payment) await serverWrite('payments.save', res.payment);
-  if (res.expense) await serverWrite('expenses.save', serializeExpense(res.expense));
-  await serverWrite('bankAlerts.save', res.alert);
+  /* 기기 반영은 이미 끝났다. 서버 쓰기는 순서대로 백그라운드에서 보낸다. */
+  if (res.payment) serverWriteInBackground('payments.save', res.payment);
+  if (res.expense) serverWriteInBackground('expenses.save', serializeExpense(res.expense));
+  serverWriteInBackground('bankAlerts.save', res.alert);
   if (res.status === 'other-income') {
     toast(`기타수입 ${money(res.alert.amount)}을 자동 반영했습니다`);
   } else if (res.status === 'matched-deposit') {
@@ -487,14 +590,55 @@ function drainNativeQueue() {
 /* 화면 렌더                                                          */
 /* ------------------------------------------------------------------ */
 
+function syncStatusInfo() {
+  const outbox = readOutbox().length;
+  if (!CONNECTED) return { kind: 'local', text: '' };
+  if (bgState.inflight > 0) {
+    return { kind: 'syncing', text: outbox ? `동기화 중… · 대기 ${outbox}건` : '동기화 중…' };
+  }
+  if (outbox > 0) return { kind: 'pending', text: `동기화 대기 ${outbox}건 · 잠시 뒤 다시 보냅니다` };
+  if (ui.sync.status === 'connecting') return { kind: 'syncing', text: '구글 시트 연결 중…' };
+  if (ui.sync.status === 'error') return { kind: 'error', text: `시트 연결 오류 · ${ui.sync.error || '기기 저장 사용 중'}` };
+  if (ui.sync.status === 'connected') return { kind: 'done', text: `동기화 완료${ui.sync.lastSync ? ' · ' + ui.sync.lastSync : ''}` };
+  return { kind: 'local', text: '' };
+}
+
+function settingsSyncLabel() {
+  if (!CONNECTED) return '연결 전 (샘플/로컬)';
+  const info = syncStatusInfo();
+  if (info.kind === 'done') return '구글 시트 연결됨';
+  if (info.text) return info.text;
+  return ui.sync.status === 'connected' ? '구글 시트 연결됨' : '연결 중…';
+}
+
+/** 상단 동기화 상태 표시(동기화 중 / 대기 N건 / 완료)만 갱신한다. 화면 본문은 건드리지 않는다. */
+function updateSyncStatus() {
+  const el = document.getElementById('sync-status');
+  const info = syncStatusInfo();
+  if (el) {
+    if (!info.text) {
+      el.hidden = true;
+      el.innerHTML = '';
+    } else {
+      el.hidden = false;
+      el.className = `sync-status sync-${info.kind}`;
+      const icon = info.kind === 'done' ? I.check
+        : (info.kind === 'syncing' ? I.refresh : I.alert);
+      el.innerHTML = `${ic(icon, 'sync-ic')}<span>${esc(info.text)}</span>`;
+    }
+  }
+  const settingEl = document.getElementById('settings-sync-state');
+  if (settingEl) settingEl.textContent = settingsSyncLabel();
+  const flushBtn = document.getElementById('outbox-flush-btn');
+  if (flushBtn) flushBtn.textContent = `대기 쓰기 ${readOutbox().length}건 서버로 보내기`;
+}
+
 function renderBanners() {
   const bits = [];
   if (!CONNECTED) {
     bits.push(`<div class="callout warn status-banner">${ic(I.info)}<div><b>구글 시트 연결 전</b> · 샘플 데이터로 보이고 있습니다. 설정에서 Apps Script 주소와 총무 토큰을 넣어 주세요.</div></div>`);
   } else if (ui.sync.status === 'error') {
     bits.push(`<div class="callout danger status-banner">${ic(I.alert)}<div><b>시트 연결 오류</b> · ${esc(ui.sync.error)} 기기 캐시로 계속 볼 수 있습니다.</div></div>`);
-  } else if (ui.sync.status === 'connected') {
-    bits.push(`<div class="sync-line">${ic(I.check)}<span>구글 시트 연결됨${ui.sync.lastSync ? ' · ' + esc(ui.sync.lastSync) : ''}</span></div>`);
   }
   if (ui.native.available && !ui.native.notificationAccess) {
     bits.push(`<div class="callout warn status-banner">${ic(I.bell)}<div><b>8719 알림 자동 반영을 켜 주세요</b> · 알림 접근 권한이 필요합니다. <button type="button" class="link-btn" data-action="native-notification-settings">알림 접근 설정</button></div></div>`);
@@ -517,6 +661,7 @@ function render() {
   renderActionBar();
   hydrateReceipts();
   checkNativeStatus();
+  updateSyncStatus();
 }
 
 function renderActionBar() {
@@ -782,6 +927,7 @@ function renderExpense() {
 function expenseCard(e) {
   const menus = (e.menus || []).map((m) => {
     const sum = won(m.unitPrice) * (Number(m.qty) || 0);
+    const disc = Object.prototype.hasOwnProperty.call(m, 'discount') ? Math.max(0, won(m.discount)) : 0;
     return `<div class="item">
       <span class="item-name">${esc(m.name)}</span>
       <span class="item-calc num">${fmtWon(m.unitPrice)} × ${m.qty}</span>
@@ -790,15 +936,21 @@ function expenseCard(e) {
       <span class="item-name">${esc(o.name)}</span>
       <span class="item-calc num">${fmtWon(o.unitPrice)} × ${o.qty}</span>
       <span class="item-sum num">${fmtWon(won(o.unitPrice) * (Number(o.qty) || 0))}</span>
-    </div>`).join('')}`;
+    </div>`).join('')}${disc ? `<div class="item item-opt item-disc">
+      <span class="item-name">품목 할인</span>
+      <span class="item-calc"></span>
+      <span class="item-sum num neg">−${fmtWon(disc)}</span>
+    </div>` : ''}`;
   }).join('');
+  /* 예전 기록의 지출 전체 할인은 품목별 할인 기록이 아닐 때만 표시한다. */
+  const legacyDiscount = !hasItemDiscountModel(e) && e.discount && e.discountApplied !== false ? won(e.discount) : 0;
   const extras = `${e.deliveryFee ? `<div class="item"><span class="item-name">배송비</span><span></span><span class="item-sum num">${fmtWon(e.deliveryFee)}</span></div>` : ''}
-    ${e.discount && e.discountApplied !== false ? `<div class="item"><span class="item-name">할인</span><span></span><span class="item-sum num neg">−${fmtWon(e.discount)}</span></div>` : ''}`;
+    ${legacyDiscount ? `<div class="item"><span class="item-name">할인</span><span></span><span class="item-sum num neg">−${fmtWon(legacyDiscount)}</span></div>` : ''}`;
 
   const receipt = e.receipt
     ? `<button type="button" class="receipt-line" data-action="view-receipt" data-id="${esc(e.id)}">
          <img class="receipt-thumb" data-receipt-id="${esc(e.id)}" alt="영수증" src="data:image/svg+xml;charset=utf8,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22/%3E">
-         <span>${e.receipt.uploaded === false ? '기기에만 저장됨' : '영수증 보기'}</span>
+         <span>${e.receipt.pending ? '드라이브 업로드 중…' : (e.receipt.uploaded === false ? '기기에만 저장됨' : '영수증 보기')}</span>
        </button>`
     : `<span class="hint">영수증 없음</span>`;
 
@@ -875,7 +1027,7 @@ function renderSettings() {
     <section class="section">
       <div class="section-head"><h2>시트 연결 · OCR 키</h2><span class="hint">이 기기에만 저장</span></div>
       <div class="card">
-        <div class="kv"><dt>연결 상태</dt><dd>${CONNECTED ? (ui.sync.status === 'connected' ? '구글 시트 연결됨' : ui.sync.status === 'connecting' ? '연결 중…' : '오류 · 캐시 사용') : '연결 전 (샘플/로컬)'}</dd></div>
+        <div class="kv"><dt>연결 상태</dt><dd id="settings-sync-state">${esc(settingsSyncLabel())}</dd></div>
         <form data-form="settings-connection">
           <div class="field">
             <label>Apps Script 웹 앱 주소 (/exec)</label>
@@ -905,7 +1057,7 @@ function renderSettings() {
         </form>
         <div class="btn-row" style="margin-top:8px">
           <button type="button" class="btn btn-ghost btn-sm" data-action="clear-connection">연결 설정 지우기</button>
-          <button type="button" class="btn btn-ghost btn-sm" data-action="flush-outbox">대기 쓰기 ${readOutbox().length}건 서버로 보내기</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="outbox-flush-btn" data-action="flush-outbox">대기 쓰기 ${readOutbox().length}건 서버로 보내기</button>
         </div>
       </div>
     </section>
@@ -996,7 +1148,7 @@ function renderSettings() {
       </div>
     </section>
 
-    <p class="version-foot">블루포켓 v0.4.6 · 총무 1인 전용</p>
+    <p class="version-foot">블루포켓 v0.4.7 · 총무 1인 전용</p>
   `;
 }
 
@@ -1039,14 +1191,31 @@ function updateBankPreview() {
 }
 
 /* ------------------------------------------------------------------ */
-/* 바텀시트                                                            */
+/* 중앙 모달 · 모바일 키보드 대응                                        */
 /* ------------------------------------------------------------------ */
+
+/** 화면 키보드가 올라와 보이는 영역(visualViewport)에 맞게 모달 위치를 맞춘다.
+ *  html에 zoom을 쓰므로 px 값은 zoom으로 나눠 보정한다. */
+function updateViewportVars() {
+  const root = document.documentElement;
+  const vv = window.visualViewport;
+  if (!vv || typeof vv.height !== 'number') return;
+  const zoom = parseFloat(root.style.zoom) || 1;
+  const h = vv.height / zoom;
+  const top = (vv.offsetTop || 0) / zoom;
+  root.style.setProperty('--vvh', `${Math.round(h)}px`);
+  root.style.setProperty('--vv-top', `${Math.round(top)}px`);
+  root.style.setProperty('--modal-mid', `${Math.round(top + h / 2)}px`);
+  root.style.setProperty('--modal-max', `${Math.max(220, Math.round(h - 24))}px`);
+}
 
 function openSheet(title, html, ctx = {}) {
   sheetCtx = Object.assign({ prevScroll: window.scrollY }, ctx);
-  sheet.classList.toggle('sheet-modal', !!ctx.modal);
+  /* 모든 팝업은 가운데 모달이다. */
+  sheet.classList.add('sheet-modal');
   sheetTitle.textContent = title;
   sheetBody.innerHTML = html;
+  updateViewportVars();
   sheet.hidden = false;
   backdrop.hidden = false;
   document.body.style.overflow = 'hidden';
@@ -1060,6 +1229,20 @@ function closeSheet() {
   if (sheetCtx.prevScroll != null) window.scrollTo(0, sheetCtx.prevScroll);
   sheetCtx = {};
 }
+
+window.addEventListener('resize', updateViewportVars);
+if (window.visualViewport) {
+  window.visualViewport.addEventListener('resize', updateViewportVars);
+  window.visualViewport.addEventListener('scroll', updateViewportVars);
+}
+/* 키보드가 올라와 입력칸이 가려지면 모달 본문을 스크롤해 보이게 한다. */
+document.addEventListener('focusin', (e) => {
+  if (!e.target || !sheetBody.contains(e.target)) return;
+  setTimeout(() => {
+    try { e.target.scrollIntoView({ block: 'center', inline: 'nearest' }); }
+    catch (err) { try { e.target.scrollIntoView(); } catch (e2) {} }
+  }, 260);
+});
 
 function askConfirm(message, okLabel, onOk) {
   openSheet('확인', `<p class="confirm-text">${esc(message)}</p>
@@ -1189,6 +1372,7 @@ function optionRowHtml(o, mi, oi) {
 }
 
 function menuBlockHtml(m, mi) {
+  const disc = m.discount === '' || m.discount == null ? '' : m.discount;
   return `<div class="menu-block" data-menu-block>
     <div class="menu-top">
       <input type="text" name="menu-name" value="${esc(m.name || '')}" placeholder="품목 이름" aria-label="품목 이름">
@@ -1200,6 +1384,9 @@ function menuBlockHtml(m, mi) {
       <span class="nums-x">×</span>
       <label>수량<input type="number" name="menu-qty" value="${m.qty ?? 1}" inputmode="numeric" min="1" step="1" placeholder="1"></label>
     </div>
+    <div class="menu-disc">
+      <label><span>품목 할인</span><input type="number" name="menu-discount" value="${disc}" inputmode="numeric" min="0" step="1" placeholder="0"></label>
+    </div>
     <div class="opt-list">${(m.options || []).map((o, oi) => optionRowHtml(o, mi, oi)).join('')}</div>
     <button type="button" class="opt-add" data-action="option-add" data-menu="${mi}">${ic(I.plus)}옵션 추가</button>
   </div>`;
@@ -1210,6 +1397,7 @@ function readExpenseDraft(form) {
     name: block.querySelector('[name="menu-name"]').value.trim(),
     unitPrice: Number(block.querySelector('[name="menu-price"]').value) || 0,
     qty: Number(block.querySelector('[name="menu-qty"]').value) || 0,
+    discount: Number(block.querySelector('[name="menu-discount"]').value) || 0,
     options: Array.from(block.querySelectorAll('[data-opt-row]')).map((row) => ({
       name: row.querySelector('[name="opt-name"]').value.trim(),
       unitPrice: Number(row.querySelector('[name="opt-price"]').value) || 0,
@@ -1223,8 +1411,6 @@ function readExpenseDraft(form) {
     vendor: form.elements.vendor.value.trim(),
     menus,
     deliveryFee: Number(form.elements.deliveryFee.value) || 0,
-    discountApplied: !!form.elements.discountCheck.checked,
-    discount: Number(form.elements.discount.value) || 0,
     memo: form.elements.memo.value.trim(),
   };
 }
@@ -1232,8 +1418,9 @@ function readExpenseDraft(form) {
 function draftItemsTotal(draft) {
   const items = draft.menus.reduce((sum, m) => sum
     + won(m.unitPrice) * (Number(m.qty) || 0)
-    + m.options.reduce((os, o) => os + won(o.unitPrice) * (Number(o.qty) || 0), 0), 0);
-  return items + won(draft.deliveryFee) - (draft.discountApplied ? won(draft.discount) : 0);
+    + m.options.reduce((os, o) => os + won(o.unitPrice) * (Number(o.qty) || 0), 0)
+    - won(m.discount), 0);
+  return items + won(draft.deliveryFee);
 }
 
 function refreshExpenseTotals() {
@@ -1242,21 +1429,41 @@ function refreshExpenseTotals() {
   form.querySelectorAll('[data-menu-block]').forEach((block) => {
     const price = Number(block.querySelector('[name="menu-price"]').value) || 0;
     const qty = Number(block.querySelector('[name="menu-qty"]').value) || 0;
-    const sumEl = block.querySelector('[data-menu-sum]');
-    if (sumEl) sumEl.textContent = fmtWon(won(price) * qty);
+    let optSum = 0;
     block.querySelectorAll('[data-opt-row]').forEach((row) => {
       const op = Number(row.querySelector('[name="opt-price"]').value) || 0;
       const oq = Number(row.querySelector('[name="opt-qty"]').value) || 0;
       const os = row.querySelector('[data-opt-sum]');
       if (os) os.textContent = fmtWon(won(op) * oq);
+      optSum += won(op) * oq;
     });
+    const disc = Number(block.querySelector('[name="menu-discount"]').value) || 0;
+    const sumEl = block.querySelector('[data-menu-sum]');
+    if (sumEl) sumEl.textContent = fmtWon(won(price) * qty + optSum - won(disc));
   });
   const draft = readExpenseDraft(form);
   const total = sheetCtx.expenseMode === 'total' ? draft.totalInput : draftItemsTotal(draft);
   if (sheetCtx.expenseMode !== 'total') form.elements.total.value = total > 0 ? String(total) : '';
   const totalEl = document.getElementById('expense-total');
   if (totalEl) totalEl.textContent = money(total);
-  form.elements.discount.disabled = !form.elements.discountCheck.checked;
+}
+
+/** 예전 기록의 지출 전체 할인(품목별 할인 모델이 아닐 때만) */
+function legacyDiscountOf(e) {
+  if (!e || hasItemDiscountModel(e)) return 0;
+  return e.discountApplied === false ? 0 : Math.max(0, won(e.discount));
+}
+
+/** 편집기에 채울 품목 목록. 예전 전체 할인은 첫 품목의 할인으로 옮겨 합계를 그대로 유지한다. */
+function menusForEditor(e) {
+  const menus = ((e && e.menus) || []).map((m) => ({
+    name: m.name || '', qty: m.qty ?? 1, unitPrice: m.unitPrice ?? '',
+    discount: Object.prototype.hasOwnProperty.call(m, 'discount') ? (Number(m.discount) || '') : '',
+    options: (m.options || []).map((o) => ({ name: o.name || '', qty: o.qty ?? 1, unitPrice: o.unitPrice ?? '' })),
+  }));
+  const legacy = legacyDiscountOf(e);
+  if (legacy > 0 && menus.length) menus[0].discount = (Number(menus[0].discount) || 0) + legacy;
+  return menus;
 }
 
 function renderMenusEditor(menus) {
@@ -1290,8 +1497,8 @@ function setExpenseMode(mode) {
     if (toggle) toggle.textContent = '품목 없이 총액만 입력';
     if (!form.querySelector('[data-menu-block]')) {
       const seed = draft.totalInput > 0
-        ? [{ name: draft.memo || draft.vendor || '', qty: 1, unitPrice: draft.totalInput, options: [] }]
-        : [{ name: '', qty: 1, unitPrice: '', options: [] }];
+        ? [{ name: draft.memo || draft.vendor || '', qty: 1, unitPrice: draft.totalInput, discount: '', options: [] }]
+        : [{ name: '', qty: 1, unitPrice: '', discount: '', options: [] }];
       renderMenusEditor(seed);
       return;
     }
@@ -1305,12 +1512,13 @@ function openExpenseSheet(expenseId) {
   const e = existing || {
     date: `${ui.expensePeriod}-${String(Math.min(28, Number(kstDateStr().slice(8, 10)) || 1)).padStart(2, '0')}`,
     vendor: '', memo: '', category: 'general',
-    menus: [{ name: '', qty: 1, unitPrice: '', options: [] }],
-    deliveryFee: 0, discount: 0, discountApplied: false, receipt: null,
+    menus: [{ name: '', qty: 1, unitPrice: '', discount: '', options: [] }],
+    deliveryFee: 0, receipt: null,
   };
   const mode = existing && !hasItems ? 'total' : 'items';
   const total = existing ? store.expenseTotal(existing) : 0;
-  const discountApplied = e.discountApplied === undefined ? won(e.discount) > 0 : !!e.discountApplied;
+  const legacyDiscount = legacyDiscountOf(existing);
+  const editorMenus = menusForEditor(e);
   const html = `
     <form data-form="expense" data-id="${esc(existing ? existing.id : '')}">
       <div class="field">
@@ -1332,14 +1540,14 @@ function openExpenseSheet(expenseId) {
       <div id="expense-items-box" ${mode === 'total' ? 'hidden' : ''}>
         <div class="field" style="margin-bottom:6px">
           <label>품목</label>
-          <div id="menus-editor">${(e.menus || []).map(menuBlockHtml).join('')}</div>
+          ${legacyDiscount > 0 ? `<p class="hint" id="legacy-discount-note" style="margin:0 0 6px">예전 통합 할인 ${money(legacyDiscount)}을 첫 품목의 할인으로 옮겼습니다. 품목별로 나눠 고친 뒤 저장해 주세요.</p>` : ''}
+          <div id="menus-editor">${editorMenus.map(menuBlockHtml).join('')}</div>
           <button type="button" class="btn btn-ghost btn-sm" data-action="menu-add" style="align-self:flex-start">${ic(I.plus)}품목 추가</button>
         </div>
       </div>
 
       <div class="order-extras" id="expense-extras-box" ${mode === 'total' ? 'hidden' : ''}>
         <label class="extra-row"><span>배송비</span><input type="number" name="deliveryFee" value="${e.deliveryFee || ''}" inputmode="numeric" min="0" step="1" placeholder="0"></label>
-        <label class="extra-row"><input type="checkbox" name="discountCheck" ${discountApplied ? 'checked' : ''}><span>할인</span><input type="number" name="discount" value="${e.discount || ''}" inputmode="numeric" min="0" step="1" placeholder="0" ${discountApplied ? '' : 'disabled'}></label>
         <div class="order-total"><span>합계</span><b class="num" id="expense-total">${money(total)}</b></div>
       </div>
       <button type="button" class="link-btn" id="expense-mode-toggle" data-action="expense-mode-toggle" style="margin:8px 0 2px">${mode === 'total' ? '품목으로 입력' : '품목 없이 총액만 입력'}</button>
@@ -1431,9 +1639,18 @@ async function onReceiptFile(file) {
         document.getElementById('expense-mode-toggle').textContent = '품목 없이 총액만 입력';
         form.elements.total.readOnly = true;
         form.elements.deliveryFee.value = res.deliveryFee ? String(res.deliveryFee) : '';
-        form.elements.discountCheck.checked = won(res.discount) > 0;
-        form.elements.discount.value = res.discount ? String(res.discount) : '';
-        renderMenusEditor(res.items);
+        /* 품목별 할인: OCR이 품목마다 읽어 준 할인을 쓰고, 주문 전체 할인이 남으면 첫 품목 할인에 더한다. */
+        const ocrMenus = res.items.map((m) => ({
+          name: m.name || '', qty: m.qty ?? 1, unitPrice: m.unitPrice ?? '',
+          discount: won(m.discount) > 0 ? m.discount : '',
+          options: (m.options || []).map((o) => ({ name: o.name || '', qty: o.qty ?? 1, unitPrice: o.unitPrice ?? '' })),
+        }));
+        const alreadyDiscounted = ocrMenus.reduce((s, m) => s + won(m.discount), 0);
+        const restDiscount = won(res.discount) - alreadyDiscounted;
+        if (restDiscount > 0 && ocrMenus.length) {
+          ocrMenus[0].discount = (Number(ocrMenus[0].discount) || 0) + restDiscount;
+        }
+        renderMenusEditor(ocrMenus);
         const computed = draftItemsTotal(readExpenseDraft(form));
         if (res.total && computed !== res.total) {
           note = ` 품목 합계 ${money(computed)}와 영수증 총액 ${money(res.total)}가 달라 확인이 필요합니다.`;
@@ -1457,6 +1674,60 @@ async function onReceiptFile(file) {
     if (status) status.textContent = err.message || '영수증을 읽지 못했습니다';
     toast(err.message || '영수증을 읽지 못했습니다', true);
   }
+}
+
+/* ------------------------------------------------------------------ */
+/* 기기 저장 직후 백그라운드 영수증 업로드                              */
+/* ------------------------------------------------------------------ */
+
+function setFormBusy(form, on) {
+  if (!form) return;
+  form.dataset.busy = on ? '1' : '';
+  form.querySelectorAll('button[type="submit"]').forEach((b) => { b.disabled = !!on; });
+}
+
+function attachReceiptLocalOnly(expenseId, pr) {
+  const cur = store.expenses().find((x) => x.id === expenseId);
+  if (!cur) return;
+  store.attachReceipt(expenseId, {
+    width: pr.width, height: pr.height, bytes: pr.bytes,
+    capturedAt: pr.capturedAt, ocr: pr.ocr || null, uploaded: false, localOnly: true,
+  });
+}
+
+/** 지출 저장 후 영수증 사진을 서버에 올린다. 실패해도 사진은 기기에 남는다. */
+function persistReceiptInBackground(expenseId, pr) {
+  if (!CONNECTED || !api) return;
+  runInBackground(async () => {
+    if (!CONNECTED || !api) return;
+    const cur = store.expenses().find((x) => x.id === expenseId);
+    if (!cur) return; /* 업로드 중 기록이 삭제됨 */
+    const payload = serializeExpense(cur);
+    try {
+      await api.post('expenses.save', payload);
+      noteServerSuccess();
+    } catch (e) {
+      enqueueOutbox('expenses.save', payload);
+      attachReceiptLocalOnly(expenseId, pr);
+      if (sheet.hidden && ui.tab === 'expense') render();
+      return;
+    }
+    try {
+      const up = await api.post('receipts.upload', { expenseId, dataUrl: pr.dataUrl });
+      const still = store.expenses().find((x) => x.id === expenseId);
+      if (!still) return;
+      store.attachReceipt(expenseId, {
+        id: up.fileId, width: pr.width, height: pr.height, bytes: pr.bytes,
+        capturedAt: pr.capturedAt, ocr: pr.ocr || null, uploaded: true,
+      });
+      noteServerSuccess();
+      if (sheet.hidden && ui.tab === 'expense') render();
+    } catch (err) {
+      attachReceiptLocalOnly(expenseId, pr);
+      toast('영수증을 드라이브에 올리지 못했습니다: ' + (err.message || '오류'), true);
+      if (sheet.hidden && ui.tab === 'expense') render();
+    }
+  });
 }
 
 /* ------------------------------------------------------------------ */
@@ -1533,7 +1804,7 @@ document.addEventListener('click', async (e) => {
     if (!form) return;
     const draft = readExpenseDraft(form);
     const mi = Number(el.dataset.menu);
-    if (act === 'menu-add') draft.menus.push({ name: '', qty: 1, unitPrice: '', options: [] });
+    if (act === 'menu-add') draft.menus.push({ name: '', qty: 1, unitPrice: '', discount: '', options: [] });
     if (act === 'menu-remove') draft.menus.splice(mi, 1);
     if (act === 'option-add' && draft.menus[mi]) draft.menus[mi].options.push({ name: '', qty: 1, unitPrice: '' });
     if (act === 'option-remove' && draft.menus[mi]) draft.menus[mi].options.splice(Number(el.dataset.opt), 1);
@@ -1549,10 +1820,11 @@ document.addEventListener('click', async (e) => {
   if (act === 'delete-expense') {
     const exp = store.expenses().find((x) => x.id === id);
     if (!exp) return;
-    askConfirm(`'${exp.vendor}' ${money(store.expenseTotal(exp))} 지출을 삭제할까요?`, '삭제', async () => {
+    askConfirm(`'${exp.vendor}' ${money(store.expenseTotal(exp))} 지출을 삭제할까요?`, '삭제', () => {
+      /* 기기에서 먼저 삭제하고 화면을 바로 갱신한다. 서버 삭제는 뒤에서 진행한다. */
       store.removeExpense(id);
-      await idb.del(id).catch(() => {});
-      await serverWrite('expenses.delete', { id });
+      idb.del(id).catch(() => {});
+      serverWriteInBackground('expenses.delete', { id });
       toast('지출을 삭제했습니다');
       render();
     });
@@ -1561,9 +1833,9 @@ document.addEventListener('click', async (e) => {
   if (act === 'delete-payment') {
     const p = store.payments().find((x) => x.id === id);
     if (!p) return;
-    askConfirm(`${fmtDate(p.paidAt)} ${money(p.amount)} 입금을 삭제할까요?`, '삭제', async () => {
+    askConfirm(`${fmtDate(p.paidAt)} ${money(p.amount)} 입금을 삭제할까요?`, '삭제', () => {
       store.removePayment(id);
-      await serverWrite('payments.delete', { id });
+      serverWriteInBackground('payments.delete', { id });
       toast('입금을 삭제했습니다');
       render();
     });
@@ -1572,7 +1844,7 @@ document.addEventListener('click', async (e) => {
   if (act === 'ignore-bank') {
     closeSheet();
     store.ignoreBankAlert(key);
-    await serverWrite('bankAlerts.save', store.bankAlerts().find((a) => a.key === key));
+    serverWriteInBackground('bankAlerts.save', store.bankAlerts().find((a) => a.key === key));
     toast('미확인 입금을 무시 처리했습니다');
     render();
     return;
@@ -1582,6 +1854,7 @@ document.addEventListener('click', async (e) => {
   if (act === 'sync-now') {
     try { saveConnectionFromForm(); } catch (err) { toast(err.message || '설정을 저장하지 못했습니다', true); return; }
     if (!CONNECTED || !api) { toast('Apps Script 주소와 총무 토큰을 넣어 주세요', true); return; }
+    if (syncBusy) { toast('이미 동기화 중입니다'); return; }
     await refreshFromServer();
     return;
   }
@@ -1601,9 +1874,11 @@ document.addEventListener('click', async (e) => {
   }
   if (act === 'flush-outbox') {
     if (!CONNECTED) { toast('연결 설정이 없습니다', true); return; }
+    await waitForBackground();
     const n = await flushOutbox();
     toast(n ? `대기 쓰기 ${n}건을 보냈습니다` : '보낼 대기 쓰기가 없습니다');
-    await refreshFromServer({ quiet: true });
+    updateSyncStatus();
+    if (n) await refreshFromServer({ quiet: true });
     return;
   }
   if (act === 'bank-clear') {
@@ -1667,7 +1942,6 @@ document.addEventListener('input', (e) => {
 
 document.addEventListener('change', async (e) => {
   const el = e.target;
-  if (el && el.name === 'discountCheck') { refreshExpenseTotals(); return; }
   if (el && el.matches('[data-receipt-input]')) {
     const file = el.files && el.files[0];
     if (file) await onReceiptFile(file);
@@ -1680,13 +1954,12 @@ document.addEventListener('change', async (e) => {
       const text = await file.text();
       const obj = parseBackupJson(text);
       const st = obj.state;
-      askConfirm(`백업을 복원할까요? 멤버 ${st.members.length}명 · 입금 ${st.payments.length}건 · 지출 ${st.expenses.length}건${CONNECTED ? '을 이 기기와 구글 시트에 반영합니다.' : '을 이 기기에 반영합니다.'}`, '복원', async () => {
+      askConfirm(`백업을 복원할까요? 멤버 ${st.members.length}명 · 입금 ${st.payments.length}건 · 지출 ${st.expenses.length}건${CONNECTED ? '을 이 기기와 구글 시트에 반영합니다.' : '을 이 기기에 반영합니다.'}`, '복원', () => {
         store.replaceState(st);
         ensureTreasurerSession();
         if (CONNECTED) {
-          const res = await serverWrite('backup.restore', store.snapshot());
-          if (res.ok) await refreshFromServer({ quiet: true });
-          else toast('기기에 복원했고, 서버 반영은 대기열에 넣었습니다', true);
+          serverWriteInBackground('backup.restore', store.snapshot());
+          toast('기기에 복원했고 구글 시트에 반영 중입니다');
         } else {
           toast('이 기기에 백업을 복원했습니다');
         }
@@ -1702,7 +1975,9 @@ document.addEventListener('submit', async (e) => {
   const form = e.target.closest('form[data-form]');
   if (!form) return;
   e.preventDefault();
+  if (form.dataset.busy === '1') return; /* 저장 버튼 중복 클릭 잠금 */
   const kind = form.dataset.form;
+  setFormBusy(form, true);
   const fd = new FormData(form);
   try {
     if (kind === 'settings-connection') {
@@ -1716,6 +1991,7 @@ document.addEventListener('submit', async (e) => {
       const url = String(fd.get('remoteUrl') || '').trim();
       if (!bridge || typeof bridge.setRemoteUrl !== 'function') throw new Error('안드로이드 앱에서만 설정할 수 있습니다');
       bridge.setRemoteUrl(url);
+      setFormBusy(form, false);
       toast(url ? '온라인 주소를 저장했습니다. 다시 엽니다' : '내장 화면으로 되돌립니다. 다시 엽니다');
       return;
     }
@@ -1735,9 +2011,10 @@ document.addEventListener('submit', async (e) => {
           : store.previewAllocation(memberId, amount, paidAt));
       const payload = { memberId, kind: payKind, paidAt, amount, allocations, memo };
       const saved = existing ? store.updatePayment(existing.id, payload) : store.addPayment(payload);
-      const res = await serverWrite('payments.save', saved);
+      /* 기기 저장이 끝났으니 모달을 바로 닫고 화면을 갱신한다. 서버 반영은 뒤에서 한다. */
       closeSheet();
-      toast(res.ok ? (existing ? '입금 기록을 수정했습니다' : '입금을 추가했습니다') : '입금을 기기에 저장했고 서버 반영을 기다립니다');
+      serverWriteInBackground('payments.save', saved);
+      toast(existing ? '입금 기록을 수정했습니다' : '입금을 추가했습니다');
       render();
       return;
     }
@@ -1748,21 +2025,21 @@ document.addEventListener('submit', async (e) => {
       if (!draft.category) throw new Error('지출 구분을 골라 주세요');
       if (!vendor) throw new Error('사용처를 입력하세요');
       const existing = form.dataset.id ? store.expenses().find((x) => x.id === form.dataset.id) : null;
+      const pendingReceipt = sheetCtx.pendingReceipt && sheetCtx.pendingReceipt.blob ? sheetCtx.pendingReceipt : null;
       let menus = [];
       let deliveryFee = 0;
-      let discount = 0;
-      let discountApplied = false;
       let totalOnly = 0;
       if (sheetCtx.expenseMode === 'total') {
         totalOnly = won(draft.totalInput);
         if (!(totalOnly > 0)) throw new Error('총액을 입력하세요');
       } else {
         menus = draft.menus
-          .filter((m) => m.name || m.unitPrice || m.options.some((o) => o.name || o.unitPrice))
+          .filter((m) => m.name || m.unitPrice || m.discount || m.options.some((o) => o.name || o.unitPrice))
           .map((m) => {
             if (!m.name) throw new Error('품목 이름을 입력하세요');
             if (!(m.qty > 0)) throw new Error(`'${m.name}' 수량을 1 이상으로 입력하세요`);
             if (m.unitPrice < 0) throw new Error(`'${m.name}' 단가는 0원 이상이어야 합니다`);
+            if (!(m.discount >= 0)) throw new Error(`'${m.name}' 할인 금액은 0원 이상이어야 합니다`);
             const options = m.options
               .filter((o) => o.name || o.unitPrice)
               .map((o) => {
@@ -1771,59 +2048,44 @@ document.addEventListener('submit', async (e) => {
                 if (o.unitPrice < 0) throw new Error(`'${o.name}' 옵션 단가는 0원 이상이어야 합니다`);
                 return o;
               });
-            return Object.assign({}, m, { options });
+            const sub = won(m.unitPrice) * (Number(m.qty) || 0)
+              + options.reduce((s, o) => s + won(o.unitPrice) * (Number(o.qty) || 0), 0);
+            if (won(m.discount) > sub) throw new Error(`'${m.name}' 할인은 품목 금액(${fmtWon(sub)}원) 이하로 입력하세요`);
+            return Object.assign({}, m, { discount: won(m.discount), options });
           });
         if (!menus.length) throw new Error('품목을 1개 이상 입력하거나 총액만으로 입력하세요');
         deliveryFee = won(draft.deliveryFee);
-        discountApplied = draft.discountApplied;
-        discount = discountApplied ? won(draft.discount) : 0;
         if (deliveryFee < 0) throw new Error('배송비는 0원 이상이어야 합니다');
-        if (discount < 0) throw new Error('할인 금액은 0원 이상이어야 합니다');
-        if (!(draftItemsTotal(Object.assign({}, draft, { menus, deliveryFee, discount, discountApplied })) > 0)) {
-          throw new Error('합계가 0원 이하입니다. 금액을 확인하세요');
-        }
+        if (!(draftItemsTotal({ menus, deliveryFee }) > 0)) throw new Error('합계가 0원 이하입니다. 금액을 확인하세요');
       }
-      const hasReceipt = !!sheetCtx.pendingReceipt || !!(existing && existing.receipt);
+      const hasReceipt = !!pendingReceipt || !!(existing && existing.receipt);
       const hasUse = !!(visibleMemo(memo) && !memo.includes('용도 미입력'));
       const needsDetails = existing && existing.needsDetails ? !(hasReceipt || hasUse) : false;
       const payload = {
         date, vendor, memo, category: draft.category,
-        menus, deliveryFee, discount, discountApplied, totalOnly,
+        menus, deliveryFee, discount: 0, discountApplied: false, totalOnly,
         receipt: existing ? existing.receipt : null,
         source: existing ? (existing.source || 'manual') : 'manual',
         needsDetails,
       };
       const saved = existing ? store.updateExpense(existing.id, payload) : store.addExpense(payload);
-      let serverRes = await serverWrite('expenses.save', serializeExpense(saved));
-      if (sheetCtx.pendingReceipt && sheetCtx.pendingReceipt.blob) {
-        const pr = sheetCtx.pendingReceipt;
-        try { await idb.put(saved.id, pr.blob); } catch (err) { toast('영수증 사진을 기기에 저장하지 못했습니다', true); }
+      if (pendingReceipt) {
         if (CONNECTED && api) {
-          try {
-            const up = await api.post('receipts.upload', { expenseId: saved.id, dataUrl: pr.dataUrl });
-            const rec = {
-              id: up.fileId, width: pr.width, height: pr.height, bytes: pr.bytes,
-              capturedAt: pr.capturedAt, ocr: pr.ocr || null, uploaded: true,
-            };
-            const updated = store.attachReceipt(saved.id, rec);
-            serverRes = await serverWrite('expenses.save', serializeExpense(updated));
-          } catch (err) {
-            store.attachReceipt(saved.id, {
-              width: pr.width, height: pr.height, bytes: pr.bytes,
-              capturedAt: pr.capturedAt, ocr: pr.ocr || null, uploaded: false,
-            });
-            toast('영수증을 드라이브에 올리지 못했습니다: ' + (err.message || '오류'), true);
-          }
-        } else {
           store.attachReceipt(saved.id, {
-            width: pr.width, height: pr.height, bytes: pr.bytes,
-            capturedAt: pr.capturedAt, ocr: pr.ocr || null, uploaded: false, localOnly: true,
+            width: pendingReceipt.width, height: pendingReceipt.height, bytes: pendingReceipt.bytes,
+            capturedAt: pendingReceipt.capturedAt, ocr: pendingReceipt.ocr || null, uploaded: false, pending: true,
           });
+        } else {
+          attachReceiptLocalOnly(saved.id, pendingReceipt);
         }
+        idb.put(saved.id, pendingReceipt.blob).catch(() => toast('영수증 사진을 기기에 저장하지 못했습니다', true));
       }
+      /* 기기 저장이 끝났으니 모달을 바로 닫고 화면을 갱신한다. 서버 반영은 백그라운드에서 한다. */
       closeSheet();
-      toast(serverRes.ok ? (existing ? '지출을 수정했습니다' : '지출을 추가했습니다') : '지출을 기기에 저장했고 서버 반영을 기다립니다');
       render();
+      toast(existing ? '지출을 수정했습니다' : '지출을 추가했습니다');
+      if (pendingReceipt) persistReceiptInBackground(saved.id, pendingReceipt);
+      else serverWriteInBackground('expenses.save', serializeExpense(store.expenses().find((x) => x.id === saved.id) || saved));
       return;
     }
     if (kind === 'link-bank') {
@@ -1831,15 +2093,16 @@ document.addEventListener('submit', async (e) => {
       if (!memberId) throw new Error('멤버를 선택하세요');
       const key = form.dataset.key;
       const res = store.linkBankAlert(key, memberId);
-      await serverWrite('payments.save', res.payment);
-      await serverWrite('bankAlerts.save', res.alert);
       closeSheet();
+      serverWriteInBackground('payments.save', res.payment);
+      serverWriteInBackground('bankAlerts.save', res.alert);
       const m = store.memberById(memberId);
       toast(`${m ? m.name : '멤버'} 님 입금 ${money(res.alert.amount)}으로 연결했습니다`);
       render();
       return;
     }
   } catch (err) {
+    setFormBusy(form, false);
     toast(err.message || '저장하지 못했습니다', true);
   }
 });
@@ -1869,7 +2132,12 @@ document.addEventListener('visibilitychange', () => {
     checkNativeStatus();
     if (ui.tab === 'settings') render();
     drainNativeQueue();
+    updateSyncStatus();
   }
+});
+window.addEventListener('online', () => {
+  if (!CONNECTED) return;
+  if (readOutbox().length && !outboxRetryTimer) scheduleOutboxRetry();
 });
 
 /* ------------------------------------------------------------------ */
@@ -1891,6 +2159,7 @@ async function boot() {
   const s = store.settings.get();
   applyTheme(s.theme);
   applyScale(s.scale);
+  updateViewportVars();
   setupTabbar();
   ensureTreasurerSession();
   gate.hidden = true;
@@ -1921,10 +2190,20 @@ window.__bp = {
   processBankAlertInput,
   parseBankAlert,
   applyParsedAlert,
+  serializeExpense,
+  readOutbox,
+  serverWriteInBackground,
+  waitForBackground,
+  updateSyncStatus,
+  updateViewportVars,
+  bgState,
+  openSheet,
+  closeSheet,
+  render,
   async linkBankAlertForTest(key, memberId) {
     const res = store.linkBankAlert(key, memberId);
-    await serverWrite('payments.save', res.payment);
-    await serverWrite('bankAlerts.save', res.alert);
+    serverWriteInBackground('payments.save', res.payment);
+    serverWriteInBackground('bankAlerts.save', res.alert);
     render();
     return res;
   },
