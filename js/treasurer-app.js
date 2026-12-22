@@ -1719,13 +1719,14 @@ function expenseCard(e) {
   return `<div class="card exp-card ${open ? 'is-open' : 'is-collapsed'}" id="exp-${esc(e.id)}" data-exp-id="${esc(e.id)}">
     <button type="button" class="exp-head exp-toggle" data-action="toggle-expense" data-id="${esc(e.id)}" aria-expanded="${open ? 'true' : 'false'}" aria-controls="exp-body-${esc(e.id)}">
       <span class="exp-head-main">
-        <span class="exp-vendor">${esc(e.vendor)} ${expenseCategoryBadge(e)} ${e.needsDetails ? '<span class="badge badge-warn">영수증/용도 미입력</span>' : ''}</span>
+        <span class="exp-vendor">${esc(e.vendor)} ${expenseCategoryBadge(e)}</span>
         <span class="exp-meta"><span>${fmtDate(e.date)}</span></span>
       </span>
       <span class="exp-total num">${money(store.expenseTotal(e))}</span>
       ${ic(I.chevD, 'exp-chev')}
     </button>
     <div class="exp-body" id="exp-body-${esc(e.id)}" ${open ? '' : 'hidden'}>
+      ${e.needsDetails ? '<div class="exp-flag-line"><span class="badge badge-warn">영수증/용도 미입력</span></div>' : ''}
       ${memoText ? `<div class="exp-memo-line">${esc(memoText)}</div>` : ''}
       <div class="items">${menus}${extras}</div>
       <div class="exp-foot">

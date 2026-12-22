@@ -341,6 +341,7 @@ button.exp-toggle { background: none; border: 0; padding: 0; color: inherit; fon
 .exp-card.is-open .exp-chev { transform: rotate(180deg); }
 .exp-body { margin-top: 4px; }
 .exp-body[hidden] { display: none; }
+.exp-flag-line { margin-top: 8px; }
 .exp-memo-line { font-size: 12px; color: var(--muted); margin-top: 8px; overflow-wrap: anywhere; }
 .items { margin-top: 10px; border-top: 1px dashed var(--border); padding-top: 8px; display: flex; flex-direction: column; gap: 5px; }
 .item { display: flex; align-items: baseline; gap: 8px; font-size: 12.5px; }
