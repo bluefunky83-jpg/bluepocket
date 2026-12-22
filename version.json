@@ -1,6 +1,6 @@
 {
-  "version": "v0.4.9",
+  "version": "v0.4.10",
   "build": "2026-12-22",
-  "stage": "treasurer-only live build (v0.4.9: XLSX M00 column & cached values · payment chips/multi-member/exemption split · receipt IndexedDB cache · pending outbox records · discount schema check)",
+  "stage": "treasurer-only live build (v0.4.10: 5-3 feedback — receipt UI cleanup, category names, prev-year carry label, dues info modal, payment delete, hero bottom align, multi role/part badges, Android back/exit confirm, reactivate with dormant exemption, member change logs, quiet sync-done, dues member accordion)",
   "targetLaunch": "treasurer-only"
 }

@@ -26,18 +26,19 @@ export const DEFAULT_DUES_HISTORY = [
 export const OTHER_INCOME_MEMBER_ID = 'M00';
 export const OTHER_INCOME_MEMBER_NAME = '기타수입';
 
-/** 지출 구분(수입 구분과 별개). 기존 기록은 미분류('')로 보존하고 임의 분류하지 않는다. */
+/** 지출 구분(수입 구분과 별개). v0.4.10: 화면 명칭은 정기모임·비정기모임·일반지출.
+ *  저장 값(key)과 예전 표시 문자열(정기·비정기·일반)은 하위 호환으로 그대로 읽는다. */
 export const EXPENSE_CATEGORIES = [
-  { key: 'regular', label: '정기' },
-  { key: 'irregular', label: '비정기' },
-  { key: 'general', label: '일반지출' },
+  { key: 'regular', label: '정기모임', aliases: ['정기'] },
+  { key: 'irregular', label: '비정기모임', aliases: ['비정기'] },
+  { key: 'general', label: '일반지출', aliases: ['일반'] },
 ];
 export function expenseCategoryLabel(key) {
-  const hit = EXPENSE_CATEGORIES.find((c) => c.key === key || c.label === key);
+  const hit = EXPENSE_CATEGORIES.find((c) => c.key === key || c.label === key || c.aliases.includes(key));
   return hit ? hit.label : '';
 }
 export function normalizeExpenseCategory(v) {
-  const hit = EXPENSE_CATEGORIES.find((c) => c.key === v || c.label === v);
+  const hit = EXPENSE_CATEGORIES.find((c) => c.key === v || c.label === v || c.aliases.includes(v));
   return hit ? hit.key : '';
 }
 
@@ -73,6 +74,47 @@ export const ROLES = {
 };
 
 export const ROLE_OPTIONS = ['단장', '고문', '보컬', '드럼', '일렉', '건반', '베이스'];
+/** 표시 순서: 항상 직책(총무 → 단장 → 고문) → 파트(보컬 → 드럼 → 일렉 → 건반 → 베이스 → 직접 입력) */
+export const ROLE_POSITIONS = ['총무', '단장', '고문'];
+export const ROLE_PARTS = ['보컬', '드럼', '일렉', '건반', '베이스'];
+export function splitRoleTokens(v) {
+  if (Array.isArray(v)) return v.map((s) => String(s || '').trim()).filter(Boolean);
+  return String(v || '').split(/[,/·|]/).map((s) => s.trim()).filter(Boolean);
+}
+/** 멤버의 직책·파트 토큰(표시 순서 고정). 총무는 기존 treasurer 권한과 연동한다. */
+export function memberRoleTokens(m) {
+  const raw = splitRoleTokens(m && m.role).filter((t) => t !== '멤버' && t !== '시스템');
+  const set = new Set();
+  if (m && m.treasurer) set.add('총무');
+  raw.forEach((t) => {
+    if (t === '총무' && !(m && m.treasurer)) return;
+    set.add(t);
+  });
+  const out = [];
+  ROLE_POSITIONS.forEach((t) => { if (set.has(t)) out.push(t); });
+  ROLE_PARTS.forEach((t) => { if (set.has(t)) out.push(t); });
+  Array.from(set).forEach((t) => { if (!ROLE_POSITIONS.includes(t) && !ROLE_PARTS.includes(t)) out.push(t); });
+  return out;
+}
+export function roleTokenKind(token) {
+  return ROLE_POSITIONS.includes(token) ? 'position' : 'part';
+}
+/** 선택한 토큰을 저장용 role 문자열로. 비어 있으면 '총무'/'멤버'로 보존한다. */
+export function serializeMemberRole(tokens, treasurer = false) {
+  const raw = splitRoleTokens(tokens).filter((t) => t && t !== '총무' && t !== '멤버' && t !== '시스템');
+  const set = new Set(raw);
+  const out = [];
+  if (treasurer) out.push('총무');
+  ROLE_POSITIONS.filter((t) => t !== '총무' && set.has(t)).forEach((t) => { if (!out.includes(t)) out.push(t); });
+  ROLE_PARTS.filter((t) => set.has(t)).forEach((t) => { if (!out.includes(t)) out.push(t); });
+  Array.from(set).filter((t) => !ROLE_POSITIONS.includes(t) && !ROLE_PARTS.includes(t))
+    .forEach((t) => { if (!out.includes(t)) out.push(t); });
+  return out.length ? out.join(', ') : (treasurer ? '총무' : '멤버');
+}
+export function memberRoleLabel(m) {
+  const tokens = memberRoleTokens(m);
+  return tokens.length ? tokens.join(' · ') : (String((m && m.role) || '').trim() || '멤버');
+}
 
 export function clone(v) { return JSON.parse(JSON.stringify(v)); }
 export function won(n) { return Math.round(Number(n) || 0); }
@@ -117,8 +159,46 @@ function normalizeDuesHistory(list) {
   return Array.from(byFrom.values()).sort((a, b) => a.from.localeCompare(b.from));
 }
 
+function normalizeChangeLogs(list) {
+  if (!Array.isArray(list)) return [];
+  return list.map((x) => {
+    if (typeof x === 'string') return { at: '', type: 'log', text: x };
+    return { at: String((x && x.at) || ''), type: String((x && x.type) || 'log'), text: String((x && x.text) || '') };
+  }).filter((x) => x.text);
+}
+function normalizeExemptPeriods(list) {
+  const out = [];
+  (Array.isArray(list) ? list : []).forEach((r) => {
+    const from = String((r && r.from) || '').slice(0, 7);
+    const toRaw = r && r.to ? String(r.to).slice(0, 7) : '';
+    if (!/^\d{4}-\d{2}$/.test(from)) return;
+    if (toRaw && !/^\d{4}-\d{2}$/.test(toRaw)) return;
+    if (toRaw && toRaw < from) return;
+    out.push({ from, to: toRaw || null });
+  });
+  out.sort((a, b) => a.from.localeCompare(b.from));
+  const merged = [];
+  out.forEach((r) => {
+    const last = merged[merged.length - 1];
+    if (!last) { merged.push({ from: r.from, to: r.to }); return; }
+    if (last.to === null) return;
+    const ly = Number(last.to.slice(0, 4));
+    const lm = Number(last.to.slice(5, 7));
+    const nextOfLast = lm >= 12 ? `${ly + 1}-01` : `${ly}-${String(lm + 1).padStart(2, '0')}`;
+    if (r.from <= nextOfLast) {
+      if (r.to === null || r.to > last.to) last.to = r.to;
+    } else merged.push({ from: r.from, to: r.to });
+  });
+  return merged;
+}
+
 function withStateShape(s) {
   if (!Array.isArray(s.bankAlerts)) s.bankAlerts = [];
+  (s.members || []).forEach((m) => {
+    if (!m) return;
+    if (m.changeLogs != null) m.changeLogs = normalizeChangeLogs(m.changeLogs);
+    if (m.exemptPeriods != null) m.exemptPeriods = normalizeExemptPeriods(m.exemptPeriods);
+  });
   if (!Array.isArray(s.events)) s.events = [];
   if (!Array.isArray(s.notices)) s.notices = [];
   if (!Array.isArray(s.rejections)) s.rejections = [];
@@ -312,13 +392,59 @@ export function createStore(options = {}) {
     return v > 0 && v < 408;
   }
   /** 해당 월 면제 여부. exemptFrom(YYYY-MM)이 있으면 그 달부터 exemptTo(없으면 계속)까지, 없으면 exemptRegular(전체 면제). */
+  function periodInRange(period, r) {
+    if (!r || !r.from) return false;
+    return period >= r.from && (!r.to || period <= r.to);
+  }
+  /** 멤버의 모든 면제 구간(기본 설정 + 휴면 기간 등 추가 구간, 정렬·병합) */
+  function exemptionPeriods(m) {
+    if (!m) return [];
+    const out = [];
+    const e = exemptionOf(m);
+    if (e.type === 'from' || e.type === 'range') out.push({ from: e.from, to: e.type === 'range' ? e.to : null });
+    normalizeExemptPeriods(m.exemptPeriods).forEach((r) => out.push(r));
+    return normalizeExemptPeriods(out);
+  }
   function isExemptForPeriod(m, period) {
     if (!m) return false;
     const e = exemptionOf(m);
     if (e.type === 'always') return true;
-    if (e.type === 'from') return period >= e.from;
-    if (e.type === 'range') return period >= e.from && period <= e.to;
+    if (exemptionPeriods(m).some((r) => periodInRange(period, r))) return true;
     return false;
+  }
+  /** 면제 배지 라벨 목록(기본 구간 + 추가 구간 순서) */
+  function exemptionBadgeLabels(m) {
+    if (!m) return [];
+    const e = exemptionOf(m);
+    const labels = [];
+    if (e.type === 'always') labels.push('면제');
+    const periods = exemptionPeriods(m);
+    periods.forEach((r) => {
+      const text = r.to ? `${r.from}~${r.to} 면제` : `${r.from}~ 면제`;
+      if (!labels.includes(text)) labels.push(text);
+    });
+    return labels;
+  }
+  function exemptionLabel(m) {
+    return exemptionBadgeLabels(m).join(' · ');
+  }
+  /** 추가 면제 구간(휴면 기간 등)을 병합해 저장 */
+  function addExemptionPeriods(id, periods) {
+    assertTreasurer('면제 기간 추가');
+    const m = memberById(id);
+    if (!m) throw new Error('멤버를 찾을 수 없습니다');
+    const before = exemptionLabel(m);
+    m.exemptPeriods = normalizeExemptPeriods((m.exemptPeriods || []).concat(periods || []));
+    const after = exemptionLabel(m);
+    if (after !== before) pushMemberLog(m, 'exemption', `정기회비 면제 변경: ${before || '없음'} → ${after || '없음'}`);
+    persist();
+    return m;
+  }
+  function pushMemberLog(m, type, text, at) {
+    if (!m) return;
+    m.changeLogs = normalizeChangeLogs(m.changeLogs);
+    m.changeLogs.push({ at: at || new Date().toISOString(), type: String(type || 'log'), text: String(text || '') });
+    if (m.changeLogs.length > 200) m.changeLogs = m.changeLogs.slice(-200);
   }
   /** 면제 설정 형태: {type:'none'} | {type:'always'} | {type:'from', from} | {type:'range', from, to}
    *  구버전 Apps Script가 아직 exemptFrom(면제:YYYY-MM)을 내려주지 않을 때는 총무의
@@ -334,37 +460,49 @@ export function createStore(options = {}) {
     if (m.treasurer && isLegacyBackendMeta()) return { type: 'from', from: '2026-12' };
     return { type: 'none' };
   }
-  function exemptionLabel(m) {
-    const e = exemptionOf(m);
-    if (e.type === 'always') return '면제';
-    if (e.type === 'from') return `${e.from}~ 면제`;
-    if (e.type === 'range') return `${e.from}~${e.to} 면제`;
-    return '';
-  }
-  /** 시트 '정기회비면제' 열 문자열. 면제 / 면제:YYYY-MM(부터 계속) / 면제:YYYY-MM~YYYY-MM */
+  /** 시트 '정기회비면제' 열 문자열. 기본 표기 그대로, 추가 구간은 세미콜론으로 이어 붙인다.
+   *  예: 면제 / 면제:YYYY-MM(부터 계속) / 면제:YYYY-MM~YYYY-MM / 면제:2026-12~2027-01;면제:2027-03~2027-05 */
   function exemptionCell(m) {
     const e = exemptionOf(m);
-    if (e.type === 'always') return '면제';
-    if (e.type === 'from') return `면제:${e.from}`;
-    if (e.type === 'range') return `면제:${e.from}~${e.to}`;
-    return '';
+    const tokens = [];
+    if (e.type === 'always') tokens.push('면제');
+    else if (e.type === 'from') tokens.push(`면제:${e.from}`);
+    else if (e.type === 'range') tokens.push(`면제:${e.from}~${e.to}`);
+    const base = e.type === 'range' ? `${e.from}~${e.to}` : (e.type === 'from' ? `${e.from}~` : '');
+    const baseFrom = (e.type === 'from' || e.type === 'range') ? e.from : '';
+    normalizeExemptPeriods(m && m.exemptPeriods).forEach((r) => {
+      const t = r.to ? `${r.from}~${r.to}` : `${r.from}~`;
+      if (baseFrom && t === base) return;
+      tokens.push(`면제:${r.to ? r.from + '~' + r.to : r.from}`);
+    });
+    return tokens.join(';');
   }
-  /** 시트 '정기회비면제' 문자열 해석 */
+  /** 시트 '정기회비면제' 문자열 해석(세미콜론 다중 구간 포함) */
   function parseExemptionCell(v) {
-    const s = String(v == null ? '' : v).trim();
-    if (!s) return { exemptRegular: false, exemptFrom: null, exemptTo: null };
-    if (s === '면제') return { exemptRegular: true, exemptFrom: null, exemptTo: null };
-    const m = /^면제\s*:\s*(\d{4}-\d{2})(?:\s*~\s*(\d{4}-\d{2})?)?$/.exec(s);
-    if (m) return { exemptRegular: false, exemptFrom: m[1], exemptTo: m[2] || null };
-    return s.indexOf('면제') === 0
-      ? { exemptRegular: true, exemptFrom: null, exemptTo: null }
-      : { exemptRegular: false, exemptFrom: null, exemptTo: null };
+    const raw = String(v == null ? '' : v).trim();
+    if (!raw) return { exemptRegular: false, exemptFrom: null, exemptTo: null };
+    const parts = raw.split(';').map((x) => x.trim()).filter(Boolean);
+    let exemptRegular = false;
+    const ranges = [];
+    parts.forEach((s) => {
+      if (s === '면제') { exemptRegular = true; return; }
+      const mm = /^면제\s*:\s*(\d{4}-\d{2})(?:\s*~\s*(\d{4}-\d{2})?)?$/.exec(s);
+      if (mm) { ranges.push({ from: mm[1], to: mm[2] || null }); return; }
+      if (s.indexOf('면제') === 0) exemptRegular = true;
+    });
+    if (!ranges.length) return { exemptRegular, exemptFrom: null, exemptTo: null };
+    const first = ranges[0];
+    const extra = ranges.slice(1);
+    const out = { exemptRegular, exemptFrom: first.from, exemptTo: first.to || null };
+    if (extra.length) out.exemptPeriods = normalizeExemptPeriods(extra);
+    return out;
   }
   /** 멤버 면제 설정 저장 */
   function setMemberExemption(id, spec) {
     assertTreasurer('면제 설정');
     const m = memberById(id);
     if (!m) throw new Error('멤버를 찾을 수 없습니다');
+    const before = exemptionLabel(m);
     const type = (spec && spec.type) || 'none';
     const from = String((spec && spec.from) || '').slice(0, 7);
     const to = String((spec && spec.to) || '').slice(0, 7);
@@ -377,6 +515,8 @@ export function createStore(options = {}) {
       if (to < from) throw new Error('면제 종료월은 시작월보다 앞설 수 없습니다');
       m.exemptRegular = false; m.exemptFrom = from; m.exemptTo = to;
     } else { m.exemptRegular = false; m.exemptFrom = null; m.exemptTo = null; }
+    const after = exemptionLabel(m);
+    if (after !== before) pushMemberLog(m, 'exemption', `정기회비 면제 변경: ${before || '없음'} → ${after || '없음'}`);
     persist();
     return m;
   }
@@ -471,9 +611,13 @@ export function createStore(options = {}) {
     const next = Object.assign({}, patch);
     delete next.id;
     delete next.treasurer; // 총무 권한은 인수인계로만 바뀐다
+    if (next.changeLogs !== undefined) delete next.changeLogs; // 로그는 전용 함수로만 남긴다
     if (next.role != null && !String(next.role).trim()) throw new Error('직책·파트를 확인하세요');
     if (next.name != null && !String(next.name).trim()) throw new Error('이름을 입력하세요');
     if (next.joined != null && !/^\d{4}-\d{2}-\d{2}$/.test(String(next.joined))) throw new Error('가입일을 YYYY-MM-DD 형식으로 입력하세요');
+    const beforeRole = memberRoleLabel(m);
+    const beforeName = m.name;
+    const beforeJoined = m.joined;
     /* 면제 필드는 같이 넘어올 때만 바꾼다(예전 앱의 exemptRegular 체크박스 호환). */
     if (Object.prototype.hasOwnProperty.call(next, 'exemptRegular') || Object.prototype.hasOwnProperty.call(next, 'exemptFrom') || Object.prototype.hasOwnProperty.call(next, 'exemptTo')) {
       const from = next.exemptFrom && /^\d{4}-\d{2}$/.test(String(next.exemptFrom)) ? String(next.exemptFrom) : null;
@@ -485,6 +629,15 @@ export function createStore(options = {}) {
       delete next.exemptRegular; delete next.exemptFrom; delete next.exemptTo;
     }
     Object.assign(m, next);
+    if (next.role != null) {
+      const afterRole = memberRoleLabel(m);
+      if (afterRole !== beforeRole) {
+        pushMemberLog(m, 'role', `직책·파트 변경: ${beforeRole} → ${afterRole}`);
+        m.roleLocalAt = new Date().toISOString();
+      }
+    }
+    if (next.name != null && m.name !== beforeName) pushMemberLog(m, 'info', `이름 변경: ${beforeName} → ${m.name}`);
+    if (next.joined != null && m.joined !== beforeJoined) pushMemberLog(m, 'info', `가입일 변경: ${beforeJoined || '—'} → ${m.joined}`);
     persist();
     return m;
   }
@@ -501,6 +654,7 @@ export function createStore(options = {}) {
     }
     m.status = 'left';
     m.left = dateStr || kstDateStr();
+    pushMemberLog(m, 'deactivate', `비활성화 (${m.left} · 다음 달부터 정기회비 대상 제외)`);
     persist();
     return m;
   }
@@ -516,6 +670,40 @@ export function createStore(options = {}) {
     if (!m.joined) m.joined = kstDateStr();
     persist();
     return m;
+  }
+
+  /** 다시 활성화: status='active'로 복구하고 비활성 기간(탈퇴 다음 달~재활성화 전 달)을 자동 면제 처리 */
+  function reactivateMember(id, dateStr) {
+    assertTreasurer('다시 활성화');
+    const m = memberById(id);
+    if (!m) throw new Error('멤버를 찾을 수 없습니다');
+    if (m.status !== 'left') throw new Error('비활성 회원만 다시 활성화할 수 있습니다');
+    const today = dateStr || kstDateStr();
+    const reactYm = ym(today);
+    const leftMonth = m.left ? ym(m.left) : '';
+    m.status = 'active';
+    m.left = null;
+    m.rejectedAt = null;
+    m.rejectReason = '';
+    if (!m.joined) m.joined = today;
+    let dormant = null;
+    if (leftMonth && reactYm && leftMonth < reactYm) {
+      const from = nextMonth(leftMonth);
+      const to = prevMonth(reactYm);
+      if (from <= to) {
+        dormant = { from, to };
+        m.exemptPeriods = normalizeExemptPeriods((m.exemptPeriods || []).concat([dormant]));
+      }
+    }
+    pushMemberLog(m, 'reactivate', `다시 활성화${dormant ? ` · 휴면 기간 ${dormant.from}~${dormant.to} 정기회비 면제 처리` : ''}`);
+    persist();
+    return { member: m, dormant };
+  }
+
+  function prevMonth(period) {
+    const y = Number(String(period).slice(0, 4));
+    const m = Number(String(period).slice(5, 7));
+    return m <= 1 ? `${y - 1}-12` : `${y}-${pad2(m - 1)}`;
   }
 
   /** 가입 거절: 화면에서는 사라지고, 내부 거절 이력은 보존한다. 재가입은 새 승인 필요. */
@@ -1478,8 +1666,9 @@ export function createStore(options = {}) {
     get lastError() { return lastError; },
     setRole, currentMember, isTreasurer, canAccess, assertTreasurer,
     regularDues, duesForPeriod, duesRules, duesChangeLog, changeDues, year,
-    members, memberById, membersForPeriod, isSystemMember, isRegularTarget, isExemptForPeriod, addMember, updateMember, leaveMember, approveMember,
-    exemptionOf, exemptionLabel, exemptionCell, parseExemptionCell, setMemberExemption, memberPaymentSummary,
+    members, memberById, membersForPeriod, isSystemMember, isRegularTarget, isExemptForPeriod, addMember, updateMember, leaveMember, approveMember, reactivateMember,
+    exemptionOf, exemptionLabel, exemptionBadgeLabels, exemptionPeriods, exemptionCell, parseExemptionCell, setMemberExemption, addExemptionPeriods, memberPaymentSummary,
+    memberRoleTokens, memberRoleLabel, normalizeChangeLogs,
     rejectMember, reapplyMember, rejections, duesMonthTotal, memberPaymentsForMonth,
     events, eventById, addEvent, updateEvent, removeEvent,
     payments, addPayment, updatePayment, removePayment, allocatedFor, allocationDates,

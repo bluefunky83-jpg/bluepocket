@@ -80,6 +80,13 @@ export function mapServerState(data, prev) {
   base.meta = Object.assign({}, base.meta, data.meta || {});
   base.settings = Object.assign({}, base.settings, data.settings || {});
   base.members = mergeMembers(data.members || [], base.members || []);
+  /* v0.4.10: 서버가 회원 변경 로그(settings.memberLogs)를 내려주면 기기 로그와 합친다. */
+  const serverLogs = (data.settings && data.settings.memberLogs) || {};
+  base.members.forEach((m) => {
+    const remote = Array.isArray(serverLogs[m.id]) ? serverLogs[m.id] : [];
+    const local = Array.isArray(m.changeLogs) ? m.changeLogs : [];
+    if (remote.length || local.length) m.changeLogs = mergeChangeLogs(local, remote);
+  });
   base.events = data.events || [];
   base.payments = (data.payments || []).map(normalizeServerPayment);
   base.expenses = mergeExpenses(data.expenses || [], base.expenses || []);
@@ -100,10 +107,27 @@ export function normalizeServerPayment(p) {
   return p;
 }
 
+/** 회원 변경 로그 합치기(같은 시각·내용은 한 번만, 시각 오름차순) */
+export function mergeChangeLogs(a, b) {
+  const seen = new Set();
+  const out = [];
+  [...(a || []), ...(b || [])].forEach((x) => {
+    if (!x) return;
+    const entry = typeof x === 'string' ? { at: '', type: 'log', text: x } : { at: String(x.at || ''), type: String(x.type || 'log'), text: String(x.text || '') };
+    if (!entry.text) return;
+    const k = `${entry.at}|${entry.type}|${entry.text}`;
+    if (seen.has(k)) return;
+    seen.add(k);
+    out.push(entry);
+  });
+  return out.sort((x, y) => String(x.at).localeCompare(String(y.at)));
+}
+
 /**
  * 구버전 Apps Script는 면제 기간(exemptFrom/exemptTo)을 내려주지 않는다.
  * 서버 응답에 exemptFrom 필드 자체가 없으면 기기에 남아 있는 면제 기간을 보존한다
  * (새 백엔드는 exemptFrom을 항상 내려주므로 그 때는 서버 값이 기준이다).
+ * v0.4.10: 추가 면제 구간(exemptPeriods)과 직책·파트 변경(roleLocalAt)도 같은 원칙으로 보존한다.
  */
 export function mergeMembers(serverList, localList) {
   const localById = new Map((localList || []).map((m) => [String(m.id), m]));
@@ -114,6 +138,19 @@ export function mergeMembers(serverList, localList) {
       m.exemptFrom = local.exemptFrom;
       m.exemptTo = local.exemptTo || null;
       m.exemptRegular = false;
+    }
+    if (!hasOwn(m, 'exemptPeriods') && local && Array.isArray(local.exemptPeriods) && local.exemptPeriods.length) {
+      m.exemptPeriods = JSON.parse(JSON.stringify(local.exemptPeriods));
+    }
+    if (local && local.roleLocalAt && local.role && m.role !== local.role) {
+      /* 구버전 백엔드는 역할 변경을 저장하지 않는다 — 기기에 남은 변경을 유지한다. */
+      m.role = local.role;
+      m.roleLocalAt = local.roleLocalAt;
+    } else if (local && local.roleLocalAt && m.role === local.role) {
+      m.roleLocalAt = local.roleLocalAt;
+    }
+    if (local && Array.isArray(local.changeLogs) && local.changeLogs.length) {
+      m.changeLogs = mergeChangeLogs(m.changeLogs, local.changeLogs);
     }
     return m;
   });

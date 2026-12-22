@@ -389,7 +389,7 @@ def load_app(page, base, mock_port, token="test-token"):
     )
     page.reload()
     page.wait_for_function("window.__bp && !document.getElementById('app').hidden", timeout=10000)
-    wait_until(lambda: "동기화 완료" in page.inner_text("#sync-status") or "대기" in page.inner_text("#sync-status"), 6)
+    wait_synced(page, 6)
 
 
 def open_dues_payment(page):
@@ -397,6 +397,17 @@ def open_dues_payment(page):
     page.wait_for_timeout(180)
     page.click('[data-action="add-payment"]')
     page.wait_for_timeout(180)
+
+
+def sync_settled(page):
+    try:
+        return page.evaluate("!!window.__bp && window.__bp.bgState.inflight === 0 && window.__bp.readOutbox().length === 0 && document.getElementById('sync-status').hidden")
+    except Exception:
+        return False
+
+
+def wait_synced(page, timeout=8.0):
+    return wait_until(lambda: sync_settled(page), timeout, 0.12)
 
 
 def main():
@@ -489,7 +500,7 @@ def main():
             wait_until(lambda: page.evaluate("document.getElementById('sheet').hidden"), 2)
             oth = page.evaluate("window.__bp.store.payments().filter(p => p.memo === '이자' && p.amount === 6)")[-1]
             chk.ok("T3 기타수입 저장 → M00 kind other", oth["memberId"] == "M00" and oth["kind"] == "other" and oth["allocations"] == [], oth)
-            wait_until(lambda: "동기화 완료" in page.inner_text("#sync-status"), 5)
+            wait_synced(page)
 
             # 비정기 chip
             open_dues_payment(page)
@@ -502,7 +513,7 @@ def main():
             wait_until(lambda: page.evaluate("document.getElementById('sheet').hidden"), 2)
             irr = page.evaluate("window.__bp.store.payments().find(p => p.memo === '비정기 테스트')")
             chk.ok("T3 비정기 저장 → 회원 kind other·배분 없음", irr and irr["memberId"] == "M01" and irr["kind"] == "other" and irr["allocations"] == [], irr)
-            wait_until(lambda: "동기화 완료" in page.inner_text("#sync-status"), 5)
+            wait_synced(page)
 
             # 수정 1명
             page.evaluate("window.__bp.openPaymentSheet('P001')"); page.wait_for_timeout(180)
@@ -537,7 +548,7 @@ def main():
             chk.ok("T4 저장 → 정기 20,000(12월 배분)+별도 비정기 40,000(입금일 2027-02-10)", reg and oth2 and reg["amount"] == 20000 and reg["allocations"] == [{"period": "2026-12", "amount": 20000}] and oth2["amount"] == 40000 and oth2["paidAt"] == "2027-02-10" and oth2["allocations"] == [] and reg["paidAt"] == "2027-02-10", split_recs)
             chk.ok("T4 면제 종료 후 미래 월(2027-04~) 배분 없음", all(a["period"] < "2027-02" for r in split_recs for a in (r.get("allocations") or [])))
             chk.ok("T4 면제 상태·과거 기록 보존", page.evaluate("(() => { const m = window.__bp.store.memberById('M03'); return m.exemptFrom === '2027-01' && m.exemptTo === '2027-03' && window.__bp.store.payments().some(p => p.id === 'P002'); })()"))
-            wait_until(lambda: "동기화 완료" in page.inner_text("#sync-status"), 5)
+            wait_synced(page)
 
             # 배율 100~130% 가로 넘침 없음
             overflow = []
@@ -594,7 +605,7 @@ def main():
             # 원래 토큰으로 복귀(캐시는 그대로 남아 있음)
             page.evaluate("localStorage.setItem('bluepocket.connection.v1', JSON.stringify({ appsScriptUrl: 'http://127.0.0.1:%d/exec', treasurerToken: 'test-token', mode: 'connected' }))" % mock_port)
             page.reload(); page.wait_for_function("window.__bp && !document.getElementById('app').hidden", timeout=10000); page.wait_for_timeout(400)
-            wait_until(lambda: "동기화 완료" in page.inner_text("#sync-status") or "대기" in page.inner_text("#sync-status"), 6)
+            wait_synced(page, 6)
 
             # ---------- T6. 미전송 기록(outbox) ----------
             page.evaluate("window.__bp.writeOutbox([]); window.__bp.updateSyncStatus();")
@@ -763,7 +774,7 @@ def main():
             wait_until(lambda: mock.calls_of("expenses.save") and any(c[2].get("vendor") == "할인테스트" for c in mock.calls_of("expenses.save")), 5)
             item_rows = [it for it in mock.items if mock.expense_rows.get(it[0], {}).get("vendor") == "할인테스트"]
             chk.ok("T8 H열 헤더 공백 상태에서도 품목 할인이 8번째 열에 저장", any(len(it) == 8 and it[7] == 1500 for it in item_rows) and len(mock.items_header) == 7, item_rows)
-            wait_until(lambda: "동기화 완료" in page.inner_text("#sync-status") or "대기" in page.inner_text("#sync-status"), 5)
+            wait_synced(page, 5)
             page.evaluate("window.__bp.refreshFromServer({quiet:true})")
             page.wait_for_timeout(400)
             disc_exp = page.evaluate("window.__bp.store.expenses().find(e => e.vendor === '할인테스트')")

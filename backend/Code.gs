@@ -55,11 +55,59 @@ const T = {
 
 const ROLE = { TREASURER: '총무', MEMBER: '멤버' };
 const STATUS = { ACTIVE: '활동', LEFT: '탈퇴', PENDING: '대기', REJECTED: '거절', BLOCKED: '차단', SYSTEM: '시스템' };
+/* v0.4.10: 역할 열은 쉼표 구분 다중 직책·파트를 허용한다. 총무 토큰이 있으면 총무 권한. */
+const ROLE_POSITIONS_ = ['총무', '단장', '고문'];
+const ROLE_PARTS_ = ['보컬', '드럼', '일렉', '건반', '베이스'];
+function roleTokens_(role) {
+  return String(role == null ? '' : role).split(/[,\/·|]/).map(function (s) { return s.trim(); }).filter(function (s) { return !!s; });
+}
+function isTreasurerRole_(role) { return roleTokens_(role).indexOf(ROLE.TREASURER) >= 0; }
+/** 역할 저장 문자열: 총무 토큰은 currentRole 이 총무일 때만 유지한다(멤버 저장으로 권한을 바꾸지 않는다). */
+function normalizeRoleForSave_(role, currentRole) {
+  var keepTreasurer = isTreasurerRole_(currentRole);
+  var seen = {};
+  var tokens = [];
+  roleTokens_(role).forEach(function (t) {
+    if (t === ROLE.TREASURER || t === ROLE.MEMBER || t === '시스템' || seen[t]) return;
+    seen[t] = true; tokens.push(t);
+  });
+  var positions = ROLE_POSITIONS_.filter(function (t) { return t !== ROLE.TREASURER && seen[t]; });
+  var parts = ROLE_PARTS_.filter(function (t) { return seen[t]; });
+  var customs = tokens.filter(function (t) { return ROLE_POSITIONS_.indexOf(t) < 0 && ROLE_PARTS_.indexOf(t) < 0; });
+  var out = [];
+  if (keepTreasurer) out.push(ROLE.TREASURER);
+  positions.concat(parts, customs).forEach(function (t) { if (out.indexOf(t) < 0) out.push(t); });
+  return out.length ? out.join(', ') : ROLE.MEMBER;
+}
+function memberLogsAll_() {
+  var v = parseJsonSetting_('MEMBER_LOGS', {});
+  return (v && typeof v === 'object' && !Array.isArray(v)) ? v : {};
+}
+function mergeMemberLogs_(id, incoming) {
+  if (!id || !Array.isArray(incoming)) return;
+  var all = memberLogsAll_();
+  var cur = Array.isArray(all[id]) ? all[id] : [];
+  var seen = {};
+  cur.forEach(function (x) { seen[String(x.at || '') + '|' + String(x.type || '') + '|' + String(x.text || '')] = true; });
+  incoming.forEach(function (x) {
+    if (!x) return;
+    var e = { at: String(x.at || ''), type: String(x.type || 'log'), text: String(x.text || '') };
+    if (!e.text) return;
+    var k = e.at + '|' + e.type + '|' + e.text;
+    if (seen[k]) return;
+    seen[k] = true; cur.push(e);
+  });
+  if (cur.length > 200) cur = cur.slice(-200);
+  all[id] = cur;
+  setSetting_('MEMBER_LOGS', JSON.stringify(all));
+}
 /* 지출 구분(수입 구분과 별개). 빈 값은 미분류 기존 기록으로 보존한다. */
 const EXPENSE_CATEGORY = { regular: '정기', irregular: '비정기', general: '일반지출' };
+const EXPENSE_CATEGORY_ALIASES = { '정기모임': 'regular', '비정기모임': 'irregular', '일반': 'general' };
 function expenseCategoryKey_(v) {
   const s = String(v || '');
   if (EXPENSE_CATEGORY[s]) return s;
+  if (EXPENSE_CATEGORY_ALIASES[s]) return EXPENSE_CATEGORY_ALIASES[s];
   const hit = Object.keys(EXPENSE_CATEGORY).find((k) => EXPENSE_CATEGORY[k] === s);
   return hit || '';
 }
@@ -138,24 +186,43 @@ function num_(v) { return Math.round(Number(v) || 0); }
 
 /* ---------------------------------------------------------------- 회비 규칙·면제 (v0.4.8) */
 
-/** 정기회비면제 열 문자열 해석: '' | '면제' | '면제:YYYY-MM'(부터 계속) | '면제:YYYY-MM~YYYY-MM' */
+/** 정기회비면제 열 문자열 해석: '' | '면제' | '면제:YYYY-MM' | '면제:YYYY-MM~YYYY-MM' | 세미콜론으로 이은 다중 구간 */
 function exemptionOfCell_(v) {
   const s = String(v == null ? '' : v).trim();
-  if (!s) return { exemptRegular: false, exemptFrom: null, exemptTo: null };
-  if (s === '면제') return { exemptRegular: true, exemptFrom: null, exemptTo: null };
-  const m = /^면제\s*:\s*(\d{4}-\d{2})(?:\s*~\s*(\d{4}-\d{2})?)?$/.exec(s);
-  if (m) return { exemptRegular: false, exemptFrom: m[1], exemptTo: m[2] || null };
-  return s.indexOf('면제') === 0
-    ? { exemptRegular: true, exemptFrom: null, exemptTo: null }
-    : { exemptRegular: false, exemptFrom: null, exemptTo: null };
+  if (!s) return { exemptRegular: false, exemptFrom: null, exemptTo: null, exemptPeriods: [] };
+  const parts = s.split(';').map(function (x) { return x.trim(); }).filter(function (x) { return !!x; });
+  let exemptRegular = false;
+  const ranges = [];
+  parts.forEach(function (part) {
+    if (part === '면제') { exemptRegular = true; return; }
+    const m = /^면제\s*:\s*(\d{4}-\d{2})(?:\s*~\s*(\d{4}-\d{2})?)?$/.exec(part);
+    if (m) { ranges.push({ from: m[1], to: m[2] || null }); return; }
+    if (part.indexOf('면제') === 0) exemptRegular = true;
+  });
+  if (!ranges.length) return { exemptRegular: exemptRegular, exemptFrom: null, exemptTo: null, exemptPeriods: [] };
+  const first = ranges[0];
+  return { exemptRegular: exemptRegular, exemptFrom: first.from, exemptTo: first.to || null, exemptPeriods: ranges.slice(1) };
 }
 /** 저장할 면제 문자열. 면제 관련 필드가 없는 요청은 기존 값(fallback)을 유지한다. */
 function exemptionCellFrom_(p, fallback) {
-  if (!p || (!('exemptRegular' in p) && !('exemptFrom' in p) && !('exemptTo' in p) && !('exemptCell' in p))) return fallback || '';
+  if (!p || (!('exemptRegular' in p) && !('exemptFrom' in p) && !('exemptTo' in p) && !('exemptCell' in p) && !('exemptPeriods' in p))) return fallback || '';
   const from = /^\d{4}-\d{2}$/.test(String(p.exemptFrom || '')) ? String(p.exemptFrom) : '';
   const to = from && /^\d{4}-\d{2}$/.test(String(p.exemptTo || '')) ? String(p.exemptTo) : '';
-  if (from) return '면제:' + from + (to ? '~' + to : '');
-  return p.exemptRegular ? '면제' : '';
+  const tokens = [];
+  if (p.exemptRegular) tokens.push('면제');
+  else if (from) tokens.push('면제:' + from + (to ? '~' + to : ''));
+  const baseToken = from ? '면제:' + from + (to ? '~' + to : '') : (p.exemptRegular ? '면제' : '');
+  (Array.isArray(p.exemptPeriods) ? p.exemptPeriods : []).forEach(function (r) {
+    const f = r && /^\d{4}-\d{2}$/.test(String(r.from || '')) ? String(r.from) : '';
+    if (!f) return;
+    const t = r.to && /^\d{4}-\d{2}$/.test(String(r.to)) ? String(r.to) : '';
+    if (t && t < f) return;
+    const token = '면제:' + f + (t ? '~' + t : '');
+    if (token === baseToken || tokens.indexOf(token) >= 0) return;
+    tokens.push(token);
+  });
+  if (!tokens.length && typeof p.exemptCell === 'string' && p.exemptCell) return p.exemptCell;
+  return tokens.join(';');
 }
 function parseJsonSetting_(key, fallback) {
   try {
@@ -213,7 +280,7 @@ function setup() {
   if (!getSetting_('REGULAR_DUES')) setSetting_('REGULAR_DUES', '20000');
   const me = Session.getActiveUser().getEmail();
   if (me && !rows_('members').some((r) => String(r[2]).toLowerCase() === me.toLowerCase())) {
-    const hasTreasurer = rows_('members').some((r) => String(r[4]) === ROLE.TREASURER && String(r[5]) === STATUS.ACTIVE);
+    const hasTreasurer = rows_('members').some((r) => isTreasurerRole_(r[4]) && String(r[5]) === STATUS.ACTIVE);
     if (!hasTreasurer) append_('members', ['M01', '총무', me, '', ROLE.TREASURER, STATUS.ACTIVE, today_(), '', '', '', '', '']);
   }
   const acc = PropertiesService.getScriptProperties();
@@ -259,11 +326,12 @@ function whoIs_(claims) {
   if (!m) return { email: claims.email, sub: claims.sub, known: false, status: 'unknown', allowed: false, isTreasurer: false, memberId: null };
   const status = String(m[5]);
   const role = String(m[4]);
-  const allowed = status === STATUS.ACTIVE && (role === ROLE.TREASURER || role === ROLE.MEMBER);
+  const roleTok = roleTokens_(role);
+  const allowed = status === STATUS.ACTIVE && role !== '시스템' && roleTok.length > 0;
   return {
     email: claims.email, sub: claims.sub, known: true,
     memberId: String(m[0]), name: String(m[1]), role, status, allowed,
-    isTreasurer: status === STATUS.ACTIVE && role === ROLE.TREASURER,
+    isTreasurer: status === STATUS.ACTIVE && isTreasurerRole_(role),
     exemptRegular: String(m[8]) === '면제',
   };
 }
@@ -296,7 +364,7 @@ function authToken_(token) {
   const email = CFG.TREASURER_EMAIL || getSetting_('TREASURER_EMAIL')
     || getSetting_('ACTIVE_OWNER_EMAIL') || '';
   const members = rows_('members');
-  const treasurer = members.find((r) => String(r[4]) === ROLE.TREASURER && String(r[5]) === STATUS.ACTIVE) || null;
+  const treasurer = members.find((r) => isTreasurerRole_(r[4]) && String(r[5]) === STATUS.ACTIVE) || null;
   return {
     email: email || (treasurer ? String(treasurer[2] || '') : ''),
     sub: '', known: true, status: STATUS.ACTIVE, allowed: true, isTreasurer: true,
@@ -356,8 +424,8 @@ function members_() {
       id: String(r[0]), name: String(r[1]), email: String(r[2] || ''),
       role: String(r[4]), status: ({ [STATUS.ACTIVE]: 'active', [STATUS.LEFT]: 'left', [STATUS.PENDING]: 'pending', [STATUS.REJECTED]: 'rejected', [STATUS.BLOCKED]: 'blocked', [STATUS.SYSTEM]: 'system' })[String(r[5])] || 'active',
       joined: dateStr_(r[6]), left: dateStr_(r[7]) || null,
-      exemptRegular: ex.exemptRegular, exemptFrom: ex.exemptFrom, exemptTo: ex.exemptTo,
-      treasurer: String(r[4]) === ROLE.TREASURER && String(r[5]) === STATUS.ACTIVE,
+      exemptRegular: ex.exemptRegular, exemptFrom: ex.exemptFrom, exemptTo: ex.exemptTo, exemptPeriods: ex.exemptPeriods || [],
+      treasurer: isTreasurerRole_(r[4]) && String(r[5]) === STATUS.ACTIVE,
       rejectedAt: dateStr_(r[10]) || null, rejectReason: String(r[11] || ''),
       note: String(r[9] || ''),
     };
@@ -418,13 +486,14 @@ function stateFor_(who) {
     meta: {
       band: '청바지밴드', year: Number(getSetting_('YEAR')) || new Date().getFullYear(),
       schemaVersion: 2, version: String(getSetting_('VERSION') || '1'),
-      storage: storage_(), dataMode: 'connected', buildVersion: 'v0.4.9',
+      storage: storage_(), dataMode: 'connected', buildVersion: 'v0.4.10',
     },
     settings: settingsPublic_(), members, events: events_(), payments: payments_(), expenses: expenses_(),
     notices: notices_(), rejections: who.isTreasurer ? rejections_() : [], handovers: who.isTreasurer ? handovers_() : [],
     bankAlerts: who.isTreasurer ? bankAlerts_() : [],
     viewer: { memberId: who.memberId, isTreasurer: who.isTreasurer, status: who.status },
   };
+  if (who.isTreasurer) payload.settings.memberLogs = memberLogsAll_();
   /* 개인 누계는 총무에게만 내려 보낸다(멤버 payload에 아예 담지 않는다). 기타수입 시스템 멤버는 제외. */
   if (who.isTreasurer) {
     payload.memberTotals = members.filter((m) => m.status !== 'system').map((m) => ({
@@ -650,7 +719,7 @@ function setMemberStatus_(who, id, statusEn, extra) {
     const idx = memberRowIndex_(id);
     if (idx < 1) throw new Error('NOT_FOUND');
     const m = findMember_(id);
-    if (statusEn === 'left' && String(m[4]) === ROLE.TREASURER) throw new Error('FORBIDDEN_TREASURER_LEAVE');
+    if (statusEn === 'left' && isTreasurerRole_(m[4])) throw new Error('FORBIDDEN_TREASURER_LEAVE');
     const sh = sheet_('members');
     const statusKo = ({ active: STATUS.ACTIVE, left: STATUS.LEFT, pending: STATUS.PENDING, rejected: STATUS.REJECTED, blocked: STATUS.BLOCKED })[statusEn];
     if (!statusKo) throw new Error('INVALID_STATUS');
@@ -682,22 +751,26 @@ function saveMember_(who, p) {
       const sh = sheet_('members');
       const values = sh.getDataRange().getValues();
       const cur = values[idx - 1];
+      const nextRole = (p.role != null && String(p.role).trim()) ? normalizeRoleForSave_(p.role, cur[4]) : String(cur[4]);
       sh.getRange(idx, 1, 1, 12).setValues([[
-        cur[0], p.name != null ? p.name : cur[1], cur[2], cur[3], cur[4], cur[5],
+        cur[0], p.name != null ? p.name : cur[1], cur[2], cur[3], nextRole, cur[5],
         p.joined || cur[6], cur[7], exemptionCellFrom_(p, cur[8] == null ? '' : cur[8]),
         p.note != null ? p.note : cur[9], cur[10], cur[11],
       ]]);
+      if (Array.isArray(p.changeLogs)) mergeMemberLogs_(id, p.changeLogs);
       bumpVersion_();
       audit_(who.email, 'members.update', id, p.name || '');
-      return { id };
+      return { id, role: nextRole };
     }
     if (!String(p.name || '').trim()) throw new Error('NO_NAME');
     const newId = nextId_('M');
-    append_('members', [newId, p.name, String(p.email || '').toLowerCase(), '', ROLE.MEMBER,
+    const newRole = (p.role != null && String(p.role).trim()) ? normalizeRoleForSave_(p.role, '') : ROLE.MEMBER;
+    append_('members', [newId, p.name, String(p.email || '').toLowerCase(), '', newRole,
       p.status === 'pending' ? STATUS.PENDING : STATUS.ACTIVE, p.joined || today_(), '', exemptionCellFrom_(p, ''), p.note || '', '', '']);
+    if (Array.isArray(p.changeLogs)) mergeMemberLogs_(newId, p.changeLogs);
     bumpVersion_();
     audit_(who.email, 'members.add', newId, p.name);
-    return { id: newId };
+    return { id: newId, role: newRole };
   });
 }
 
@@ -859,10 +932,14 @@ function handoverCommit_(who, p) {
       const values = sh.getDataRange().getValues();
       for (let i = 1; i < values.length; i++) {
         const role = String(values[i][4]);
-        if (role === ROLE.TREASURER) sh.getRange(i + 1, 5).setValue(ROLE.MEMBER);
+        if (isTreasurerRole_(role)) {
+          const rest = roleTokens_(role).filter((t) => t !== ROLE.TREASURER && t !== ROLE.MEMBER);
+          sh.getRange(i + 1, 5).setValue(rest.length ? rest.join(', ') : ROLE.MEMBER);
+        }
       }
       const tIdx = memberRowIndex_(p.toMemberId);
-      sh.getRange(tIdx, 5).setValue(ROLE.TREASURER);
+      const tParts = roleTokens_(target[4]).filter((t) => t !== ROLE.TREASURER && t !== ROLE.MEMBER && t !== '시스템');
+      sh.getRange(tIdx, 5).setValue([ROLE.TREASURER].concat(tParts).join(', '));
       const hidx = rows_('handovers').findIndex((r) => String(r[0]) === p.handoverId);
       if (hidx >= 0) sheet_('handovers').getRange(hidx + 2, 5, 1, 5).setValues([['완료', p.sheetId, p.receiptFolderId, JSON.stringify(check), nowIso_()]]);
       bumpVersion_();
@@ -1005,8 +1082,11 @@ function restoreState_(who, state) {
     const statusKo = { active: STATUS.ACTIVE, left: STATUS.LEFT, pending: STATUS.PENDING, rejected: STATUS.REJECTED, blocked: STATUS.BLOCKED, system: STATUS.SYSTEM };
     const memberRows = state.members.map((m) => {
       const cur = oldMembers.find((r) => String(r[0]) === String(m.id) || (m.email && String(r[2]).toLowerCase() === String(m.email).toLowerCase())) || [];
+      const restoreRole = (m.role && String(m.role).trim())
+        ? normalizeRoleForSave_(m.role, m.treasurer ? ROLE.TREASURER : '')
+        : (m.treasurer ? ROLE.TREASURER : (m.status === 'system' ? '시스템' : ROLE.MEMBER));
       return [String(m.id), String(m.name || ''), String(m.email || cur[2] || ''), String(cur[3] || ''),
-        m.treasurer ? ROLE.TREASURER : (m.status === 'system' ? '시스템' : ROLE.MEMBER), statusKo[m.status] || STATUS.ACTIVE,
+        restoreRole, statusKo[m.status] || STATUS.ACTIVE,
         m.joined ? dateStr_(m.joined) : today_(), m.left ? dateStr_(m.left) : '', exemptionCellFrom_(m, ''),
         m.note || '', m.rejectedAt ? dateStr_(m.rejectedAt) : '', m.rejectReason || ''];
     });

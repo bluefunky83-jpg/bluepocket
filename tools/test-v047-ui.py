@@ -3,7 +3,7 @@
 
 검증 항목
   1. 저장·삭제 낙관적 반영: 서버가 느려도 모달은 즉시 닫히고 목록이 바로 갱신된다.
-     - 버튼 중복 클릭 잠금, 백그라운드 반영 후 '동기화 완료' 표시
+     - 버튼 중복 클릭 잠금, 백그라운드 반영 후 동기화 상태줄 숨김 표시
   2. 서버 실패 시 outbox 보존 + '대기 N건' 표시, 뒤에서 재전송하여 반영
   3. 품목별 할인 합계·검증, 예전 전체 할인 기록 호환(표시·편집·저장)
   4. 구버전 Apps Script(품목별 할인 모름) 응답에서도 기기 데이터 보존
@@ -259,6 +259,17 @@ def wait_until(fn, timeout=8.0, interval=0.15):
     return last
 
 
+def sync_settled(page):
+    try:
+        return page.evaluate("!!window.__bp && window.__bp.bgState.inflight === 0 && window.__bp.readOutbox().length === 0 && document.getElementById('sync-status').hidden")
+    except Exception:
+        return False
+
+
+def wait_synced(page, timeout=8.0):
+    return wait_until(lambda: sync_settled(page), timeout, 0.12)
+
+
 def main():
     mock_state = fixture()
     mock = MockApi(mock_state)
@@ -301,9 +312,15 @@ def main():
             page.reload()
             page.wait_for_function("window.__bp && !document.getElementById('app').hidden", timeout=10000)
 
-            # ---------- T1. 부트·동기화 완료 표시 ----------
-            ok = wait_until(lambda: "동기화 완료" in page.inner_text("#sync-status"), 5)
-            chk.ok("T1 부트 후 상단에 '동기화 완료' 표시", ok, page.inner_text("#sync-status") if ok else "")
+            # ---------- T1. 부트·동기화 후 상단 상태줄 숨김(v0.4.10) ----------
+            ok = wait_synced(page)
+            chk.ok("T1 부트 후 동기화 완료 상태줄은 조용히 숨김", ok and page.evaluate("document.getElementById('sync-status').hidden") and page.inner_text("#sync-status").strip() == "", page.inner_text("#sync-status") if ok else "")
+            page.click('.tab[data-tab="settings"]')
+            page.wait_for_timeout(150)
+            sinfo = page.inner_text("#settings-sync-state")
+            chk.ok("T1 설정 > 구글 시트 연결에 마지막 동기화 시각 표시", "구글 시트 연결됨" in sinfo and "마지막 동기화" in sinfo, sinfo)
+            page.click('.tab[data-tab="home"]')
+            page.wait_for_timeout(100)
             chk.ok("T1 부트 시 서버 상태 반영(지출 2건)",
                    page.evaluate("window.__bp.store.expenses().length") == 2,
                    page.evaluate("window.__bp.store.expenses().map(e=>e.id)"))
@@ -343,6 +360,9 @@ def main():
             page.click("#sheet-close")
             page.wait_for_timeout(100)
 
+            # v0.4.10: 회원별 납부 목록은 기본 접힘 아코디언 — 펼친 뒤 개인 입금 기록을 연다.
+            page.click('details.dues-members-acc > summary')
+            page.wait_for_timeout(180)
             page.click('[data-action="member-history"]')
             page.wait_for_timeout(150)
             info = sheet_center_ok()
@@ -441,8 +461,8 @@ def main():
             payload = saved_call[2] if saved_call else {}
             pmenu = (payload.get("menus") or [{}])[0]
             chk.ok("T4 서버로 품목별 할인(discount 1000) 전송", pmenu.get("discount") == 1000 and payload.get("discount") == 1000, payload)
-            done = wait_until(lambda: "동기화 완료" in page.inner_text("#sync-status"), 6, 0.2)
-            chk.ok("T4 백그라운드 반영 후 '동기화 완료'", done, page.inner_text("#sync-status"))
+            done = wait_synced(page)
+            chk.ok("T4 백그라운드 반영 후 동기화 상태줄 숨김", done and page.evaluate("document.getElementById('sync-status').hidden"), page.inner_text("#sync-status"))
             # 목록 카드에 품목 할인 줄 표시
             card_text = page.evaluate("[...document.querySelectorAll('.exp-card')].find(c=>c.textContent.includes('느린가게'))?.textContent || ''")
             chk.ok("T4 지출 카드에 품목 할인 표시", "품목 할인" in card_text and "−1,000" in card_text, card_text[:160].replace("\n", " "))
@@ -493,7 +513,7 @@ def main():
             chk.ok("T6 삭제 후 '동기화 중' 표시", "동기화 중" in page.inner_text("#sync-status"), page.inner_text("#sync-status"))
             deleted_on_server = wait_until(lambda: not any(x.get("vendor") == "실패가게" for x in mock.state["expenses"]), 4)
             chk.ok("T6 삭제가 백그라운드로 서버에 반영", deleted_on_server)
-            wait_until(lambda: "동기화 완료" in page.inner_text("#sync-status"), 4)
+            wait_synced(page)
 
             # ---------- T7. 예전 전체 할인 기록 호환 ----------
             legacy_text = page.evaluate("[...document.querySelectorAll('.exp-card')].find(c=>c.textContent.includes('옛날치킨집'))?.textContent || ''")
@@ -537,7 +557,7 @@ def main():
             wait_until(lambda: mock.calls_of("expenses.save") and any(c[2].get("id") == "E007" and (c[2].get("menus") or [{}])[0].get("discount") == 4000 for c in mock.calls_of("expenses.save")), 4)
             chk.ok("T7 서버 payload에 품목별 할인 4000 전송",
                    any(c[2].get("id") == "E007" and (c[2].get("menus") or [{}])[0].get("discount") == 4000 for c in mock.calls_of("expenses.save")))
-            wait_until(lambda: "동기화 완료" in page.inner_text("#sync-status"), 4)
+            wait_synced(page)
 
             # ---------- T8. 새 지출 두 품목 할인 ----------
             page.click('[data-action="add-expense"]')
@@ -564,7 +584,7 @@ def main():
             chk.ok("T8 품목별 할인·합계 저장",
                    saved2 and saved2["menus"][0]["discount"] == 1500 and saved2["menus"][1]["discount"] == 500
                    and saved2.get("total") == 25000, saved2)
-            wait_until(lambda: "동기화 완료" in page.inner_text("#sync-status"), 5)
+            wait_synced(page)
 
             # ---------- T9. 구버전 Apps Script 응답에서도 데이터 보존 ----------
             mock.old_backend = True
@@ -655,7 +675,7 @@ def main():
             )
             done_text = page.evaluate("[...document.querySelectorAll('.exp-card')].find(c=>c.textContent.includes('영수증가게'))?.textContent || ''")
             chk.ok("T11 업로드 후 카드에 '영수증 보기' 표시", "영수증 보기" in done_text, done_text[-80:].replace("\n", " "))
-            wait_until(lambda: "동기화 완료" in page.inner_text("#sync-status"), 4)
+            wait_synced(page)
 
             browser.close()
     finally:

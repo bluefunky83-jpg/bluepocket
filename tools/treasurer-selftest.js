@@ -1,6 +1,6 @@
 import { parseBankAlert, matchMember, alertHash } from '../js/bank-alert.js';
 import { parseReceiptJson, extractReceiptWithGemini } from '../js/receipt-ocr.js';
-import { createStore, emptyState, clone, expenseCategoryLabel, hasItemDiscountModel, menuSubtotal, menuDiscount } from '../js/store.js';
+import { createStore, emptyState, clone, expenseCategoryLabel, normalizeExpenseCategory, hasItemDiscountModel, menuSubtotal, menuDiscount, memberRoleTokens, roleTokenKind, serializeMemberRole, memberRoleLabel, ROLE_POSITIONS, ROLE_PARTS } from '../js/store.js';
 import { mapServerState, normalizeServerPayment } from '../js/sync.js';
 import { backupJsonText, parseBackupJson, buildCsvZip } from '../js/treasurer-backup.js';
 import { unzipStored } from '../js/zip.js';
@@ -189,7 +189,7 @@ const noDiscount = se.updateExpense(order1.id, {
   menus: order1.menus, deliveryFee: order1.deliveryFee, discount: 1500, discountApplied: false,
 });
 ok('지출: 할인 체크 해제 시 차감 없음', noDiscount.discount === 0 && se.expenseTotal(noDiscount) === 36500, se.expenseTotal(noDiscount));
-ok('지출: 구분 수정 저장', noDiscount.category === 'regular' && expenseCategoryLabel(noDiscount.category) === '정기');
+ok('지출: 구분 수정 저장', noDiscount.category === 'regular' && expenseCategoryLabel(noDiscount.category) === '정기모임');
 const legacy = se.addExpense({ date: '2026-11-01', vendor: '옛가게', memo: '엑셀 이관', menus: [], totalOnly: 42000 });
 ok('지출: 품목 없는 기존 총액 보존·미분류 유지', legacy.category === '' && legacy.menus.length === 0 && se.expenseTotal(legacy) === 42000, legacy);
 const legacyEdited = se.updateExpense(legacy.id, { date: legacy.date, vendor: legacy.vendor, memo: legacy.memo, menus: [], totalOnly: 42000, category: 'general' });
@@ -457,6 +457,67 @@ ok('XLSX v0.4.9: 수식 셀 모두 캐시값 동반(캐시 없는 <f> 0)', !/<f>
 const wbInd = buildOriginalWorkbook({ members: wbStore.members(), payments: wbStore.payments(), expenses: wbStore.expenses(), meta: wbStore.state.meta, computed: wbStore.compute(), events: wbStore.events(), settings: wbStore.state.settings, indicators: { '2026-10-06': { T01: '불참' } }, helpers: { isExemptForPeriod: wbStore.isExemptForPeriod, isRegularTarget: wbStore.isRegularTarget } });
 const sh1Ind = new TextDecoder().decode(unzipStored(wbInd).byName['xl/worksheets/sheet1.xml']);
 ok('XLSX v0.4.9: 불참·면제 표시는 글자로 보존하고 합계 숫자에 미포함', sh1Ind.includes('불참') && /<c r="G\d+"[^>]*><f>SUM\(C\d+:F\d+\)<\/f><v>80000<\/v>/.test(sh1Ind), (sh1Ind.match(/불참|<v>80000<\/v>/g) || []));
+
+/* 12. v0.4.10 — 5-3차: 지출 구분 명칭·직책·파트 다중·재활성화 휴면 면제·변경 로그·동기화 보존 */
+ok('v0.4.10 지출 구분: 정기→정기모임·비정기→비정기모임·일반→일반지출', expenseCategoryLabel('regular') === '정기모임' && expenseCategoryLabel('irregular') === '비정기모임' && expenseCategoryLabel('general') === '일반지출', [expenseCategoryLabel('regular'), expenseCategoryLabel('irregular'), expenseCategoryLabel('general')]);
+ok('v0.4.10 지출 구분: 예전 문자열(정기·비정기·일반) 하위 호환', normalizeExpenseCategory('정기') === 'regular' && normalizeExpenseCategory('비정기') === 'irregular' && normalizeExpenseCategory('일반') === 'general' && normalizeExpenseCategory('정기모임') === 'regular' && normalizeExpenseCategory('비정기모임') === 'irregular');
+const s10 = newStore();
+const catOld = s10.addExpense({ date: '2026-12-22', vendor: '옛라벨가게', category: '정기', menus: [{ name: 'x', qty: 1, unitPrice: 1000, options: [] }] });
+ok('v0.4.10 지출 구분: 저장 시 예전 라벨도 키로 정규화', catOld.category === 'regular' && expenseCategoryLabel(catOld.category) === '정기모임', catOld.category);
+
+const roleM = { id: 'R1', role: '일렉, 단장, 드럼, 총무', treasurer: true };
+ok('v0.4.10 직책·파트: 표시 순서 직책(총무→단장→고문) → 파트(보컬→드럼→일렉→건반→베이스→직접)', eq(memberRoleTokens(roleM), ['총무', '단장', '드럼', '일렉']), memberRoleTokens(roleM));
+const roleM2 = { id: 'R2', role: '트럼펫, 베이스, 고문, 건반, 보컬', treasurer: false };
+ok('v0.4.10 직책·파트: 직접 입력은 파트 뒤에 보존', eq(memberRoleTokens(roleM2), ['고문', '보컬', '건반', '베이스', '트럼펫']), memberRoleTokens(roleM2));
+ok('v0.4.10 직책·파트: 배지 종류 직책/파트 구분', roleTokenKind('총무') === 'position' && roleTokenKind('고문') === 'position' && roleTokenKind('건반') === 'part' && roleTokenKind('트럼펫') === 'part');
+ok('v0.4.10 직책·파트: 저장 문자열은 쉼표 구분·순서 고정', serializeMemberRole(['건반', '단장'], false) === '단장, 건반' && serializeMemberRole(['건반', '보컬'], true) === '총무, 보컬, 건반' && serializeMemberRole([], false) === '멤버' && serializeMemberRole([], true) === '총무', [serializeMemberRole(['건반', '단장'], false), serializeMemberRole(['건반', '보컬'], true)]);
+ok('v0.4.10 직책·파트: ROLE_OPTIONS 기존 상수 보존(단장·고문·5파트)', eq(ROLE_POSITIONS, ['총무', '단장', '고문']) && eq(ROLE_PARTS, ['보컬', '드럼', '일렉', '건반', '베이스']));
+const sRole = newStore();
+const rm = sRole.addMember({ name: '역할멤버', joined: '2026-10-01', role: serializeMemberRole(['일렉', '단장', '드럼'], false) });
+ok('v0.4.10 직책·파트: 회원 추가 role 문자열 저장', rm.role === '단장, 드럼, 일렉' && memberRoleLabel(rm) === '단장 · 드럼 · 일렉', rm.role);
+const rLogBefore = (rm.changeLogs || []).length;
+sRole.updateMember(rm.id, { role: serializeMemberRole(['건반', '고문', '트럼펫'], false) });
+ok('v0.4.10 변경 로그: 직책·파트 변경 로그', sRole.memberById(rm.id).changeLogs.length === rLogBefore + 1 && /직책·파트 변경: 단장 · 드럼 · 일렉 → 고문 · 건반 · 트럼펫/.test(sRole.memberById(rm.id).changeLogs.slice(-1)[0].text), sRole.memberById(rm.id).changeLogs);
+sRole.updateMember(rm.id, { role: '고문, 건반, 트럼펫' });
+ok('v0.4.10 변경 로그: 같은 역할 재저장은 로그 없음', sRole.memberById(rm.id).changeLogs.length === rLogBefore + 1);
+sRole.setMemberExemption(rm.id, { type: 'range', from: '2027-01', to: '2027-02' });
+const exLog1 = sRole.memberById(rm.id).changeLogs.slice(-1)[0];
+sRole.setMemberExemption(rm.id, { type: 'range', from: '2027-01', to: '2027-02' });
+ok('v0.4.10 변경 로그: 면제 변경 기록(같은 값은 중복 기록 없음)', exLog1.type === 'exemption' && /2027-01~2027-02 면제/.test(exLog1.text) && sRole.memberById(rm.id).changeLogs.filter((x) => x.type === 'exemption').length === 1, sRole.memberById(rm.id).changeLogs);
+
+const sRe = newStore();
+const reM = sRe.addMember({ name: '휴면테스트', joined: '2026-10-01' });
+sRe.addPayment({ memberId: reM.id, kind: 'regular', paidAt: '2026-10-05', amount: 20000, allocations: [{ period: '2026-10', amount: 20000 }] });
+sRe.leaveMember(reM.id, '2026-11-20');
+const leftLog = sRe.memberById(reM.id).changeLogs.slice(-1)[0];
+ok('v0.4.10 비활성화: left 상태·비활성화 로그', sRe.memberById(reM.id).status === 'left' && sRe.memberById(reM.id).left === '2026-11-20' && leftLog.type === 'deactivate' && /비활성화/.test(leftLog.text), leftLog);
+ok('v0.4.10 비활성화: 탈퇴 다음 달부터 대상 제외', sRe.isRegularTarget(sRe.memberById(reM.id), '2026-11') === true && sRe.isRegularTarget(sRe.memberById(reM.id), '2026-12') === false);
+const react = sRe.reactivateMember(reM.id, '2027-02-10');
+const reAfter = sRe.memberById(reM.id);
+ok('v0.4.10 다시 활성화: active 복구·휴면 기간 2026-12~2027-01 자동 면제', reAfter.status === 'active' && reAfter.left === null && react.dormant && react.dormant.from === '2026-12' && react.dormant.to === '2027-01', react.dormant);
+ok('v0.4.10 다시 활성화: 휴면 기간은 미납 대신 면제, 재활성화 월부터 다시 대상', sRe.isExemptForPeriod(reAfter, '2026-12') === true && sRe.isExemptForPeriod(reAfter, '2027-01') === true && sRe.isExemptForPeriod(reAfter, '2026-11') === false && sRe.isRegularTarget(reAfter, '2027-02') === true && sRe.duesForMember('2026-12', reM.id).status === 'exempt' && sRe.duesForMember('2027-01', reM.id).status === 'exempt' && sRe.duesForMember('2027-02', reM.id).status === 'unpaid', [sRe.duesForMember('2026-12', reM.id).status, sRe.duesForMember('2027-02', reM.id).status]);
+ok('v0.4.10 다시 활성화: 과거 납부 이력 보존', sRe.payments().length === 1 && sRe.duesForMember('2026-10', reM.id).status === 'full');
+const reLog = reAfter.changeLogs.slice(-1)[0];
+ok('v0.4.10 다시 활성화: 로그에 휴면 면제 포함', reLog.type === 'reactivate' && /휴면 기간 2026-12~2027-01 정기회비 면제/.test(reLog.text), reLog);
+ok('v0.4.10 다중 면제: 시트 문자열에 휴면 구간·왕복 해석', sRe.exemptionCell(reAfter) === '면제:2026-12~2027-01' && eq(sRe.parseExemptionCell('면제:2026-12~2027-01'), { exemptRegular: false, exemptFrom: '2026-12', exemptTo: '2027-01' }) && sRe.exemptionBadgeLabels(reAfter).includes('2026-12~2027-01 면제'), sRe.exemptionCell(reAfter));
+sRe.setMemberExemption(reM.id, { type: 'range', from: '2027-05', to: '2027-06' });
+const multiCell = sRe.exemptionCell(sRe.memberById(reM.id));
+ok('v0.4.10 다중 면제: 기존 면제 + 휴면 면제 공존', multiCell === '면제:2027-05~2027-06;면제:2026-12~2027-01' && sRe.isExemptForPeriod(sRe.memberById(reM.id), '2026-12') && sRe.isExemptForPeriod(sRe.memberById(reM.id), '2027-05') && !sRe.isExemptForPeriod(sRe.memberById(reM.id), '2027-03'), multiCell);
+const multiParsed = sRe.parseExemptionCell(multiCell);
+ok('v0.4.10 다중 면제: 세미콜론 문자열 해석', multiParsed.exemptFrom === '2027-05' && multiParsed.exemptTo === '2027-06' && eq(multiParsed.exemptPeriods, [{ from: '2026-12', to: '2027-01' }]), multiParsed);
+const sameM = sRe.addMember({ name: '같은달복귀', joined: '2026-10-01' });
+sRe.leaveMember(sameM.id, '2026-12-05');
+const sameReact = sRe.reactivateMember(sameM.id, '2026-12-20');
+ok('v0.4.10 다시 활성화: 같은 달 복귀는 휴면 구간 없음', sameReact.dormant === null && !(sRe.memberById(sameM.id).exemptPeriods || []).length);
+
+const mergeLocal = [{ id: 'M07', name: '로컬총무', status: 'active', role: '총무, 건반', roleLocalAt: '2026-12-22T00:00:00Z', treasurer: true, joined: '2026-10-01', exemptRegular: false, exemptFrom: null, exemptTo: null, exemptPeriods: [{ from: '2026-12', to: '2027-01' }], changeLogs: [{ at: '2026-12-22T00:00:00Z', type: 'reactivate', text: '다시 활성화' }] }];
+const oldSrvM = [{ id: 'M07', name: '로컬총무', status: 'active', role: '총무', treasurer: true, joined: '2026-10-01', exemptRegular: false, exemptFrom: null, exemptTo: null }];
+const merged10 = mapServerState({ members: oldSrvM, payments: [], expenses: [], settings: {} }, { members: mergeLocal, settings: {} });
+ok('v0.4.10 동기화: 구버전 응답에서도 직책·파트 변경·추가 면제 구간·변경 로그 보존', merged10.members[0].role === '총무, 건반' && eq(merged10.members[0].exemptPeriods, [{ from: '2026-12', to: '2027-01' }]) && merged10.members[0].changeLogs.length === 1, merged10.members[0]);
+const logSrv = { id: 'M07', name: '로컬총무', status: 'active', role: '총무, 건반', treasurer: true, joined: '2026-10-01', exemptRegular: false, exemptFrom: null, exemptTo: null, exemptPeriods: [] };
+const merged10b = mapServerState({ members: [logSrv], payments: [], expenses: [], settings: { memberLogs: { M07: [{ at: '2026-12-23T00:00:00Z', type: 'exemption', text: '정기회비 면제 변경' }] } } }, { members: mergeLocal, settings: {} });
+ok('v0.4.10 동기화: 서버 회원 로그와 기기 로그 합치기', merged10b.members[0].changeLogs.length === 2 && merged10b.members[0].changeLogs[0].text === '다시 활성화' && merged10b.members[0].changeLogs[1].text === '정기회비 면제 변경', merged10b.members[0].changeLogs);
+ok('v0.4.10 동기화: 새 백엔드가 추가 면제 구간을 명시하면 서버 값 우선', Array.isArray(merged10b.members[0].exemptPeriods) && merged10b.members[0].exemptPeriods.length === 0, merged10b.members[0].exemptPeriods);
 
 (async () => {
   await testFetch();

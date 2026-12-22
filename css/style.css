@@ -499,12 +499,12 @@ a.tree-item:active { background: var(--surface-2); }
 
 /* 잔액 카드: 왼쪽 잔액·연도 / 오른쪽 연간 수입·지출 */
 .hero { padding: 16px 16px 14px; }
-.hero-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; position: relative; z-index: 1; }
+.hero-top { display: flex; align-items: flex-end; justify-content: space-between; gap: 10px; position: relative; z-index: 1; }
 .hero-left { min-width: 0; }
 .hero-year { font-size: 10.5px; color: var(--muted); font-weight: 650; }
-.hero-balance { font-size: 27px; margin-top: 2px; }
-.hero-annual { flex: none; text-align: right; display: flex; flex-direction: column; gap: 3px; padding-top: 1px; min-width: 0; }
-.annual-row { display: flex; flex-direction: row; align-items: baseline; justify-content: flex-end; gap: 5px; white-space: nowrap; }
+.hero-balance { font-size: 27px; margin-top: 2px; line-height: 1.05; }
+.hero-annual { flex: none; text-align: right; display: flex; flex-direction: column; gap: 3px; padding-top: 0; min-width: 0; }
+.annual-row { display: flex; flex-direction: row; align-items: baseline; justify-content: flex-end; gap: 5px; white-space: nowrap; line-height: 1.05; }
 .annual-row span { font-size: 9.5px; color: var(--muted); flex: none; }
 .annual-row b { font-size: 11px; font-weight: 750; letter-spacing: -.02em; }
 @media (max-width: 340px) { .annual-row span { font-size: 9px; } .annual-row b { font-size: 10px; } }
@@ -517,7 +517,7 @@ a.tree-item:active { background: var(--surface-2); }
 .month-nav-mini .icon-btn { border: 0; background: transparent; }
 
 /* 월별 수입·지출 표 */
-.mflow-head, .mflow-row { display: grid; grid-template-columns: 32px minmax(0,1fr) minmax(0,1fr) minmax(0,1.2fr); gap: 5px; align-items: center; }
+.mflow-head, .mflow-row { display: grid; grid-template-columns: 56px minmax(0,1fr) minmax(0,1fr) minmax(0,1.2fr); gap: 5px; align-items: center; }
 .mflow-head { color: var(--muted-2); font-size: 10px; padding-bottom: 6px; border-bottom: 1px solid var(--border); }
 .mflow-head span:nth-child(n+2) { text-align: right; }
 button.stat { font: inherit; color: inherit; text-align: left; cursor: pointer; width: 100%; }
@@ -982,3 +982,53 @@ details.acc-outbox > .acc-inner { padding: 10px 12px 12px; border-top: 1px solid
 .outbox-amt { font-size: 11.5px; color: var(--text); }
 .outbox-sub { font-size: 10.5px; color: var(--muted); overflow-wrap: anywhere; }
 .outbox-sub .neg { color: var(--neg); }
+
+/* ==========================================================================
+   v0.4.10 — 5-3차 수정 (직책·파트 배지·아코디언·메모장 아이콘·이번달회비 모달)
+   ========================================================================== */
+:root { --part: #35c6b2; --part-soft: rgba(53, 198, 178, 0.13); --part-line: rgba(53, 198, 178, 0.34); }
+:root[data-theme="light"] { --part: #0b7a6e; --part-soft: rgba(11, 122, 110, 0.1); --part-line: rgba(11, 122, 110, 0.28); }
+.badge-part { color: var(--part); background: var(--part-soft); border-color: var(--part-line); }
+.member-roles { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px; min-width: 0; }
+.row-title .badge { white-space: nowrap; }
+.member-row { align-items: center; }
+.member-main {
+  display: block; flex: 1; min-width: 0; background: none; border: 0; padding: 0;
+  text-align: left; color: inherit; font: inherit; cursor: pointer;
+}
+.member-main .row-title { width: 100%; }
+.member-log-btn { flex: none; color: var(--muted); }
+.member-detail-roles { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin: -2px 0 10px; }
+
+/* 직책·파트 다중 선택 칩 */
+.role-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.role-chip {
+  padding: 7px 10px; border-radius: 999px; border: 1px solid var(--border);
+  background: var(--surface-2); color: var(--text-2); font-size: 12px; font-weight: 700;
+  cursor: pointer; white-space: nowrap; line-height: 1.2; max-width: 100%; overflow-wrap: anywhere;
+}
+.role-chip.role-position.on { background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent-2); }
+.role-chip.role-part.on { background: var(--part-soft); border-color: var(--part-line); color: var(--part); }
+.role-chip:disabled { opacity: 1; cursor: default; }
+.role-custom-row { display: flex; gap: 6px; margin-top: 7px; }
+.role-custom-row input { flex: 1; min-width: 0; padding: 7px 9px; font-size: 12px; border-radius: 9px; }
+.role-custom-row .btn { flex: none; }
+
+/* 회원별 납부 현황 아코디언(기본 접힘) */
+details.dues-members-acc { margin-top: 10px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 12px; }
+details.dues-members-acc > summary { padding: 9px 10px; gap: 6px; }
+details.dues-members-acc .acc-sum-title { font-size: 12px; }
+details.dues-members-acc .acc-sum-title .hint { font-size: 10px; color: var(--muted); font-weight: 600; margin-left: 3px; }
+details.dues-members-acc .acc-sum-state { font-size: 10px; }
+details.dues-members-acc > .acc-inner { padding: 2px 10px 6px; }
+details.dues-members-acc .dues-list { margin-top: 0; border-top: 0; padding-top: 0; }
+
+/* 이번달회비 모달 */
+.dues-info-head .kv { padding-top: 0; }
+.dues-info-amt { font-size: 17px; font-weight: 800; color: var(--accent-2); }
+.members-head { margin-bottom: 0; }
+
+/* 회원 변경 로그 모달 */
+.member-log-row { align-items: flex-start; }
+.member-log-row .hist-date { flex: 1; min-width: 0; text-align: right; overflow-wrap: anywhere; color: var(--text-2); font-size: 11.5px; }
+.member-log-row .hist-label { flex: none; font-size: 10.5px; color: var(--muted); font-weight: 600; white-space: nowrap; }

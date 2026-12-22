@@ -263,6 +263,17 @@ def center_info(page):
     )
 
 
+def sync_settled(page):
+    try:
+        return page.evaluate("!!window.__bp && window.__bp.bgState.inflight === 0 && window.__bp.readOutbox().length === 0 && document.getElementById('sync-status').hidden")
+    except Exception:
+        return False
+
+
+def wait_synced(page, timeout=8.0):
+    return wait_until(lambda: sync_settled(page), timeout, 0.12)
+
+
 def main():
     mock = MockApi(fixture())
     mock_port = free_port()
@@ -301,7 +312,7 @@ def main():
             )
             page.reload()
             page.wait_for_function("window.__bp && !document.getElementById('app').hidden", timeout=10000)
-            wait_until(lambda: "동기화 완료" in page.inner_text("#sync-status"), 6)
+            wait_synced(page)
 
             # ---------- T1. 5탭 · 회원명단이 홈 바로 옆 ----------
             tabs = page.evaluate("[...document.querySelectorAll('#tabbar .tab')].map(t => t.dataset.tab)")
@@ -338,7 +349,7 @@ def main():
             chk.ok("T3 면제 기간만 면제 처리", page.evaluate("(() => { const s = window.__bp.store; const m = s.memberById('M02'); return !s.isExemptForPeriod(m,'2026-11') && s.isExemptForPeriod(m,'2026-12') && s.isExemptForPeriod(m,'2027-02') && !s.isExemptForPeriod(m,'2027-03'); })()"))
             call = wait_until(lambda: mock.calls_of("members.save") and mock.calls_of("members.save")[-1] or None, 4)
             chk.ok("T3 서버로 면제 기간·가입일 전송", call and call[2].get("joined") == "2026-11-01" and call[2].get("exemptFrom") == "2026-12" and call[2].get("exemptTo") == "2027-02", call and call[2])
-            wait_until(lambda: "동기화 완료" in page.inner_text("#sync-status"), 5)
+            wait_synced(page)
             page.wait_for_timeout(150)
             chk.ok("T3 회원명단에 면제 배지 표시", "2026-12~2027-02 면제" in page.inner_text("#view"), page.inner_text("#view")[:200].replace("\n", " "))
 
@@ -369,14 +380,22 @@ def main():
             chk.ok("T5 비활성화 즉시 반영(목록에 비활성 배지)", "비활성" in page.inner_text("#view"))
             leave_call = wait_until(lambda: mock.calls_of("members.leave") and mock.calls_of("members.leave")[-1] or None, 4)
             chk.ok("T5 서버 members.leave 전송", bool(leave_call) and leave_call[2].get("id") == "M03", leave_call and leave_call[2])
-            wait_until(lambda: "동기화 완료" in page.inner_text("#sync-status"), 5)
+            wait_synced(page)
 
-            # ---------- T6. 회비 탭: 정기회비 규칙·변경 로그 ----------
+            # ---------- T6. 회비 탭 정리 + 회원명단 이번달회비 모달(규칙·변경 로그·금액 변경) ----------
             page.click('.tab[data-tab="dues"]')
             page.wait_for_timeout(200)
             dues_text = page.inner_text("#view")
-            chk.ok("T6 정기회비 규칙 카드(2026-10 20,000 / 2027-01 40,000)", "정기회비" in dues_text and "20,000원" in dues_text and "40,000원" in dues_text, dues_text[:200].replace("\n", " "))
-            chk.ok("T6 정기회비 변경 로그 자리 표시", "변경 로그" in dues_text and "변경한 기록이 없습니다" in dues_text)
+            chk.ok("T6 회비 탭에서 정기회비 규칙·변경 로그 섹션 제거", "적용 시작월" not in dues_text and "변경 로그" not in dues_text, dues_text[:200].replace("\n", " "))
+            page.click('.tab[data-tab="members"]')
+            page.wait_for_timeout(200)
+            chk.ok("T6 회원명단 우상단 이번달회비 버튼", page.evaluate("!!document.querySelector('[data-action=\"open-dues-info\"]')") and "이번달회비" in page.inner_text("#view"))
+            page.click('[data-action="open-dues-info"]')
+            page.wait_for_timeout(200)
+            chk.ok("T6 이번달회비 모달 가운데", center_info(page)["modal"])
+            info_txt = page.inner_text("#sheet-body")
+            chk.ok("T6 이번달회비 규칙 카드(2026-10 20,000 / 2027-01 40,000)", "정기회비" in info_txt and "20,000원" in info_txt and "40,000원" in info_txt, info_txt[:200].replace("\n", " "))
+            chk.ok("T6 이번달회비 모달 변경 로그 자리 표시", "변경 로그" in info_txt and "변경한 기록이 없습니다" in info_txt, info_txt[-120:].replace("\n", " "))
             page.click('[data-action="edit-dues"]')
             page.wait_for_timeout(200)
             chk.ok("T6 정기회비 변경 모달 가운데", center_info(page)["modal"])
@@ -385,12 +404,18 @@ def main():
             page.evaluate("document.querySelector('form[data-form=\"dues-change\"]').requestSubmit()")
             wait_until(lambda: page.evaluate("document.getElementById('sheet').hidden"), 2)
             chk.ok("T6 적용 시작월부터 새 금액(2027-03 40,000 유지, 2027-04 30,000)", page.evaluate("(() => { const s = window.__bp.store; return s.duesForPeriod('2026-12')===20000 && s.duesForPeriod('2027-03')===40000 && s.duesForPeriod('2027-04')===30000; })()"))
-            dues_text2 = page.inner_text("#view")
-            chk.ok("T6 변경 로그 표시(전후 금액·적용월)", "40,000원 → 30,000원" in dues_text2 and "2027-04부터 적용" in dues_text2, dues_text2[-300:].replace("\n", " "))
+            page.click('[data-action="open-dues-info"]')
+            page.wait_for_timeout(180)
+            dues_text2 = page.inner_text("#sheet-body")
+            chk.ok("T6 이번달회비 모달에 변경 로그 표시(전후 금액·적용월)", "40,000원 → 30,000원" in dues_text2 and "2027-04부터 적용" in dues_text2, dues_text2[-300:].replace("\n", " "))
+            page.click('#sheet-close')
+            page.wait_for_timeout(100)
             dcall = wait_until(lambda: mock.calls_of("dues.save") and mock.calls_of("dues.save")[-1] or None, 4)
             chk.ok("T6 서버 dues.save에 규칙·로그 전송", dcall and len(dcall[2].get("duesHistory") or []) == 3 and len(dcall[2].get("duesChangeLog") or []) == 1, dcall and dcall[2].get("duesHistory"))
-            wait_until(lambda: "동기화 완료" in page.inner_text("#sync-status"), 5)
+            wait_synced(page)
             # 이미 예정된 변경보다 앞 달은 거부
+            page.click('[data-action="open-dues-info"]')
+            page.wait_for_timeout(150)
             page.click('[data-action="edit-dues"]')
             page.wait_for_timeout(150)
             page.fill("#dues-amount", "21000")
@@ -400,6 +425,8 @@ def main():
             chk.ok("T6 예정된 변경보다 앞 월이면 거부", not page.evaluate("document.getElementById('sheet').hidden") and "2027-04" in page.inner_text("#toast"), page.inner_text("#toast"))
             page.click("#sheet-close")
             page.wait_for_timeout(100)
+            page.click('.tab[data-tab="dues"]')
+            page.wait_for_timeout(150)
 
             # ---------- T7. 특별 행사 ----------
             chk.ok("T7 특별 행사 섹션·추가 버튼", "특별 행사" in page.inner_text("#view") and page.evaluate("!!document.querySelector('[data-action=\"add-event\"]')"))
@@ -418,7 +445,7 @@ def main():
             chk.ok("T7 목록에 행사·참석·완납 표시", "송년회" in page.inner_text("#view") and "참석 2명 · 완납 0명" in page.inner_text("#view"), page.inner_text("#view")[:400].replace("\n", " "))
             ecall = wait_until(lambda: mock.calls_of("events.save") and mock.calls_of("events.save")[-1] or None, 4)
             chk.ok("T7 서버 events.save 전송", ecall and ecall[2].get("name") == "송년회", ecall and ecall[2])
-            wait_until(lambda: "동기화 완료" in page.inner_text("#sync-status"), 5)
+            wait_synced(page)
             # 행사 상세 → 참석자 입금
             page.click(f'[data-action="event-detail"][data-id="{ev["id"]}"]')
             page.wait_for_timeout(200)
@@ -431,7 +458,7 @@ def main():
             wait_until(lambda: page.evaluate("document.getElementById('sheet').hidden"), 2)
             pay = wait_until(lambda: page.evaluate("window.__bp.store.payments().find(p => p.kind === 'special')"), 3)
             chk.ok("T7 특별회비 입금 저장(참석자·금액)", pay and pay["memberId"] == "M02" and pay["eventId"] == ev["id"] and pay["amount"] == 25000, pay)
-            wait_until(lambda: "동기화 완료" in page.inner_text("#sync-status"), 5)
+            wait_synced(page)
             page.wait_for_timeout(150)
             chk.ok("T7 행사 완납 1명 반영", "완납 1명" in page.inner_text("#view"), page.inner_text("#view")[:500].replace("\n", " "))
             # 납부 기록 있는 행사 삭제 거부
@@ -495,7 +522,7 @@ def main():
             saved_exp = wait_until(lambda: page.evaluate("window.__bp.store.expenses().find(e => e.vendor === '컴팩트가게')"), 3)
             chk.ok("T8 옵션 수량 1·품목 할인 저장", saved_exp and saved_exp["total"] == 7500 and saved_exp["menus"][0]["discount"] == 1000
                    and saved_exp["menus"][0]["options"][0]["qty"] == 1 and saved_exp["menus"][0]["options"][0]["unitPrice"] == 500, saved_exp and saved_exp.get("menus"))
-            wait_until(lambda: "동기화 완료" in page.inner_text("#sync-status"), 5)
+            wait_synced(page)
             # 총액만 입력 모드
             page.click('[data-action="add-expense"]')
             page.wait_for_timeout(200)
@@ -509,7 +536,7 @@ def main():
             wait_until(lambda: page.evaluate("document.getElementById('sheet').hidden"), 2)
             saved_total = wait_until(lambda: page.evaluate("window.__bp.store.expenses().find(e => e.vendor === '총액가게')"), 3)
             chk.ok("T8 총액만 입력 저장(12000)", saved_total and saved_total["total"] == 12000 and len(saved_total["menus"]) == 0, saved_total and saved_total.get("total"))
-            wait_until(lambda: "동기화 완료" in page.inner_text("#sync-status"), 5)
+            wait_synced(page)
 
             # ---------- T9. 설정 탭 아코디언·개발자 문구 제거 ----------
             page.click('.tab[data-tab="settings"]')

@@ -1,5 +1,5 @@
 /**
- * 블루포켓 v0.4.9 — 총무 1인 전용 화면.
+ * 블루포켓 v0.4.10 — 총무 1인 전용 화면.
  *
  * - 로그인 없이 바로 총무 대시보드로 들어간다(설정에서 기존 로그인·전체 메뉴 모드로 전환 가능).
  * - 하단 메뉴는 홈·회원명단·회비·지출·설정 5개.
@@ -13,6 +13,7 @@
 import {
   createStore, fmtWon, fmtDate, won, kstPeriod, kstDateStr, monthLabel,
   EXPENSE_CATEGORIES, expenseCategoryLabel, hasItemDiscountModel, menuSubtotal,
+  memberRoleTokens, memberRoleLabel, roleTokenKind, serializeMemberRole, ROLE_POSITIONS, ROLE_PARTS,
 } from './store.js';
 import { bootConfig, isConnected, setConfig, clearConfig, ApiClient, validateAppsScriptUrl, normalizeAppsScriptUrl } from './api.js';
 import { mapServerState } from './sync.js';
@@ -110,6 +111,7 @@ const I = {
   calendar: '<rect x="3.5" y="5" width="17" height="15.5" rx="2.5"/><path d="M3.5 9.5h17M8 3v4M16 3v4"/>',
   users: '<circle cx="9" cy="8.5" r="3"/><path d="M3 19a6 6 0 0 1 12 0"/><circle cx="17" cy="9.5" r="2.3"/><path d="M15.6 19a4.6 4.6 0 0 1 5.4 0"/>',
   event: '<path d="M4 8.5 12 4l8 4.5v10a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-10Z"/><path d="M4 9.5h16"/><path d="M9 13.5v3M15 13.5v3"/>',
+  note: '<path d="M6 3.5h8.5L18 7v13.5a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4.5a1 1 0 0 1 1-1Z"/><path d="M14.5 3.5V7H18"/><path d="M8 11h7M8 14.5h7M8 18h4"/>',
 };
 
 function toast(msg, bad = false) {
@@ -843,7 +845,7 @@ window.onNativeBankAlerts = function (payload) {
 window.onNativeAlerts = function () { drainNativeQueue(); };
 
 function nativeBridge() {
-  return (typeof window !== 'undefined' && (window.BluepocketNative || window.AndroidBridge)) || null;
+  return (typeof window !== 'undefined' && (window.BluePocketNative || window.BluepocketNative || window.AndroidBridge)) || null;
 }
 
 function checkNativeStatus() {
@@ -888,16 +890,17 @@ function syncStatusInfo() {
   if (ui.sync.outboxError) return { kind: 'error', text: `미전송 기록 오류 · ${ui.sync.outboxError}` };
   if (ui.sync.status === 'connecting') return { kind: 'syncing', text: '구글 시트 연결 중…' };
   if (ui.sync.status === 'error') return { kind: 'error', text: `시트 연결 오류 · ${ui.sync.error || '기기 저장 사용 중'}` };
-  if (ui.sync.status === 'connected') return { kind: 'done', text: `동기화 완료${ui.sync.lastSync ? ' · ' + ui.sync.lastSync : ''}` };
+  /* v0.4.10: 동기화 완료는 조용히 숨긴다(마지막 동기화 시각은 설정 > 구글 시트 연결). */
+  if (ui.sync.status === 'connected') return { kind: 'done', text: '' };
   return { kind: 'local', text: '' };
 }
 
 function settingsSyncLabel() {
   if (!CONNECTED) return '연결 전 (샘플/로컬)';
   const info = syncStatusInfo();
-  if (info.kind === 'done') return '구글 시트 연결됨';
+  if (info.kind === 'done') return `구글 시트 연결됨${ui.sync.lastSync ? ' · 마지막 동기화 ' + ui.sync.lastSync : ''}`;
   if (info.text) return info.text;
-  return ui.sync.status === 'connected' ? '구글 시트 연결됨' : '연결 중…';
+  return ui.sync.status === 'connected' ? `구글 시트 연결됨${ui.sync.lastSync ? ' · 마지막 동기화 ' + ui.sync.lastSync : ''}` : '연결 중…';
 }
 
 /** 상단 동기화 상태 표시(동기화 중 / 대기 N건 / 완료)만 갱신한다. 화면 본문은 건드리지 않는다. */
@@ -998,11 +1001,40 @@ function fmtStamp(iso) {
 }
 
 function memberExemptionBadge(m) {
-  const e = store.exemptionOf(m);
-  if (e.type === 'always') return '<span class="badge badge-muted">면제</span>';
-  if (e.type === 'from') return `<span class="badge badge-muted">${esc(e.from)}~ 면제</span>`;
-  if (e.type === 'range') return `<span class="badge badge-muted">${esc(e.from)}~${esc(e.to)} 면제</span>`;
-  return '';
+  return store.exemptionBadgeLabels(m).map((l) => `<span class="badge badge-muted">${esc(l)}</span>`).join('');
+}
+
+/** 직책(파란색 badge-accent) → 파트(틸 badge-part) 순서 배지 */
+function memberRoleBadges(m) {
+  const tokens = memberRoleTokens(m);
+  if (!tokens.length) return '';
+  return `<span class="member-roles">${tokens.map((t) => `<span class="badge ${roleTokenKind(t) === 'position' ? 'badge-accent' : 'badge-part'}">${esc(t)}</span>`).join('')}</span>`;
+}
+
+/** 멤버 추가/수정 모달의 직책·파트 다중 선택 칩 */
+function roleEditorHtml(m) {
+  const treasurer = !!(m && m.treasurer);
+  const tokens = memberRoleTokens(m || { role: '', treasurer: false }).filter((t) => t !== '총무');
+  const options = [...ROLE_POSITIONS.filter((t) => t !== '총무'), ...ROLE_PARTS];
+  const customs = tokens.filter((t) => !options.includes(t));
+  const chips = [];
+  if (treasurer) chips.push('<button type="button" class="role-chip role-position on" data-token="총무" disabled aria-pressed="true" title="총무 권한은 인수인계로만 바뀝니다">총무</button>');
+  options.forEach((t) => {
+    const on = tokens.includes(t);
+    chips.push(`<button type="button" class="role-chip ${roleTokenKind(t) === 'position' ? 'role-position' : 'role-part'} ${on ? 'on' : ''}" data-action="role-chip" data-token="${esc(t)}" aria-pressed="${on}">${esc(t)}</button>`);
+  });
+  customs.forEach((t) => chips.push(`<button type="button" class="role-chip role-part on" data-action="role-chip" data-token="${esc(t)}" data-custom="1" aria-pressed="true">${esc(t)}</button>`));
+  return `<div class="field role-field" data-role-editor>
+    <label>직책·파트 <span class="hint">여러 개 선택 가능 · 직책 → 파트 순서로 표시</span></label>
+    <div class="role-chips" role="group" aria-label="직책·파트 선택">${chips.join('')}</div>
+    <div class="role-custom-row">
+      <input type="text" id="member-role-custom" data-role-custom-input placeholder="직접 입력" autocomplete="off">
+      <button type="button" class="btn btn-ghost btn-sm" data-action="role-add-custom">추가</button>
+    </div>
+  </div>`;
+}
+function readRoleTokensFromForm(form) {
+  return Array.from(form.querySelectorAll('.role-chip[data-action="role-chip"].on')).map((b) => b.dataset.token).filter(Boolean);
 }
 
 function rosterMembers() {
@@ -1019,26 +1051,29 @@ function renderMembers() {
   return `
     ${renderBanners()}
     <section class="section">
+      <div class="section-head members-head"><h2>회원명단</h2><button type="button" class="btn btn-soft btn-sm" data-action="open-dues-info">이번달회비</button></div>
       <div class="stat-grid">
         <div class="stat"><div class="stat-label">활동 회원</div><div class="stat-value num">${active.length}명</div></div>
         <div class="stat"><div class="stat-label">이번 달 면제</div><div class="stat-value num">${exemptNow.length}명</div></div>
         <div class="stat"><div class="stat-label">이번 달 회비</div><div class="stat-value num">${money(store.duesForPeriod(NOW_PERIOD))}</div></div>
       </div>
     </section>
-    ${legacy ? `<div class="callout warn status-banner">${ic(I.info)}<div>새 백엔드(v0.4.9) 배포 전까지 면제 기간·회비 변경은 이 기기에 보관되고, 배포 후 시트로 전송됩니다.</div></div>` : ''}
+    ${legacy ? `<div class="callout warn status-banner">${ic(I.info)}<div>새 백엔드(v0.4.10) 배포 전까지 면제 기간·회비 변경은 이 기기에 보관되고, 배포 후 시트로 전송됩니다.</div></div>` : ''}
     <section class="section">
-      <div class="section-head"><h2>회원명단</h2><span class="hint">눌러서 가입일·면제·납부 기록</span></div>
+      <div class="section-head"><h2>회원 목록</h2><span class="hint">눌러서 가입일·면제·납부 기록</span></div>
       <div class="card">
         ${list.length ? list.map((m) => {
           const sum = store.memberPaymentSummary(m.id);
           const left = m.status === 'left';
-          return `<button type="button" class="row row-btn member-row" data-action="member-detail" data-id="${esc(m.id)}">
-            <span class="row-main">
-              <span class="row-title">${esc(m.name)}${m.treasurer ? '<span class="badge badge-accent">총무</span>' : ''}${left ? '<span class="badge badge-muted">비활성</span>' : ''}${m.status === 'pending' ? '<span class="badge badge-warn">승인 대기</span>' : ''}${memberExemptionBadge(m)}</span>
+          const hasLogs = (m.changeLogs || []).length > 0;
+          return `<div class="row member-row" data-id="${esc(m.id)}">
+            <button type="button" class="member-main row-main" data-action="member-detail" data-id="${esc(m.id)}">
+              <span class="row-title"><span class="member-name">${esc(m.name)}</span>${memberRoleBadges(m)}${left ? '<span class="badge badge-muted">비활성</span>' : ''}${m.status === 'pending' ? '<span class="badge badge-warn">승인 대기</span>' : ''}${memberExemptionBadge(m)}</span>
               <span class="row-sub"><span>가입 ${fmtDate(m.joined)}</span><span>납부 ${money(sum.total)}</span></span>
-            </span>
+            </button>
+            ${hasLogs ? `<button type="button" class="icon-btn icon-btn-sm member-log-btn" data-action="member-logs" data-id="${esc(m.id)}" aria-label="변경 로그" title="변경 로그">${ic(I.note)}</button>` : ''}
             ${ic(I.chevR, 'row-chev')}
-          </button>`;
+          </div>`;
         }).join('') : '<div class="empty">등록된 회원이 없습니다.</div>'}
       </div>
     </section>`;
@@ -1046,6 +1081,8 @@ function renderMembers() {
 
 function exemptionFieldsHtml(m) {
   const e = store.exemptionOf(m);
+  const extras = Array.isArray(m && m.exemptPeriods) ? m.exemptPeriods : [];
+  const extrasText = extras.map((r) => (r.to ? `${r.from}~${r.to}` : `${r.from}~`)).join(', ');
   return `
     <div class="field">
       <label for="mem-exempt-type">정기회비 면제</label>
@@ -1056,6 +1093,7 @@ function exemptionFieldsHtml(m) {
         <option value="range" ${e.type === 'range' ? 'selected' : ''}>기간 면제(시작월~종료월)</option>
       </select>
       <span class="hint">면제한 달은 정기회비 대상에서 빠집니다. 예전에 낸 기록은 그대로 남습니다.</span>
+      ${extras.length ? `<span class="hint" id="mem-exempt-extras">추가 면제 구간: ${esc(extrasText)} 면제</span>` : ''}
     </div>
     <div class="field-row" id="mem-exempt-months" ${e.type === 'from' || e.type === 'range' ? '' : 'hidden'}>
       <div class="field"><label for="mem-exempt-from">면제 시작월</label><input type="month" id="mem-exempt-from" name="exemptFrom" value="${esc(e.from || '')}"></div>
@@ -1080,10 +1118,12 @@ function openMemberDetailSheet(memberId) {
         <div class="ms-row"><span>비정기</span><b class="num">${money(sum.irregular)}</b></div>
         <div class="ms-row ms-total"><span>납부 총액</span><b class="num">${money(sum.total)}</b></div>
       </div>
+      <div class="member-detail-roles">${memberRoleBadges(m) || '<span class="hint">직책·파트 없음</span>'}${m.status === 'left' ? '<span class="badge badge-muted">비활성</span>' : ''}</div>
       <div class="field-row">
         <div class="field"><label for="mem-name">이름</label><input type="text" id="mem-name" name="name" value="${esc(m.name)}" required></div>
         <div class="field"><label for="mem-joined">가입일</label><input type="date" id="mem-joined" name="joined" value="${esc(String(m.joined || '').slice(0, 10))}" required></div>
       </div>
+      ${roleEditorHtml(m)}
       ${exemptionFieldsHtml(m)}
       ${legacy && (m.exemptFrom || m.treasurer) ? '<p class="hint" style="margin:-4px 0 8px">새 백엔드 배포 전까지 이 회원의 면제 설정 저장은 이 기기에 보관됩니다.</p>' : ''}
       <div class="btn-row">
@@ -1105,19 +1145,36 @@ function openMemberAddSheet() {
       <div class="field"><label for="new-member-name">이름</label><input type="text" id="new-member-name" name="name" required></div>
       <div class="field"><label for="new-member-joined">가입일</label><input type="date" id="new-member-joined" name="joined" value="${NOW_PERIOD}-01" required>
         <span class="hint">가입일이 속한 달부터 정기회비 대상이 됩니다.</span></div>
+      ${roleEditorHtml(null)}
       <div class="field"><label for="new-member-memo">메모</label><input type="text" id="new-member-memo" name="note"></div>
       <div class="btn-row"><button type="submit" class="btn btn-primary">회원 추가</button><button type="button" class="btn btn-ghost" data-action="close-sheet">취소</button></div>
     </form>`;
   openSheet('회원 추가', html, { kind: 'member-add' });
 }
 
+/** 회원 변경 로그 모달(로그가 있는 멤버만 메모장 아이콘으로 연다) */
+function openMemberLogsSheet(memberId) {
+  const m = store.memberById(memberId);
+  if (!m) return;
+  const logs = store.normalizeChangeLogs(m.changeLogs).slice().sort((a, b) => String(b.at).localeCompare(String(a.at)));
+  const rows = logs.length ? logs.map((g) => `<div class="hist-row member-log-row">
+      <span class="hist-label">${esc(fmtStamp(g.at) || '—')}</span>
+      <span class="hist-date">${esc(g.text)}</span>
+    </div>`).join('') : '<div class="empty">기록된 변경이 없습니다.</div>';
+  openSheet(`${m.name} 변경 로그`, `<div class="hist-list">${rows}</div>
+    <button type="button" class="btn btn-ghost btn-block" data-action="close-sheet" style="margin-top:14px">닫기</button>`, { kind: 'member-logs', id: m.id });
+}
+
 /** 서버 members.save(members.v2.save)에 보낼 멤버 모양 */
 function memberServerPayload(m) {
-  return {
+  const payload = {
     id: m.id, name: m.name, joined: m.joined, role: m.role || '멤버', note: m.note || '',
     exemptRegular: !!m.exemptRegular, exemptFrom: m.exemptFrom || null, exemptTo: m.exemptTo || null,
+    exemptPeriods: Array.isArray(m.exemptPeriods) ? m.exemptPeriods : [],
     exemptCell: store.exemptionCell(m),
   };
+  if (Array.isArray(m.changeLogs) && m.changeLogs.length) payload.changeLogs = m.changeLogs.slice(-200);
+  return payload;
 }
 
 function openDuesChangeSheet() {
@@ -1142,9 +1199,11 @@ function openDuesChangeSheet() {
   openSheet('정기회비 변경', html, { kind: 'dues-change' });
 }
 
-function renderDuesRulesSection() {
+/** v0.4.10: 정기회비 규칙·금액 변경·변경 로그는 회원명단 우상단 '이번달회비' 모달에서 본다. */
+function openDuesInfoSheet() {
   const rules = store.duesRules();
   const logs = store.duesChangeLog();
+  const cur = store.duesForPeriod(NOW_PERIOD);
   const ruleRows = rules.map((r) => `<div class="row dues-rule">
       <span class="row-main"><span class="row-title">${esc(r.from.slice(0, 4))}년 ${Number(r.from.slice(5))}월부터</span></span>
       <span class="row-amount num">${money(r.amount)}</span>
@@ -1155,8 +1214,9 @@ function renderDuesRulesSection() {
         <span class="row-sub"><span>${fmtWon(g.prevAmount)}원 → ${fmtWon(g.newAmount)}원</span><span>${esc(g.from)}부터 적용</span></span>
       </span>
     </div>`).join('') : '<div class="empty">정기회비를 변경한 기록이 없습니다.</div>';
-  return `<section class="section">
-    <div class="section-head"><h2>정기회비</h2><button type="button" class="btn btn-soft btn-sm" data-action="edit-dues">금액 변경</button></div>
+  const html = `<div class="dues-info-head">
+      <div class="kv"><dt>${Y}년 ${Number(NOW_PERIOD.slice(5))}월 정기회비</dt><dd class="num dues-info-amt">${money(cur)}</dd></div>
+    </div>
     <div class="card">
       <div class="dues-rule-head"><span>적용 시작월</span><span>월 정기회비</span></div>
       ${ruleRows}
@@ -1164,7 +1224,11 @@ function renderDuesRulesSection() {
       <div class="dues-subhead">변경 로그</div>
       ${logRows}
     </div>
-  </section>`;
+    <div class="btn-row" style="margin-top:12px">
+      <button type="button" class="btn btn-primary btn-sm" data-action="edit-dues">금액 변경</button>
+      <button type="button" class="btn btn-ghost btn-sm" data-action="close-sheet">닫기</button>
+    </div>`;
+  openSheet('이번달회비', html, { kind: 'dues-info' });
 }
 
 function renderEventsSection() {
@@ -1377,7 +1441,7 @@ function renderHome() {
       <div class="section-head"><h2>월별 수입·지출</h2><span class="hint">누적 잔액</span></div>
       <div class="card card-flat">
         <div class="mflow-head"><span>월</span><span>수입</span><span>지출</span><span>누적 잔액</span></div>
-        <div class="mflow-row mflow-carry"><span class="mflow-m">이월</span><span class="mflow-in">—</span><span class="mflow-out">—</span><span class="mflow-bal num">${fmtWon(c.carryover)}</span></div>
+        <div class="mflow-row mflow-carry"><span class="mflow-m">전년도이월</span><span class="mflow-in">—</span><span class="mflow-out">—</span><span class="mflow-bal num">${fmtWon(c.carryover)}</span></div>
         ${c.months.filter((m) => m.income || m.expense).map((m) => `
         <div class="mflow-row">
           <span class="mflow-m">${m.month}월</span>
@@ -1446,17 +1510,23 @@ function renderDues() {
           </div>
         </div>
         <div class="progress"><i style="width:${sum.target ? Math.min(100, Math.round((sum.paid / sum.target) * 100)) : 0}%"></i></div>
-        <div class="dues-list">
-          ${sum.rows.map((r) => `<button type="button" class="dues-member dues-member-btn" data-action="member-history" data-id="${esc(r.member.id)}">
-            <span class="dm-name">${esc(r.member.name)} <small>${esc(r.member.role || '')}</small></span>
-            ${statusBadge(r.status)}
-            <span class="dm-amt num">${r.status !== 'exempt' && r.allocated ? fmtWon(r.allocated) : ''}</span>
-          </button>`).join('') || '<div class="empty">이 달 대상 멤버가 없습니다.</div>'}
-        </div>
+        <details class="acc dues-members-acc" data-dues-members-acc>
+          <summary>
+            <span class="acc-sum-main"><span class="acc-sum-title">회원별 납부 현황 <span class="hint">${sum.rows.length}명</span></span><span class="acc-sum-state">눌러서 회원별 납부 보기</span></span>
+            ${ic(I.chevD, 'acc-chev')}
+          </summary>
+          <div class="acc-inner">
+            <div class="dues-list">
+              ${sum.rows.map((r) => `<button type="button" class="dues-member dues-member-btn" data-action="member-history" data-id="${esc(r.member.id)}">
+                <span class="dm-name">${esc(r.member.name)} <small>${esc(memberRoleLabel(r.member))}</small></span>
+                ${statusBadge(r.status)}
+                <span class="dm-amt num">${r.status !== 'exempt' && r.allocated ? fmtWon(r.allocated) : ''}</span>
+              </button>`).join('') || '<div class="empty">이 달 대상 멤버가 없습니다.</div>'}
+            </div>
+          </div>
+        </details>
       </div>
     </section>
-
-    ${renderDuesRulesSection()}
 
     ${renderUnmatchedCard()}
 
@@ -1483,6 +1553,7 @@ function renderDues() {
             <span class="row-amount pos num">+${fmtWon(p.amount)}</span>
             <span class="member-actions">
               <button type="button" class="icon-btn icon-btn-sm" data-action="edit-payment" data-id="${esc(p.id)}" aria-label="수정">${ic(I.edit)}</button>
+              <button type="button" class="icon-btn icon-btn-sm" data-action="delete-payment" data-id="${esc(p.id)}" aria-label="삭제">${ic(I.trash)}</button>
             </span>
           </div>`;
         }).join('') : '<div class="empty">이 달 입금 기록이 없습니다.</div>'}
@@ -1545,10 +1616,9 @@ function expenseCard(e) {
 
   const receipt = e.receipt
     ? `<button type="button" class="receipt-line" data-action="view-receipt" data-id="${esc(e.id)}">
-         <img class="receipt-thumb" data-receipt-id="${esc(e.id)}" alt="영수증" src="data:image/svg+xml;charset=utf8,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22/%3E">
          <span>${e.receipt.pending ? '드라이브 업로드 중…' : (e.receipt.uploaded === false ? '기기에만 저장됨' : '영수증 보기')}</span>
        </button>`
-    : `<span class="hint">영수증 없음</span>`;
+    : '';
 
   return `<div class="card exp-card" id="exp-${esc(e.id)}">
     <div class="exp-head">
@@ -1641,7 +1711,7 @@ function renderSettings() {
           ${ic(I.chevD, 'acc-chev')}
         </summary>
         <div class="acc-inner">
-          ${legacy ? `<div class="callout warn" style="margin-bottom:10px">${ic(I.info)}<div>서버 백엔드가 구버전입니다. 새 백엔드(v0.4.9)를 재배포하면 면제 기간·회비 변경이 시트에 저장됩니다.</div></div>` : ''}
+          ${legacy ? `<div class="callout warn" style="margin-bottom:10px">${ic(I.info)}<div>서버 백엔드가 구버전입니다. 새 백엔드(v0.4.10)를 재배포하면 면제 기간·회비 변경·직책·파트가 시트에 저장됩니다.</div></div>` : ''}
           <form data-form="settings-connection">
             <div class="field">
               <label for="conn-url">Apps Script 웹 앱 주소 (/exec)</label>
@@ -1786,7 +1856,7 @@ function renderSettings() {
         : `<button type="button" class="link-btn" data-action="enable-legacy-mode">전체 메뉴 모드 켜기</button>`}
     </div>
 
-    <p class="version-foot">블루포켓 v0.4.9 · 총무 1인 전용</p>
+    <p class="version-foot">블루포켓 v0.4.10 · 총무 1인 전용</p>
   `;
 }
 
@@ -1867,6 +1937,31 @@ function closeSheet() {
   if (sheetCtx.prevScroll != null) window.scrollTo(0, sheetCtx.prevScroll);
   sheetCtx = {};
 }
+
+/** v0.4.10: 안드로이드 뒤로가기·웹 popstate 공용 처리. 모달이 있으면 최상단 모달을 닫고 true,
+ *  없으면 '종료하시겠습니까?' 확인 모달(예/아니오)을 띄운다. */
+function showExitConfirmSheet() {
+  openSheet('종료', `<p class="confirm-text">종료하시겠습니까?</p>
+    <div class="btn-row" style="margin-top:14px">
+      <button type="button" class="btn btn-primary" data-action="exit-confirm-yes">예</button>
+      <button type="button" class="btn btn-ghost" data-action="exit-confirm-no">아니오</button>
+    </div>`, { kind: 'exit-confirm' });
+}
+window.__bpHandleBack = function () {
+  try {
+    if (sheet && !sheet.hidden) {
+      closeSheet();
+      return true;
+    }
+    showExitConfirmSheet();
+    return true;
+  } catch (e) { return false; }
+};
+window.addEventListener('popstate', () => {
+  let handled = false;
+  try { handled = typeof window.__bpHandleBack === 'function' ? !!window.__bpHandleBack() : false; } catch (e) { handled = false; }
+  if (handled) { try { history.pushState({ bp: 'back-guard' }, ''); } catch (e) {} }
+});
 
 window.addEventListener('resize', updateViewportVars);
 if (window.visualViewport) {
@@ -2535,7 +2630,7 @@ document.addEventListener('click', async (e) => {
     const list = store.members().filter((m) => m.status === 'active');
     openSheet(`활동 멤버 ${list.length}명`, `<div class="card">${list.length ? list.map((m) => `
       <div class="row"><span class="row-main"><span class="row-title">${esc(m.name)}</span></span>
-      <span class="hint">${esc(m.role || '')}</span></div>`).join('') : '<div class="empty">활동 멤버가 없습니다.</div>'}</div>`);
+      <span class="hint">${esc(memberRoleLabel(m))}</span></div>`).join('') : '<div class="empty">활동 멤버가 없습니다.</div>'}</div>`);
     return;
   }
   if (act === 'goto-expense-pending') {
@@ -2593,7 +2688,46 @@ document.addEventListener('click', async (e) => {
   }
   if (act === 'add-member') { openMemberAddSheet(); return; }
   if (act === 'member-detail') { openMemberDetailSheet(id); return; }
+  if (act === 'member-logs') { openMemberLogsSheet(id); return; }
+  if (act === 'open-dues-info') { openDuesInfoSheet(); return; }
   if (act === 'edit-dues') { openDuesChangeSheet(); return; }
+  if (act === 'role-chip') {
+    if (el.disabled) return;
+    const on = !el.classList.contains('on');
+    el.classList.toggle('on', on);
+    el.setAttribute('aria-pressed', String(on));
+    return;
+  }
+  if (act === 'role-add-custom') {
+    const form = sheetBody.querySelector('form[data-form="member-add"], form[data-form="member-edit"]');
+    if (!form) return;
+    const input = form.querySelector('[data-role-custom-input]');
+    const token = String((input && input.value) || '').trim().replace(/[,;/·|]+/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!token) { if (input) input.focus(); return; }
+    const chips = Array.from(form.querySelectorAll('.role-chip[data-action="role-chip"]'));
+    let hit = chips.find((b) => b.dataset.token === token);
+    if (!hit) {
+      hit = document.createElement('button');
+      hit.type = 'button'; hit.className = 'role-chip role-part on';
+      hit.dataset.action = 'role-chip'; hit.dataset.token = token; hit.dataset.custom = '1';
+      hit.setAttribute('aria-pressed', 'true'); hit.textContent = token;
+      const group = form.querySelector('.role-chips');
+      if (group) group.appendChild(hit);
+    } else {
+      hit.classList.add('on'); hit.setAttribute('aria-pressed', 'true');
+    }
+    if (input) { input.value = ''; input.focus(); }
+    return;
+  }
+  if (act === 'exit-confirm-yes') {
+    closeSheet();
+    try {
+      const native = window.BluePocketNative || window.BluepocketNative || window.AndroidBridge;
+      if (native && typeof native.exitApp === 'function') native.exitApp();
+    } catch (err) { /* 네이티브 종료 브리지가 없으면 그대로 둔다 */ }
+    return;
+  }
+  if (act === 'exit-confirm-no') { closeSheet(); return; }
   if (act === 'add-event') { openEventDetailSheet(null); return; }
   if (act === 'event-detail') { openEventDetailSheet(id); return; }
   if (act === 'add-event-payment') {
@@ -2633,10 +2767,15 @@ document.addEventListener('click', async (e) => {
     const m = store.memberById(id);
     if (!m) return;
     if (!guardOutboxSpace()) return;
-    store.approveMember(id);
+    let res;
+    try { res = store.reactivateMember(id); }
+    catch (err) { toast(err.message || '다시 활성화하지 못했습니다', true); return; }
     serverWriteInBackground('members.approve', { id });
+    serverWriteInBackground(serverIsLegacy() ? 'members.v2.save' : 'members.save', memberServerPayload(res.member));
     closeSheet();
-    toast(`${m.name} 님을 다시 활성화했습니다`);
+    toast(res.dormant
+      ? `${m.name} 님을 다시 활성화했습니다 · 휴면 기간 ${res.dormant.from}~${res.dormant.to} 면제 처리`
+      : `${m.name} 님을 다시 활성화했습니다`);
     render();
     return;
   }
@@ -2840,6 +2979,14 @@ document.addEventListener('input', (e) => {
   if (e.target && e.target.id === 'bank-alert-text') updateBankPreview();
   if (e.target && e.target.closest && e.target.closest('form[data-form="expense"]')) refreshExpenseTotals();
   if (e.target && e.target.closest && e.target.closest('form[data-form="payment"]')) refreshPaymentSummary();
+});
+document.addEventListener('keydown', (e) => {
+  if (!e.target || !e.target.matches || !e.target.matches('[data-role-custom-input]')) return;
+  if (e.key !== 'Enter') return;
+  e.preventDefault();
+  const form = e.target.closest('form');
+  const btn = form && form.querySelector('[data-action="role-add-custom"]');
+  if (btn) btn.click();
 });
 
 document.addEventListener('change', async (e) => {
@@ -3052,14 +3199,15 @@ document.addEventListener('submit', async (e) => {
       const name = String(fd.get('name') || '').trim();
       const joined = String(fd.get('joined') || '').trim();
       const note = String(fd.get('note') || '').trim();
-      const added = store.addMember({ name, joined, role: '멤버', note });
+      const role = serializeMemberRole(readRoleTokensFromForm(form), false);
+      const added = store.addMember({ name, joined, role, note });
       closeSheet();
       toast('회원을 추가했습니다');
       render();
       /* 서버가 새 ID를 발급하므로 반영 뒤 조용히 다시 읽어 맞춘다. */
       serverWriteInBackground('members.save', {
         name: added.name, joined: added.joined, role: added.role || '멤버', note: added.note || '',
-        exemptRegular: false, exemptFrom: null, exemptTo: null,
+        exemptRegular: false, exemptFrom: null, exemptTo: null, exemptPeriods: [], exemptCell: store.exemptionCell(added),
       }, { after: () => { setTimeout(() => { if (CONNECTED) refreshFromServer({ quiet: true }); }, 60); } });
       return;
     }
@@ -3070,19 +3218,20 @@ document.addEventListener('submit', async (e) => {
       if (!cur) throw new Error('멤버를 찾을 수 없습니다');
       const name = String(fd.get('name') || '').trim();
       const joined = String(fd.get('joined') || '').trim();
+      const role = serializeMemberRole(readRoleTokensFromForm(form), !!cur.treasurer);
       const etype = String(fd.get('exemptType') || 'none');
       const efrom = String(fd.get('exemptFrom') || '').slice(0, 7);
       const eto = String(fd.get('exemptTo') || '').slice(0, 7);
       if ((etype === 'from' || etype === 'range') && !/^\d{4}-\d{2}$/.test(efrom)) throw new Error('면제 시작월을 선택하세요');
       if (etype === 'range' && !/^\d{4}-\d{2}$/.test(eto)) throw new Error('면제 종료월을 선택하세요');
       if (etype === 'range' && eto < efrom) throw new Error('면제 종료월은 시작월보다 앞설 수 없습니다');
-      store.updateMember(id, { name, joined });
+      store.updateMember(id, { name, joined, role });
       store.setMemberExemption(id, { type: etype, from: efrom, to: eto });
       const updated = store.memberById(id);
       const payload = memberServerPayload(updated);
-      /* 구버전 백엔드는 면제 기간 문자열을 저장하지 못하므로, 면제 정보가 걸린 저장은 새 액션으로 보내
+      /* 구버전 백엔드는 면제 기간·역할을 저장하지 못하므로, 그런 저장은 새 액션으로 보내
          새 백엔드 배포 뒤(outbox 재전송)에 시트에 반영되게 한다. */
-      const needsV2 = serverIsLegacy() && (!!cur.exemptFrom || !!updated.exemptFrom || !!cur.treasurer);
+      const needsV2 = serverIsLegacy() && (!!cur.exemptFrom || !!updated.exemptFrom || !!cur.treasurer || !!updated.roleLocalAt || !!cur.roleLocalAt);
       closeSheet();
       toast('회원 정보를 저장했습니다');
       render();
@@ -3202,6 +3351,7 @@ async function boot() {
   app.hidden = false;
   checkNativeStatus();
   render();
+  try { if (!history.state || history.state.bp !== 'back-guard') history.pushState({ bp: 'back-guard' }, ''); } catch (e) {}
 
   if (CONNECTED) {
     await refreshFromServer({ quiet: true });
@@ -3249,6 +3399,8 @@ window.__bp = {
   render,
   openMemberDetailSheet,
   openMemberAddSheet,
+  openMemberLogsSheet,
+  openDuesInfoSheet,
   openDuesChangeSheet,
   openEventDetailSheet,
   openPaymentSheet,

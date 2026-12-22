@@ -483,7 +483,7 @@ function renderHome() {
       <div class="section-head"><h2>월별 수입·지출</h2><span class="hint">누적 잔액</span></div>
       <div class="card card-flat">
         <div class="mflow-head"><span>월</span><span>수입</span><span>지출</span><span>누적 잔액</span></div>
-        <div class="mflow-row mflow-carry"><span class="mflow-m">이월</span><span class="mflow-in">—</span><span class="mflow-out">—</span><span class="mflow-bal num">${fmtWon(c.carryover)}</span></div>
+        <div class="mflow-row mflow-carry"><span class="mflow-m">전년도이월</span><span class="mflow-in">—</span><span class="mflow-out">—</span><span class="mflow-bal num">${fmtWon(c.carryover)}</span></div>
         ${monthRows || '<div class="empty">기록이 없습니다.</div>'}
       </div>
     </section>
@@ -836,10 +836,9 @@ function expenseCard(e, treas) {
 
   const receipt = e.receipt
     ? `<button type="button" class="receipt-line" data-action="open-receipt-view" data-id="${esc(e.id)}">
-         <img class="receipt-thumb" data-receipt-id="${esc(e.id)}" ${e.receipt.sample ? 'data-sample="1"' : ''} alt="영수증" src="${e.receipt.sample ? 'assets/sample-receipt.svg' : 'data:image/svg+xml;charset=utf8,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22/%3E'}">
-         <span>영수증 ${e.receipt.width || '—'}×${e.receipt.height || '—'}px${e.receipt.bytes ? ` · ${Math.round(e.receipt.bytes / 1024)}KB` : ''}</span>
+         <span>영수증 보기</span>
        </button>`
-    : treas ? `<button type="button" class="btn btn-ghost btn-sm" data-action="open-receipt-edit" data-id="${esc(e.id)}">${ic(I.camera)}영수증 첨부</button>` : '<span class="hint">영수증 없음</span>';
+    : treas ? `<button type="button" class="btn btn-ghost btn-sm" data-action="open-receipt-edit" data-id="${esc(e.id)}">${ic(I.camera)}영수증 첨부</button>` : '';
 
   return `<div class="card exp-card ${focus ? 'is-focus' : ''}" id="exp-${esc(e.id)}">
     <div class="exp-head">
