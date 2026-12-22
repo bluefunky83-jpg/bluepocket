@@ -399,23 +399,64 @@ const newMembers = [{ id: 'M07', name: '테스트총무', status: 'active', join
 const mergedNewMembers = mapServerState({ members: newMembers, payments: [], expenses: [], settings: {} }, { members: localEx, settings: {} });
 ok('동기화: 새 백엔드가 면제 해제를 내려주면 서버 값이 기준', mergedNewMembers.members[0].exemptFrom === null, mergedNewMembers.members[0]);
 
-/* 원본 2시트 XLSX 양식 */
+/* v0.4.9 면제 기간 중 정기 입금 분할·다중 입금 */
+const sPlan = newStore();
+const exMem = sPlan.addMember({ name: '면제테스트', joined: '2026-10-01' });
+sPlan.setMemberExemption(exMem.id, { type: 'range', from: '2027-01', to: '2027-03' });
+sPlan.addPayment({ memberId: exMem.id, kind: 'regular', paidAt: '2026-10-05', amount: 40000, allocations: [{ period: '2026-10', amount: 20000 }, { period: '2026-11', amount: 20000 }] });
+const planA = sPlan.planPayment({ memberId: exMem.id, kind: 'regular', paidAt: '2027-02-10', amount: 60000, memo: '2월 입금' });
+ok('면제분할: 예시(1~3월 면제·12월 2만 미납·2월 6만) → 정기 2만(12월)+비정기 4만(2월)', planA.records.length === 2 && planA.records[0].kind === 'regular' && planA.records[0].amount === 20000 && planA.records[0].allocations.length === 1 && planA.records[0].allocations[0].period === '2026-12' && planA.records[1].kind === 'other' && planA.records[1].amount === 40000 && planA.records[1].paidAt === '2027-02-10' && planA.records[1].allocations.length === 0, planA.records);
+ok('면제분할: 면제 종료 후 미래 월(2027-04~) 선납 배분 없음', planA.records.every((r) => (r.allocations || []).every((a) => a.period < '2027-02')), planA.split);
+ok('면제분할: 두 레코드 모두 실제 입금일·메모 보존', planA.records.every((r) => r.paidAt === '2027-02-10' && r.memo === '2월 입금') && planA.records.reduce((s, r) => s + r.amount, 0) === 60000);
+ok('면제분할: 면제 상태·과거 기록 보존', sPlan.memberById(exMem.id).exemptFrom === '2027-01' && sPlan.memberById(exMem.id).exemptTo === '2027-03' && sPlan.payments().length === 1);
+const paidPlan = sPlan.planPayment({ memberId: exMem.id, kind: 'regular', paidAt: '2027-02-10', amount: 10000 });
+ok('면제분할: 미납(2만) >= 입금액(1만) → 정기만(1만, 12월 부분)', paidPlan.records.length === 1 && paidPlan.records[0].kind === 'regular' && paidPlan.records[0].amount === 10000 && paidPlan.records[0].allocations[0].period === '2026-12' && paidPlan.split.otherAmount === 0, paidPlan.records);
+const sNoArrears = newStore();
+const exMem2 = sNoArrears.addMember({ name: '면제둘', joined: '2027-01-01' });
+sNoArrears.setMemberExemption(exMem2.id, { type: 'range', from: '2027-01', to: '2027-03' });
+const noArr = sNoArrears.planPayment({ memberId: exMem2.id, kind: 'regular', paidAt: '2027-02-10', amount: 60000 });
+ok('면제분할: 미납 없으면 전액 비정기 1건', noArr.records.length === 1 && noArr.records[0].kind === 'other' && noArr.records[0].amount === 60000 && noArr.records[0].paidAt === '2027-02-10', noArr.records);
+const exMem3 = sNoArrears.addMember({ name: '면제셋', joined: '2026-10-01' });
+sNoArrears.setMemberExemption(exMem3.id, { type: 'range', from: '2027-01', to: '2027-03' });
+sNoArrears.addPayment({ memberId: exMem3.id, kind: 'regular', paidAt: '2026-12-05', amount: 60000, allocations: [{ period: '2026-10', amount: 20000 }, { period: '2026-11', amount: 20000 }, { period: '2026-12', amount: 20000 }] });
+const outside = sNoArrears.planPayment({ memberId: exMem3.id, kind: 'regular', paidAt: '2026-12-05', amount: 60000 });
+ok('면제 밖 입금: 기존 규칙 유지(면제 1~3월 건너뛰고 4월부터 적격 선납)', outside.records.length === 1 && outside.records[0].kind === 'regular' && outside.records[0].allocations.every((a) => !['2027-01', '2027-02', '2027-03'].includes(a.period)) && outside.records[0].allocations[0].period === '2027-04' && outside.records[0].allocations[0].amount === 40000 && outside.records[0].allocations[1].period === '2027-05', outside.records[0].allocations);
+const sBatch = newStore();
+const planB1 = sBatch.planPayment({ memberId: 'M01', kind: 'regular', paidAt: '2026-10-06', amount: 20000 });
+const planB2 = sBatch.planPayment({ memberId: 'M02', kind: 'regular', paidAt: '2026-10-06', amount: 20000 });
+const batchSaved = sBatch.addPaymentPlan([...planB1.records, ...planB2.records]);
+ok('다중 입금: 선택 멤버별 독립 레코드 2건·현금 합계 1회', batchSaved.length === 2 && batchSaved[0].memberId !== batchSaved[1].memberId && batchSaved.reduce((s, p) => s + p.amount, 0) === 40000 && sBatch.payments().length === 2, batchSaved.map((p) => [p.memberId, p.amount]));
+
+/* 원본 2시트 XLSX 양식(v0.4.9: 기타수입 M00 열·수식 캐시값·원본 스타일) */
 const wbStore = newStore();
 wbStore.addPayment({ memberId: 'M01', kind: 'regular', paidAt: '2026-10-06', amount: 20000, allocations: [{ period: '2026-10', amount: 20000 }] });
 wbStore.addPayment({ memberId: 'M02', kind: 'regular', paidAt: '2026-10-06', amount: 60000, allocations: [{ period: '2026-10', amount: 20000 }, { period: '2026-11', amount: 20000 }, { period: '2026-12', amount: 20000 }] });
+const wbM00 = wbStore.ensureOtherIncomeMember();
+wbStore.addPayment({ memberId: wbM00.id, kind: 'other', paidAt: '2026-10-24', amount: 5, allocations: [], memo: '이자' });
 wbStore.addExpense({ date: '2026-10-18', vendor: '테스트가게', memo: '', category: 'general', menus: [{ name: '품목가', qty: 1, unitPrice: 22000, discount: 2000, options: [{ name: '옵션가', qty: 2, unitPrice: 1000 }] }], deliveryFee: 3000 });
-const wbBytes = buildOriginalWorkbook({ members: wbStore.members(), payments: wbStore.payments(), expenses: wbStore.expenses(), meta: wbStore.state.meta, computed: wbStore.compute(), events: wbStore.events(), settings: wbStore.state.settings });
+const wbBytes = buildOriginalWorkbook({ members: wbStore.members(), payments: wbStore.payments(), expenses: wbStore.expenses(), meta: wbStore.state.meta, computed: wbStore.compute(), events: wbStore.events(), settings: wbStore.state.settings, helpers: { isExemptForPeriod: wbStore.isExemptForPeriod, isRegularTarget: wbStore.isRegularTarget } });
 const wbBook = unzipStored(wbBytes);
 ok('XLSX 원본양식: ZIP 시그니처·시트 2개만', wbBytes[0] === 0x50 && wbBytes[1] === 0x4b && !!wbBook.byName['xl/worksheets/sheet1.xml'] && !!wbBook.byName['xl/worksheets/sheet2.xml'] && !wbBook.byName['xl/worksheets/sheet3.xml'], Object.keys(wbBook.byName));
 const wbXml = new TextDecoder().decode(wbBook.byName['xl/workbook.xml']);
 ok('XLSX 원본양식: 시트 이름', wbXml.includes('회비입금내역(전체)') && wbXml.includes('사용내역'));
 const sh1 = new TextDecoder().decode(wbBook.byName['xl/worksheets/sheet1.xml']);
 ok('XLSX 원본양식: 시트1 B1 총 누계 액·B3 날짜·C3 멤버', sh1.includes('r="B1"') && sh1.includes('총 누계 액') && /<c r="B3"[^>]*>/.test(sh1) && />김테스트</.test(sh1) && !/<c r="A/.test(sh1), sh1.slice(0, 400));
-ok('XLSX 원본양식: 시트1 총금액 열 F(멤버 3명) SUM 수식', sh1.includes('r="F1"') && sh1.includes('SUM(C5:E3001)') && sh1.includes('SUM(C5:E5)'), (sh1.match(/<f>[^<]*<\/f>/g) || []).slice(0, 6));
+ok('XLSX v0.4.9: 기타수입 (M00) 열이 총금액 바로 앞(F)·멤버 열 3명(C~E)', sh1.includes('기타수입 (M00)') && /r="F3"/.test(sh1) && /r="G3"/.test(sh1) && sh1.includes('총금액') && sh1.indexOf('기타수입 (M00)') < sh1.indexOf('총금액'), (sh1.match(/r="[A-Z]+3"[^>]*>[^<]*/g) || []).slice(-5));
+ok('XLSX v0.4.9: 총 누계 수식 SUM(C5:F3001)+캐시값 80005(기타수입 5 포함)', sh1.includes('<f>SUM(C5:F3001)</f><v>80005</v>') && sh1.includes('<f>SUM(C4:F4)</f><v>80005</v>'), (sh1.match(/<f>[^<]*<\/f><v>[^<]*<\/v>/g) || []).slice(0, 5));
+ok('XLSX v0.4.9: M00 열 합계 5·회원 합계에는 미포함(김테스트 20000, 박테스트 60000, 료터 0)', sh1.includes('<f>SUM(F5:F3000)</f><v>5</v>') && sh1.includes('<f>SUM(C5:C3000)</f><v>20000</v>') && sh1.includes('<f>SUM(D5:D3000)</f><v>60000</v>') && sh1.includes('<f>SUM(E5:E3000)</f><v>0</v>'), 'C/D/E/F totals');
+ok('XLSX v0.4.9: 날짜별 행 합계 수식+캐시값(10/6 80000, 10/24 5)', /<c r="G\d+"[^>]*><f>SUM\(C\d+:F\d+\)<\/f><v>80000<\/v>/.test(sh1) && /<c r="G\d+"[^>]*><f>SUM\(C\d+:F\d+\)<\/f><v>5<\/v>/.test(sh1), (sh1.match(/<f>SUM\(C\d+:F\d+\)<\/f><v>\d+<\/v>/g) || []));
+const wbStyles = new TextDecoder().decode(wbBook.byName['xl/styles.xml']);
+ok('XLSX v0.4.9: 원본 스타일(열 너비·1행 높이·3/4행 머리글·테두리·색상)', sh1.includes('width="12.125"') && sh1.includes('ht="36.75"') && sh1.includes('ht="5.1"') && wbStyles.includes('FF223962') && wbStyles.includes('FFD0CECE') && wbStyles.includes('FFFFF2CC') && wbStyles.includes('FFBDD7EE'), 'style');
 const sh2 = new TextDecoder().decode(wbBook.byName['xl/worksheets/sheet2.xml']);
 ok('XLSX 원본양식: 시트2 B7/C7/F7/H7/J7/L7 헤더', sh2.includes('단가') && sh2.includes('수량') && sh2.includes('최종금액') && sh2.includes('집행처') && sh2.includes('r="B7"') && sh2.includes('r="L7"'));
-ok('XLSX 원본양식: 시트2 옵션 ㄴ·할인 음수·배달비·소계 SUM(L열)', sh2.includes('ㄴ 옵션가') && sh2.includes('ㄴ 품목가 할인') && sh2.includes('ㄴ 배달비') && (-2000 < 0)
-  && /r="L\d+"[^>]*><f>SUM\(J8:J11\)<\/f>/.test(sh2), (sh2.match(/<f>[^<]*<\/f>/g) || []).slice(-3));
+ok('XLSX v0.4.9: 시트2 병합 C7:E7·고정 7행·원본 열 너비', sh2.includes('<mergeCell ref="C7:E7"/>') && sh2.includes('ySplit="7"') && sh2.includes('width="9.875"') && sh2.includes('width="11.125"'), 'merge/freeze');
+ok('XLSX 원본양식: 시트2 옵션 ㄴ·할인 음수·배달비·소계 SUM(L열)+캐시값', sh2.includes('ㄴ 옵션가') && sh2.includes('ㄴ 품목가 할인') && sh2.includes('ㄴ 배달비') && /r="L\d+"[^>]*><f>SUM\(J8:J11\)<\/f><v>25000<\/v>/.test(sh2), (sh2.match(/<f>[^<]*<\/f><v>\d+<\/v>/g) || []).slice(-4));
+ok('XLSX v0.4.9: 품목 최종금액 F*H 수식+캐시값', sh2.includes('<f>F8*H8</f><v>22000</v>') && sh2.includes('<f>F10*H10</f><v>-2000</v>'), (sh2.match(/<f>F\d+\*H\d+<\/f><v>-?\d+<\/v>/g) || []));
+ok('XLSX v0.4.9: 월별 요약 수식(SUMIFS/소계참조/누적)+캐시값', /<f>SUMIFS\([^<]+<\/f><v>80005<\/v>/.test(sh2) && /<f>SUM\(L12\)<\/f><v>25000<\/v>/.test(sh2) && /<f>[A-Z]+5\+L3-L4<\/f><v>55005<\/v>/.test(sh2), (sh2.match(/<c r="L[345]"[^>]*>.*?<\/c>/g) || []).slice(0,3));
+ok('XLSX v0.4.9: 수식 셀 모두 캐시값 동반(캐시 없는 <f> 0)', !/<f>[^<]*<\/f>(?!<v>)/.test(sh1 + sh2));
+const wbInd = buildOriginalWorkbook({ members: wbStore.members(), payments: wbStore.payments(), expenses: wbStore.expenses(), meta: wbStore.state.meta, computed: wbStore.compute(), events: wbStore.events(), settings: wbStore.state.settings, indicators: { '2026-10-06': { T01: '불참' } }, helpers: { isExemptForPeriod: wbStore.isExemptForPeriod, isRegularTarget: wbStore.isRegularTarget } });
+const sh1Ind = new TextDecoder().decode(unzipStored(wbInd).byName['xl/worksheets/sheet1.xml']);
+ok('XLSX v0.4.9: 불참·면제 표시는 글자로 보존하고 합계 숫자에 미포함', sh1Ind.includes('불참') && /<c r="G\d+"[^>]*><f>SUM\(C\d+:F\d+\)<\/f><v>80000<\/v>/.test(sh1Ind), (sh1Ind.match(/불참|<v>80000<\/v>/g) || []));
 
 (async () => {
   await testFetch();

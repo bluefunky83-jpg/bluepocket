@@ -418,7 +418,7 @@ function stateFor_(who) {
     meta: {
       band: '청바지밴드', year: Number(getSetting_('YEAR')) || new Date().getFullYear(),
       schemaVersion: 2, version: String(getSetting_('VERSION') || '1'),
-      storage: storage_(), dataMode: 'connected', buildVersion: 'v0.4.8',
+      storage: storage_(), dataMode: 'connected', buildVersion: 'v0.4.9',
     },
     settings: settingsPublic_(), members, events: events_(), payments: payments_(), expenses: expenses_(),
     notices: notices_(), rejections: who.isTreasurer ? rejections_() : [], handovers: who.isTreasurer ? handovers_() : [],
@@ -727,14 +727,24 @@ function uploadReceipt_(who, payload) {
     if (bytes.length > 1200 * 1024) throw new Error('TOO_LARGE');
     const folderId = getSetting_('ACTIVE_RECEIPT_FOLDER_ID') || CFG.ACTIVE_RECEIPT_FOLDER_ID;
     if (!folderId) throw new Error('NO_RECEIPT_FOLDER');
+    const sh = sheet_('expenses');
+    const values = sh.getDataRange().getValues();
+    let rowIdx = -1;
+    let existingId = '';
+    for (let i = 1; i < values.length; i++) {
+      if (String(values[i][0]) === String(payload.expenseId)) { rowIdx = i + 1; existingId = String(values[i][5] || ''); break; }
+    }
+    /* v0.4.9 멱등성: 응답을 못 받고 다시 올려도 같은 지출의 영수증 파일을 새로 만들지 않는다. */
+    if (existingId) {
+      try {
+        const old = DriveApp.getFileById(existingId);
+        if (old && !old.isTrashed()) return { fileId: existingId, reused: true };
+      } catch (e) { /* 예전 파일이 지워졌으면 새로 만든다 */ }
+    }
     const folder = DriveApp.getFolderById(folderId);
     const file = folder.createFile(Utilities.newBlob(bytes, mime, String(payload.expenseId || 'receipt') + '_' + Date.now() + ext));
     /* 공유 권한은 만들지 않는다(비공개). 열람은 receipts.get으로만. */
-    const sh = sheet_('expenses');
-    const values = sh.getDataRange().getValues();
-    for (let i = 1; i < values.length; i++) {
-      if (String(values[i][0]) === String(payload.expenseId)) { sh.getRange(i + 1, 6).setValue(file.getId()); break; }
-    }
+    if (rowIdx > 0) sh.getRange(rowIdx, 6).setValue(file.getId());
     audit_(who.email, 'receipts.upload', payload.expenseId, { bytes: bytes.length });
     return { fileId: file.getId() };
   });

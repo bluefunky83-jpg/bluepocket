@@ -627,6 +627,142 @@ export function createStore(options = {}) {
     return out;
   }
 
+  function nextMonth(period) {
+    const y = Number(String(period).slice(0, 4));
+    const m = Number(String(period).slice(5, 7));
+    return m >= 12 ? `${y + 1}-01` : `${y}-${pad2(m + 1)}`;
+  }
+
+  /**
+   * 면제 기간 중 '정기' 입금 분할(v0.4.9).
+   *  - 입금일이 면제 기간 안이면 미납 과거 월(오래된 순)에만 배분한다.
+   *  - 면제 종료 뒤를 포함한 미래 월에는 절대 선납 배분하지 않는다.
+   *  - 배분하고 남은 금액은 같은 실제 입금일의 별도 '비정기' 레코드로 돌린다.
+   */
+  function exemptionSplitAllocation(m, memberId, amount, paidAt) {
+    let remaining = amount;
+    const allocations = [];
+    const payMonth = ym(paidAt);
+    let period = joinedYm(m);
+    let guard = 0;
+    while (period < payMonth && remaining > 0 && guard < 600) {
+      guard++;
+      if (isRegularTarget(m, period)) {
+        const dues = duesForPeriod(period);
+        const shortfall = Math.max(0, dues - allocatedFor(memberId, period));
+        if (shortfall > 0) {
+          const take = Math.min(shortfall, remaining);
+          allocations.push({ period, amount: take });
+          remaining -= take;
+        }
+      }
+      period = nextMonth(period);
+    }
+    return { allocations, regularAmount: amount - remaining, otherAmount: remaining };
+  }
+
+  /**
+   * 입금 입력 하나를 실제 저장 레코드 목록으로 계획한다(저장 전 미리보기와 실제 저장이 같은 규칙).
+   *  - 정기 + 입금일이 면제 기간 안: 과거 미납 월 배분 + 잔액 비정기 분할
+   *  - 정기 + 면제 기간 밖: 기존 미납 우선 + 적격 미래 월 선납
+   *  - 비정기/기타수입/특별회비: 배분 없는 레코드 1건
+   */
+  function planPayment(input) {
+    const memberId = String((input && input.memberId) || '');
+    const m = memberById(memberId);
+    if (!m) throw new Error('멤버를 선택하세요');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String((input && input.paidAt) || ''))) throw new Error('실제 입금일을 입력하세요');
+    const amount = won(input.amount);
+    if (amount <= 0) throw new Error('금액은 1원 이상이어야 합니다');
+    const kind = input.kind === 'special' ? 'special' : (input.kind === 'other' ? 'other' : 'regular');
+    const memo = String(input.memo || '');
+    const paidAt = input.paidAt;
+    if (kind === 'regular') {
+      const payMonth = ym(paidAt);
+      const exempt = isExemptForPeriod(m, payMonth);
+      if (exempt) {
+        const split = exemptionSplitAllocation(m, memberId, amount, paidAt);
+        const records = [];
+        if (split.regularAmount > 0) {
+          records.push({ memberId, kind: 'regular', paidAt, amount: split.regularAmount, allocations: split.allocations, memo });
+        }
+        if (split.otherAmount > 0) {
+          records.push({ memberId, kind: 'other', paidAt, amount: split.otherAmount, allocations: [], memo });
+        }
+        return {
+          memberId, member: m, kind, paidAt, amount, memo,
+          effectiveKind: split.regularAmount > 0 ? 'regular' : 'other',
+          split: {
+            exempt: true, allocations: split.allocations,
+            regularAmount: split.regularAmount, otherAmount: split.otherAmount,
+            hasSplit: split.regularAmount > 0 && split.otherAmount > 0,
+          },
+          records,
+        };
+      }
+      const allocations = previewAllocation(memberId, amount, paidAt);
+      return {
+        memberId, member: m, kind, paidAt, amount, memo, effectiveKind: 'regular',
+        split: { exempt: false, allocations, regularAmount: amount, otherAmount: 0, hasSplit: false },
+        records: [{ memberId, kind: 'regular', paidAt, amount, allocations, memo }],
+      };
+    }
+    if (kind === 'special') {
+      if (!input.eventId) throw new Error('특별 행사를 선택하세요');
+      return {
+        memberId, member: m, kind, paidAt, amount, memo, effectiveKind: 'special',
+        split: { exempt: false, allocations: [], regularAmount: 0, otherAmount: 0, hasSplit: false },
+        records: [{ memberId, kind: 'special', eventId: input.eventId, paidAt, amount, allocations: [], memo }],
+      };
+    }
+    return {
+      memberId, member: m, kind, paidAt, amount, memo, effectiveKind: 'other',
+      split: { exempt: false, allocations: [], regularAmount: 0, otherAmount: 0, hasSplit: false },
+      records: [{ memberId, kind: 'other', paidAt, amount, allocations: [], memo }],
+    };
+  }
+
+  /** 계획된 입금 레코드 여러 건을 한 번에 저장한다(부분 반영 없음·중복 제출 방지). */
+  function addPaymentPlan(records) {
+    assertTreasurer('입금 추가');
+    if (!Array.isArray(records) || !records.length) throw new Error('저장할 입금 기록이 없습니다');
+    const normalized = records.map((r) => normalizePayment(r));
+    const added = [];
+    normalized.forEach((n) => {
+      const id = nextId('P', state.payments.concat(added));
+      added.push(Object.assign({ id }, n));
+    });
+    const backup = state.payments.slice();
+    state.payments.push(...added);
+    try { persist(); } catch (e) { state.payments = backup; throw e; }
+    return added;
+  }
+
+  /** 수정 저장. 분할이 생기면 기존 레코드를 첫 레코드로 갱신하고 나머지는 새 레코드로 추가한다. */
+  function updatePaymentPlan(existingId, records) {
+    assertTreasurer('입금 수정');
+    const idx = state.payments.findIndex((p) => p.id === existingId);
+    if (idx < 0) throw new Error('입금 기록을 찾을 수 없습니다');
+    if (!Array.isArray(records) || !records.length) throw new Error('저장할 입금 기록이 없습니다');
+    const normalized = records.map((r) => normalizePayment(r));
+    const backup = state.payments.slice();
+    try {
+      const primary = Object.assign({ id: existingId }, normalized[0]);
+      const extras = [];
+      for (let i = 1; i < normalized.length; i++) {
+        const id = nextId('P', state.payments.concat(extras));
+        extras.push(Object.assign({ id }, normalized[i]));
+      }
+      state.payments[idx] = primary;
+      state.payments.push(...extras);
+      persist();
+      return [primary, ...extras];
+    } catch (e) {
+      state.payments = backup;
+      throw e;
+    }
+  }
+
   function normalizeRegularAllocations(memberId, amount, paidAt, allocations) {
     const list = (allocations || []).map((a) => ({ period: String(a.period || ''), amount: won(a.amount) })).filter((a) => a.amount > 0);
     if (!list.length) throw new Error('배분할 월을 1개 이상 정하세요');
@@ -961,25 +1097,29 @@ export function createStore(options = {}) {
 
     let payment = null;
     let expense = null;
+    let resPayments = [];
     if (a.type === 'deposit') {
       if (isOtherIncomeDeposit(a)) {
         /* 이자·결제 당첨금·캐시백 등은 미확인 입금이 아니라 기타수입으로 바로 반영한다. */
         const other = ensureOtherIncomeMember();
-        payment = addPayment({
+        const added = addPaymentPlan(planPayment({
           memberId: other.id, kind: 'other', paidAt: a.date, amount: a.amount,
-          allocations: [], memo: `8719 알림 · ${a.counterparty}`,
-        });
+          memo: `8719 알림 · ${a.counterparty}`,
+        }).records);
+        payment = added[0];
         a.status = 'matched'; a.memberId = other.id; a.recordId = payment.id;
+        resPayments = added;
       } else {
         const memberId = a.memberId || (matchMember(a.counterparty, state.members) || {}).id || '';
         const member = memberId ? memberById(memberId) : null;
         if (member) {
-          payment = addPayment({
+          const added = addPaymentPlan(planPayment({
             memberId: member.id, kind: 'regular', paidAt: a.date, amount: a.amount,
-            allocations: previewAllocation(member.id, a.amount, a.date),
             memo: `8719 알림 입금 · ${a.counterparty}`,
-          });
+          }).records);
+          payment = added[0];
           a.status = 'matched'; a.memberId = member.id; a.recordId = payment.id;
+          resPayments = added;
         } else {
           a.status = 'unmatched';
         }
@@ -1001,7 +1141,7 @@ export function createStore(options = {}) {
       : 'unmatched-deposit';
     return {
       status: a.type === 'deposit' ? depositStatus : 'withdraw',
-      alert: a, payment, expense,
+      alert: a, payment, expense, payments: resPayments,
     };
   }
 
@@ -1013,15 +1153,15 @@ export function createStore(options = {}) {
     if (a.type !== 'deposit' || a.status !== 'unmatched') throw new Error('미확인 입금만 연결할 수 있습니다');
     const member = memberById(memberId);
     if (!member) throw new Error('멤버를 선택하세요');
-    const payment = addPayment({
+    const payments = addPaymentPlan(planPayment({
       memberId: member.id, kind: 'regular', paidAt: a.date, amount: a.amount,
-      allocations: previewAllocation(member.id, a.amount, a.date),
       memo: `8719 알림 입금 · ${a.counterparty}`,
-    });
+    }).records);
+    const payment = payments[0];
     a.status = 'matched'; a.memberId = member.id; a.recordId = payment.id;
     a.recordedAt = new Date().toISOString();
     persist();
-    return { alert: a, payment };
+    return { alert: a, payment, payments };
   }
 
   function ignoreBankAlert(key) {
@@ -1343,7 +1483,8 @@ export function createStore(options = {}) {
     rejectMember, reapplyMember, rejections, duesMonthTotal, memberPaymentsForMonth,
     events, eventById, addEvent, updateEvent, removeEvent,
     payments, addPayment, updatePayment, removePayment, allocatedFor, allocationDates,
-    previewAllocation, duesForMember, duesSummary, memberDuesMonths, memberDuesSummary,
+    previewAllocation, planPayment, addPaymentPlan, updatePaymentPlan,
+    duesForMember, duesSummary, memberDuesMonths, memberDuesSummary,
     specialStatus, memberSpecialStatuses, memberHistory,
     expenses, addExpense, updateExpense, removeExpense, attachReceipt, expenseTotal: expenseTotalOf, menuTotal, menuSubtotal, menuDiscount, hasItemDiscountModel,
     ensureOtherIncomeMember, bankAlerts, upsertBankAlert, applyBankAlert, linkBankAlert, ignoreBankAlert, removeBankAlert,
