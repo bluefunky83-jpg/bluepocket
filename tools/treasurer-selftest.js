@@ -1,7 +1,7 @@
 import { parseBankAlert, matchMember, alertHash } from '../js/bank-alert.js';
 import { parseReceiptJson, extractReceiptWithGemini } from '../js/receipt-ocr.js';
-import { createStore, emptyState, clone, expenseCategoryLabel, normalizeExpenseCategory, hasItemDiscountModel, menuSubtotal, menuDiscount, memberRoleTokens, roleTokenKind, serializeMemberRole, memberRoleLabel, ROLE_POSITIONS, ROLE_PARTS, rolePositionTokens, migrateMemberChangeLogs } from '../js/store.js';
-import { mapServerState, normalizeServerPayment } from '../js/sync.js';
+import { createStore, emptyState, clone, expenseCategoryLabel, normalizeExpenseCategory, hasItemDiscountModel, menuSubtotal, menuDiscount, memberRoleTokens, roleTokenKind, serializeMemberRole, memberRoleLabel, ROLE_POSITIONS, ROLE_PARTS, rolePositionTokens, migrateMemberChangeLogs, sanitizeMemberChangeLogs } from '../js/store.js';
+import { mapServerState, normalizeServerPayment, mergeChangeLogs } from '../js/sync.js';
 import { backupJsonText, parseBackupJson, buildCsvZip } from '../js/treasurer-backup.js';
 import { unzipStored } from '../js/zip.js';
 import { buildOriginalWorkbook } from '../js/xlsx.js';
@@ -569,8 +569,8 @@ const mixedLogs = [
 const mig = migrateMemberChangeLogs(mixedLogs);
 ok('v0.4.11 마이그레이션: 혼합 직책+파트는 직책 변경만 보존', mig[0].type === 'role' && mig[0].text === '직책 변경: 단장 → 단장, 고문' && mig[0].at === mixedLogs[0].at, mig[0]);
 ok('v0.4.11 마이그레이션: 직책이 바뀐 항목(단장→고문) 보존', mig[1].text === '직책 변경: 단장 → 고문', mig[1]);
-ok('v0.4.11 마이그레이션: 파트만 바뀐 항목·이름·가입일 변경 제거', !mig.some((x) => /파트 변경|일렉 → 드럼|이름 변경|가입일 변경/.test(x.text)), mig.map((x) => x.text));
-ok('v0.4.11 마이그레이션: 비활성화·면제·재활성화·무관한 기록 보존', mig.some((x) => x.type === 'deactivate') && mig.some((x) => x.type === 'exemption') && mig.some((x) => x.type === 'reactivate') && mig.some((x) => x.type === 'log' && x.text === '무관한 감사 기록') && mig.length === 6, mig.length);
+ok('v0.4.11 보완 마이그레이션: 파트만 바뀐 항목만 제거·이름/가입일 이력은 보존', !mig.some((x) => /파트 변경|일렉 → 드럼/.test(x.text)) && mig.some((x) => x.text === '이름 변경: 가 → 나') && mig.some((x) => x.text === '가입일 변경: 2026-10-01 → 2026-10-02'), mig.map((x) => x.text));
+ok('v0.4.11 마이그레이션: 비활성화·면제·재활성화·무관한 기록 보존', mig.some((x) => x.type === 'deactivate') && mig.some((x) => x.type === 'exemption') && mig.some((x) => x.type === 'reactivate') && mig.some((x) => x.type === 'log' && x.text === '무관한 감사 기록') && mig.length === 8, mig.length);
 ok('v0.4.11 마이그레이션: 두 번 실행해도 결과 동일(멱등)', eq(mig, migrateMemberChangeLogs(mig)));
 const sMig = newStore();
 const migM = sMig.addMember({ name: '정리대상', joined: '2026-10-01', role: '일렉' });
@@ -578,10 +578,39 @@ sMig.updateMember(migM.id, { role: '일렉, 고문' });
 sMig.memberById(migM.id).changeLogs.push({ at: '2026-11-01T00:00:00Z', type: 'role', text: '직책·파트 변경: 일렉 → 드럼' });
 sMig.memberById(migM.id).changeLogs.push({ at: '2026-11-02T00:00:00Z', type: 'info', text: '이름 변경: 정리대상 → 정리후' });
 const preview = sMig.migrateMemberLogs({ apply: false });
-ok('v0.4.11 마이그레이션 미리보기는 기기 데이터를 바꾸지 않음', preview.changed === 1 && sMig.memberById(migM.id).changeLogs.length === 3, preview);
+ok('v0.4.11 보완 마이그레이션 미리보기: 기기 데이터를 바꾸지 않음·카테고리 분리', preview.changed === 1 && sMig.memberById(migM.id).changeLogs.length === 3 && preview.categories.partOnlyRemoved === 1 && preview.categories.nameJoinPreserved === 1 && preview.removed === 1, preview);
 const applied = sMig.migrateMemberLogs({ apply: true });
 const migMAfter = sMig.memberById(migM.id);
-ok('v0.4.11 마이그레이션 적용: 파트·이름 로그 제거, 직책 로그·현재 파트는 보존', applied.changed === 1 && migMAfter.changeLogs.length === 1 && migMAfter.changeLogs[0].text === '직책 변경: 없음 → 고문' && migMAfter.role === '일렉, 고문', [migMAfter.changeLogs, migMAfter.role]);
+ok('v0.4.11 보완 마이그레이션 적용: 파트 로그만 제거, 직책·이름 로그·현재 파트 보존', applied.changed === 1 && migMAfter.changeLogs.length === 2 && migMAfter.changeLogs[0].text === '직책 변경: 없음 → 고문' && migMAfter.changeLogs[1].text === '이름 변경: 정리대상 → 정리후' && migMAfter.role === '일렉, 고문', [migMAfter.changeLogs, migMAfter.role]);
+
+/* v0.4.11 보완: 회원 로그 필터 — 로컬·동기화 수신·혼합 직책 중복 방지 */
+const rawLocalLogs = [
+  { at: '2026-12-01T00:00:00Z', type: 'role', text: '직책·파트 변경: 일렉 · 단장 → 단장 · 고문 · 일렉 · 트럼펫' },
+  { at: '2026-12-02T00:00:00Z', type: 'role', text: '직책·파트 변경: 일렉 → 드럼' },
+  { at: '2026-12-03T00:00:00Z', type: 'info', text: '이름 변경: 가 → 나' },
+  { at: '2026-12-04T00:00:00Z', type: 'exemption', text: '정기회비 면제 변경: 없음 → 2027-01~2027-02 면제' },
+  { at: '2026-12-05T00:00:00Z', type: 'deactivate', text: '비활성화 (2026-12-05 · 다음 달부터 정기회비 대상 제외)' },
+];
+const serverMigratedLogs = [{ at: '2026-12-01T00:00:00Z', type: 'role', text: '직책 변경: 단장 → 단장, 고문' }];
+const mergedCL = mergeChangeLogs(rawLocalLogs, serverMigratedLogs);
+ok('v0.4.11 보완 sync 로그 합치기: 옛 파트 로그 제거·혼합 직책 1회·이름/면제/상태 보존',
+  !mergedCL.some((x) => /파트 변경|일렉 → 드럼/.test(x.text)) && mergedCL.filter((x) => x.text === '직책 변경: 단장 → 단장, 고문').length === 1 && mergedCL.some((x) => x.text === '이름 변경: 가 → 나') && mergedCL.some((x) => x.type === 'exemption') && mergedCL.some((x) => x.type === 'deactivate'), mergedCL);
+const prevDev = { meta: { year: 2026 }, settings: {}, members: [{ id: 'M02', name: '김테스트', role: '일렉, 단장', status: 'active', joined: '2026-10-01', changeLogs: rawLocalLogs }], payments: [], expenses: [] };
+const pulled = mapServerState({ meta: { year: 2026 }, settings: { memberLogs: { M02: serverMigratedLogs } }, members: [{ id: 'M02', name: '김테스트', role: '일렉, 단장', status: 'active', joined: '2026-10-01', changeLogs: [] }], payments: [], expenses: [] }, prevDev);
+const pulledLogs = pulled.members[0].changeLogs || [];
+ok('v0.4.11 보완 수신 동기화 후에도 옛 파트 로그 없음·혼합 직책 1회·현재 파트 유지',
+  !pulledLogs.some((x) => /파트 변경|일렉 → 드럼/.test(x.text)) && pulledLogs.filter((x) => x.text === '직책 변경: 단장 → 단장, 고문').length === 1 && pulledLogs.some((x) => x.text === '이름 변경: 가 → 나') && pulled.members[0].role === '일렉, 단장', pulledLogs);
+const pulledAgain = mapServerState({ meta: { year: 2026 }, settings: { memberLogs: { M02: serverMigratedLogs } }, members: pulled.members, payments: [], expenses: [] }, pulled);
+ok('v0.4.11 보완 다시 동기화해도 파트 로그 없음·직책 로그 중복 없음', !(pulledAgain.members[0].changeLogs || []).some((x) => /파트 변경/.test(x.text)) && (pulledAgain.members[0].changeLogs || []).filter((x) => x.text === '직책 변경: 단장 → 단장, 고문').length === 1, pulledAgain.members[0].changeLogs);
+const sLog = newStore();
+const mLog = sLog.memberById('M01');
+mLog.changeLogs = rawLocalLogs.slice();
+sLog.updateMember('M01', { role: '단장, 드럼' });
+const afterEditLogs = sLog.memberById('M01').changeLogs || [];
+ok('v0.4.11 보완 로컬 편집(직책 변경) 시에도 옛 파트 로그 정리·혼합 직책 1회·이름 보존·현재 파트 유지',
+  !afterEditLogs.some((x) => /파트 변경|일렉 → 드럼/.test(x.text)) && afterEditLogs.filter((x) => x.text === '직책 변경: 단장 → 단장, 고문').length === 1 && afterEditLogs.some((x) => x.text === '이름 변경: 가 → 나') && /드럼/.test(sLog.memberById('M01').role), [afterEditLogs, sLog.memberById('M01').role]);
+const sanStats = sanitizeMemberChangeLogs(rawLocalLogs).stats;
+ok('v0.4.11 보완 로그 필터 카테고리: 파트 제거 1·혼합 변환 1·이름 보존 1', sanStats.partOnlyRemoved === 1 && sanStats.mixedConverted === 1 && sanStats.nameJoinPreserved === 1, sanStats);
 
 (async () => {
   await testFetch();

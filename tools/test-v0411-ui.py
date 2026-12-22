@@ -78,6 +78,8 @@ class MockApi:
         self.upload_created = 0
         self.uploads_by_expense = {}
         self.calls_by_action = {}
+        self.receipt_state = {}
+        self.legacy_receipt_ack = False
         # fault injection
         self.offline_all = False
         self.fail_counts = {}
@@ -254,6 +256,8 @@ class MockApi:
             if g["dup"]:
                 return {"deleted": True, "duplicate": True}
             if pid not in self.payments:
+                # v0.4.11 보완 서버 계약: 행이 없어도 삭제 리비전을 남겨 지연된 save가 되살리지 못하게 한다.
+                self.commit(g, {"deleted": True, "result": {"missing": True}})
                 raise ValueError("NOT_FOUND")
             self.payments.pop(pid, None)
             self.commit(g, {"deleted": True})
@@ -288,6 +292,7 @@ class MockApi:
             if g["dup"]:
                 return {"deleted": True, "duplicate": True}
             if eid not in self.expense_rows:
+                self.commit(g, {"deleted": True, "result": {"missing": True}})
                 raise ValueError("NOT_FOUND")
             self.expense_rows.pop(eid, None)
             self.items = [it for it in self.items if it[0] != eid]
@@ -302,11 +307,39 @@ class MockApi:
             base = str(payload.get("baseFileId") or "")
             row = self.expense_rows[eid]
             cur_id = str(row.get("receipt_id") or "")
+            # 구버전(v0.4.10) Apps Script 흉내: 기존 파일이 살아 있으면 교체 요청에도 옛 파일을 reused로 돌려준다.
+            if self.legacy_receipt_ack:
+                if self.alive_file(cur_id):
+                    return {"fileId": cur_id, "reused": True}
+                self.upload_created += 1
+                fid = "FILE%d" % (100 + self.upload_created)
+                self.files[fid] = {"dataUrl": payload.get("dataUrl") or "", "trashed": False}
+                row["receipt_id"] = fid
+                self.uploads_by_expense.setdefault(eid, []).append(fid)
+                return {"fileId": fid}
             st = self.receipt_ops.get(eid)
             if op_id and st and st.get("opId") == op_id and self.alive_file(st.get("fileId")):
                 if cur_id != st["fileId"]:
                     row["receipt_id"] = st["fileId"]
-                return {"fileId": st["fileId"], "reused": True, "opId": op_id}
+                    cur_id = st["fileId"]
+                old_replaced = str(st.get("replacedFileId") or "")
+                trash_old = False
+                cleanup_failed = bool(st.get("cleanupFailed"))
+                if old_replaced and old_replaced != st["fileId"]:
+                    if self.alive_file(old_replaced):
+                        if self.fail_trash:
+                            cleanup_failed = True
+                        else:
+                            self.files[old_replaced]["trashed"] = True
+                            trash_old = True
+                            cleanup_failed = False
+                    else:
+                        cleanup_failed = False
+                else:
+                    cleanup_failed = False
+                st["cleanupFailed"] = cleanup_failed
+                return {"fileId": st["fileId"], "opId": op_id, "reused": True,
+                        "replacedFileId": old_replaced, "trashOld": trash_old, "cleanupFailed": cleanup_failed}
             cur_alive = self.alive_file(cur_id)
             if op_id:
                 if cur_alive and has_base and base != cur_id:
@@ -319,7 +352,7 @@ class MockApi:
             self.files[fid] = {"dataUrl": payload.get("dataUrl") or "", "trashed": False}
             row["receipt_id"] = fid
             self.uploads_by_expense.setdefault(eid, []).append(fid)
-            self.receipt_ops[eid] = {"opId": op_id, "fileId": fid}
+            self.receipt_ops[eid] = {"opId": op_id, "fileId": fid, "replacedFileId": old_id if old_id and old_id != fid else "", "cleanupFailed": False}
             trash_old = False
             cleanup_failed = False
             if old_id and old_id != fid:
@@ -328,6 +361,7 @@ class MockApi:
                 else:
                     self.files[old_id]["trashed"] = True
                     trash_old = True
+            self.receipt_ops[eid]["cleanupFailed"] = cleanup_failed
             return {"fileId": fid, "opId": op_id, "reused": False,
                     "replacedFileId": old_id if old_id and old_id != fid else "",
                     "trashOld": trash_old, "cleanupFailed": cleanup_failed}
@@ -340,12 +374,25 @@ class MockApi:
             return {"mime": "image/jpeg", "dataUrl": self.files[fid]["dataUrl"]}
         if action in ("members.save", "members.v2.save"):
             p = copy.deepcopy(payload)
+            op_id = str(p.get("opId") or "")
+            if not p.get("id") and op_id:
+                reg = self.op_state.get("create:members:" + op_id)
+                if reg and (reg.get("result") or {}).get("id"):
+                    return {"id": reg["result"]["id"], "role": reg["result"].get("role"), "duplicate": True}
             if p.get("id"):
                 cur = next((m for m in self.members if m["id"] == p["id"]), None)
                 if cur:
                     for k in ("name", "joined", "role", "note", "exemptRegular", "exemptFrom", "exemptTo", "exemptPeriods"):
                         if k in p:
                             cur[k] = p[k]
+                    if isinstance(p.get("changeLogs"), list):
+                        logs = cur.setdefault("changeLogs", [])
+                        seen = {(x.get("at"), x.get("type"), x.get("text")) for x in logs}
+                        for x in p["changeLogs"]:
+                            key = (x.get("at"), x.get("type"), x.get("text"))
+                            if key not in seen:
+                                seen.add(key)
+                                logs.append(x)
                     return {"id": cur["id"], "role": cur.get("role")}
             new_id = "M%02dS" % (len(self.members) + 1)
             self.members.append({"id": new_id, "name": p.get("name"), "email": "", "role": p.get("role") or "멤버",
@@ -353,6 +400,9 @@ class MockApi:
                                  "exemptRegular": bool(p.get("exemptRegular")), "exemptFrom": p.get("exemptFrom"),
                                  "exemptTo": p.get("exemptTo"), "exemptPeriods": p.get("exemptPeriods") or [],
                                  "treasurer": False})
+            if op_id:
+                self.op_state["create:members:" + op_id] = {"opId": op_id, "rev": 1, "deleted": False,
+                                                             "result": {"id": new_id, "role": p.get("role") or "멤버"}}
             return {"id": new_id}
         if action == "members.approve":
             m = next((x for x in self.members if x["id"] == payload.get("id")), None)
@@ -905,14 +955,20 @@ def main():
             open_tab(page, "settings")
             page.evaluate("document.querySelector('details.acc-outbox').open = true"); page.wait_for_timeout(120)
             page.click('[data-action="retry-outbox"]')
-            wait_until(lambda: page.evaluate("window.__bp.readOutbox().length") == 0, 5)
-            wait_inflight_done(page, 4)
-            chk.ok("8 구버전 rev 재시도는 서버에서 거절되어 최신 서버 수정을 덮지 않음", mock.expense_rows["E003"]["memo"] == "최신서버수정" and page.evaluate("window.__bp.readOutbox().length") == 0, mock.expense_rows["E003"]["memo"])
-            # 서버 리비전을 동기화하면 다음 수정은 더 높은 rev로 성공
+            wait_until(lambda: page.evaluate("(() => { const o = window.__bp.readOutbox(); return o.length === 1 && o[0].conflict === true; })()"), 5)
+            toast_now = page.inner_text("#toast")
+            conflict_entry = page.evaluate("window.__bp.readOutbox()[0]")
+            outbox_ui_txt = page.inner_text("details.acc-outbox")
+            local_conflict = page.evaluate("window.__bp.store.expenses().find(x => x.id === 'E003').memo")
+            chk.ok("8 보완 구버전 rev 재시도 → 항목 삭제·성공 처리 거부, 최신 서버 수정 유지", mock.expense_rows["E003"]["memo"] == "최신서버수정" and conflict_entry["payload"]["memo"] == "구버전수정" and local_conflict == "구버전수정", (mock.expense_rows["E003"]["memo"], conflict_entry.get("payload", {}).get("memo"), local_conflict))
+            chk.ok("8 보완 충돌 상태 보존·UI 충돌 표시·성공 토스트 아님", conflict_entry.get("conflict") is True and "충돌" in (conflict_entry.get("lastError") or "") and "충돌" in outbox_ui_txt and "미전송 기록을 보냈습니다" not in toast_now, (conflict_entry.get("conflict"), conflict_entry.get("lastError"), toast_now, outbox_ui_txt[:160].replace("\n", " | ")))
+            # 서버 리비전을 동기화하면 다음 수정은 더 높은 rev로 성공 (충돌 항목은 검토용으로 남기고 다음 시나리오 위해 정리)
             page.evaluate("window.__bp.refreshFromServer({quiet:true})")
             page.wait_for_timeout(350)
             rev_after = page.evaluate("window.__bp.readOpRevs()['expenses:E003']")
             chk.ok("8 refresh 후 서버 리비전(5)을 기기 카운터에 반영", rev_after >= 5, rev_after)
+            page.evaluate("window.__bp.writeOutbox([]); window.__bp.updateSyncStatus();")
+            page.evaluate("window.__bp.refreshFromServer({quiet:true})"); page.wait_for_timeout(300)
 
             # ---------- 8f. 기존 pending 데이터(구버전 outbox) 호환 마이그레이션 ----------
             page.evaluate(
@@ -964,14 +1020,14 @@ def main():
             wait_until(lambda: page.evaluate("document.getElementById('sheet').hidden"), 2)
             imm = page.evaluate("""async () => {
                 const e = window.__bp.store.expenses().find(x => x.id === 'E002');
-                const out = window.__bp.readOutbox().map(x => ({ action: x.action, opId: x.opId, rev: x.rev, payload: x.payload }));
-                let blob = null; try { blob = await window.__bp.idb.get(window.__bp.pendingReceiptImageKey('E002')); } catch (err) {}
+                const out = window.__bp.readOutbox().map(x => ({ action: x.action, opId: x.opId, rev: x.rev, imageKey: x.imageKey, payload: x.payload }));
+                let blob = null; try { blob = await window.__bp.idb.get(window.__bp.pendingReceiptImageKey('E002', e.receipt.pendingOpId)); } catch (err) {}
                 return { receipt: e.receipt, out, pendingBlob: blob ? blob.size : 0 };
             }""")
             up_entry = next((x for x in imm["out"] if x["action"] == "receipts.upload"), None)
             exp_entry = next((x for x in imm["out"] if x["action"] == "expenses.save"), None)
             chk.ok("9 교체 저장 즉시: 로컬은 새 이미지·pending 유지, 기존 유효 서버 참조(FILE1) 보존", imm["receipt"] and imm["receipt"].get("pending") is True and imm["receipt"].get("id") == "FILE1" and imm["receipt"].get("uploaded") is True and imm["receipt"].get("width") and imm["receipt"]["width"] <= 1000 and imm["receipt"].get("bytes", 0) <= 380 * 1024, imm["receipt"])
-            chk.ok("9 전송 전 outbox에 expenses.save → receipts.upload 의존성·교체 계약(baseFileId=FILE1, mode=replace, opId) 영속화 + pending Blob 영속화", exp_entry is not None and up_entry is not None and up_entry["payload"].get("baseFileId") == "FILE1" and up_entry["payload"].get("mode") == "replace" and up_entry["opId"] and imm["pendingBlob"] > 0 and [x["action"] for x in imm["out"]][:2] == ["expenses.save", "receipts.upload"], (up_entry, imm["pendingBlob"]))
+            chk.ok("9 전송 전 outbox에 expenses.save → receipts.upload 의존성·교체 계약(baseFileId=FILE1, mode=replace, opId) 영속화 + opId별 pending Blob 영속화", exp_entry is not None and up_entry is not None and up_entry["payload"].get("baseFileId") == "FILE1" and up_entry["payload"].get("mode") == "replace" and up_entry["opId"] and imm["pendingBlob"] > 0 and up_entry.get("imageKey") and up_entry["opId"] in up_entry["imageKey"] and [x["action"] for x in imm["out"]][:2] == ["expenses.save", "receipts.upload"], (up_entry, imm["pendingBlob"]))
             # 업로드 응답 전에도 pending 이미지가 열려야 한다
             page.evaluate("window.__bp.openReceiptView('E002')"); page.wait_for_timeout(180)
             pending_src = page.evaluate("document.getElementById('zoom-img') && document.getElementById('zoom-img').src")
@@ -1007,7 +1063,7 @@ def main():
             wait_until(lambda: page.evaluate("document.getElementById('sheet').hidden"), 2)
             failed_entry = wait_until(lambda: page.evaluate("window.__bp.readOutbox().find(x => x.action === 'receipts.upload' && x.lastError)"), 4)
             wait_inflight_done(page, 4)
-            after_fail = page.evaluate("""async () => { const e = window.__bp.store.expenses().find(x => x.id === 'E002'); const b = await window.__bp.idb.get(window.__bp.pendingReceiptImageKey('E002')); const o = window.__bp.readOutbox().find(x => x.action === 'receipts.upload'); return { receipt: e.receipt, pendingBlob: b ? b.size : 0, entry: o && { opId: o.opId, baseFileId: o.payload.baseFileId, mode: o.payload.mode, lastError: o.lastError } }; }""")
+            after_fail = page.evaluate("""async () => { const e = window.__bp.store.expenses().find(x => x.id === 'E002'); const b = await window.__bp.idb.get(window.__bp.pendingReceiptImageKey('E002', e.receipt.pendingOpId)); const o = window.__bp.readOutbox().find(x => x.action === 'receipts.upload'); return { receipt: e.receipt, pendingBlob: b ? b.size : 0, entry: o && { opId: o.opId, baseFileId: o.payload.baseFileId, mode: o.payload.mode, lastError: o.lastError, imageKey: o.imageKey } }; }""")
             chk.ok("9 교체 실패: 새 pending 이미지·대기 항목 유지, 기존 유효 서버 참조(이전 새 파일) 보존", after_fail["receipt"] and after_fail["receipt"].get("pending") is True and after_fail["receipt"].get("id") == new_fid and after_fail["pendingBlob"] > 0 and after_fail["entry"] and after_fail["entry"]["baseFileId"] == new_fid and after_fail["entry"]["mode"] == "replace", after_fail)
             chk.ok("9 교체 실패 시 서버 시트·Drive 파일은 이전 유효 참조 그대로", mock.expense_rows["E002"]["receipt_id"] == new_fid and mock.files[new_fid]["trashed"] is False)
             uploads_before_retry = len(mock.uploads_by_expense.get("E002", []))
@@ -1151,6 +1207,420 @@ def main():
             wait_inflight_done(page, 4)
             srv_ok = next(x for x in mock.state_expenses() if x["id"] == "E001")
             chk.ok("10 수동 재시도 → 최신 수정 반영·품목/합계 정합 유지", srv_ok["memo"] == "실패후재시도" and srv_ok["total"] == 9000 and len(srv_ok["menus"]) == 2 and srv_ok["menus"][1]["discount"] == 500, srv_ok)
+
+            # =========================================================
+            # 보완 1. 영수증 교체 A/B 경합 — opId별 Blob·소유권·재시작·구버전 응답
+            # =========================================================
+            open_tab(page, "expense")
+            page.evaluate("window.__bp.ui.expensePeriod = '2026-12'; window.__bp.render();"); page.wait_for_timeout(120)
+            wait_synced(page, 6)
+            mock.delays = {}
+            base11 = mock.expense_rows["E002"]["receipt_id"]
+            up_calls_before = len(mock.calls_of("receipts.upload"))
+
+            # 11a. A 업로드 지연 중 B 교체 대기 → A 완료가 B의 pending/Blob/baseFileId를 보존
+            mock.delays["receipts.upload"] = 1.0
+            mock.delays["expenses.save"] = 0.2
+            page.evaluate("window.__bp.setExpenseCardOpen('E002', true)"); page.wait_for_timeout(80)
+            page.click('[data-action="edit-expense"][data-id="E002"]'); page.wait_for_timeout(170)
+            page.locator("input[data-receipt-input]").first.set_input_files(str(r1))
+            wait_until(lambda: page.evaluate("(() => { const st = document.getElementById('ocr-status'); return st && /사진은 첨부|영수증에서 읽음|읽지 못|키를 설정/.test(st.textContent); })()"), 6)
+            page.wait_for_timeout(100)
+            page.evaluate("document.querySelector('form[data-form=\"expense\"]').requestSubmit()")
+            wait_until(lambda: page.evaluate("document.getElementById('sheet').hidden"), 2)
+            entry_a = page.evaluate("window.__bp.readOutbox().find(x => x.action === 'receipts.upload' && x.payload.expenseId === 'E002')")
+            chk.ok("11a A 업로드 대기 항목·opId별 Blob 키 영속화", bool(entry_a) and entry_a["opId"] and entry_a["opId"] in (entry_a.get("imageKey") or ""), entry_a)
+            # A 업로드 요청이 서버에서 지연 중임을 확인한 뒤 B를 큐에 넣는다
+            wait_until(lambda: len(mock.calls_of("receipts.upload")) > up_calls_before, 4, 0.03)
+            page.wait_for_timeout(60)
+            page.evaluate("window.__bp.setExpenseCardOpen('E002', true)"); page.wait_for_timeout(60)
+            page.click('[data-action="edit-expense"][data-id="E002"]'); page.wait_for_timeout(140)
+            page.locator("input[data-receipt-input]").first.set_input_files(str(r2))
+            wait_until(lambda: page.evaluate("(() => { const st = document.getElementById('ocr-status'); return st && /사진은 첨부|영수증에서 읽음|읽지 못|키를 설정/.test(st.textContent); })()"), 6)
+            page.wait_for_timeout(80)
+            page.evaluate("document.querySelector('form[data-form=\"expense\"]').requestSubmit()")
+            wait_until(lambda: page.evaluate("document.getElementById('sheet').hidden"), 2)
+            entry_b = page.evaluate("window.__bp.readOutbox().find(x => x.action === 'receipts.upload' && x.payload.expenseId === 'E002')")
+            op_b = entry_b["opId"] if entry_b else ""
+            blobs_ab = page.evaluate("""async (ops) => {
+                const out = {};
+                for (const k of ops) out[k] = !!(await window.__bp.idb.get(window.__bp.pendingReceiptImageKey('E002', k)));
+                return out;
+            }""", [entry_a["opId"], op_b])
+            chk.ok("11a B가 A 대기 항목을 교체하되 A·B 이미지는 opId별 키에 공존", bool(entry_b) and op_b != entry_a["opId"] and blobs_ab.get(entry_a["opId"]) and blobs_ab.get(op_b), (entry_a["opId"], op_b, blobs_ab))
+            def after_a_state():
+                return page.evaluate("""(opB) => {
+                    const e = window.__bp.store.expenses().find(x => x.id === 'E002');
+                    const out = window.__bp.readOutbox().filter(x => x.action === 'receipts.upload' && x.payload.expenseId === 'E002');
+                    return { rid: e && e.receipt && e.receipt.id, pending: e && e.receipt && e.receipt.pending, pop: e && e.receipt && e.receipt.pendingOpId,
+                             out: out.map(x => ({ opId: x.opId, baseFileId: x.payload.baseFileId, mode: x.payload.mode })) };
+                }""", op_b)
+            mid_state = wait_until(lambda: (lambda s: s if (s["rid"] and s["rid"] != base11 and s["pop"] == op_b and s["pending"] is True) else None)(after_a_state()), 5, 0.04)
+            blobs_mid = page.evaluate("(opB) => window.__bp.idb.get(window.__bp.pendingReceiptImageKey('E002', opB)).then(b => b ? b.size : 0).catch(() => 0)", op_b)
+            chk.ok("11a A 완료가 B pending을 해제하지 않음·B Blob 보존", bool(mid_state) and blobs_mid > 0, (mid_state, blobs_mid))
+            chk.ok("11a B의 baseFileId가 A의 새 파일로 이어짐(mode replace)", bool(mid_state) and any(o["opId"] == op_b and o["baseFileId"] == mid_state["rid"] and o["mode"] == "replace" for o in mid_state["out"]), mid_state)
+            wait_until(lambda: page.evaluate("window.__bp.readOutbox().length === 0 && window.__bp.bgState.inflight === 0"), 8)
+            mock.delays = {}
+            wait_inflight_done(page, 4)
+            fin11 = page.evaluate("window.__bp.store.expenses().find(x => x.id === 'E002').receipt")
+            uploads11 = mock.uploads_by_expense.get("E002", [])
+            chk.ok("11a A·B 교체 모두 성공 → 최종 파일 일치·pending 해제·A 파일 휴지통", bool(fin11) and fin11.get("pending") is False and fin11.get("id") != base11 and mock.expense_rows["E002"]["receipt_id"] == fin11.get("id") and len(uploads11) >= 2 and mock.files[uploads11[-2]]["trashed"] is True, (fin11, uploads11))
+            cur11 = fin11["id"]
+
+            # 11b. 오프라인 A→B 교체 대기 → 재시작 후 수동 재시도: B 이미지 보존·업로드 1회
+            mock.offline_all = True
+            page.evaluate("window.__bp.setExpenseCardOpen('E002', true)"); page.wait_for_timeout(80)
+            page.click('[data-action="edit-expense"][data-id="E002"]'); page.wait_for_timeout(160)
+            page.locator("input[data-receipt-input]").first.set_input_files(str(r3))
+            wait_until(lambda: page.evaluate("(() => { const st = document.getElementById('ocr-status'); return st && /사진은 첨부|영수증에서 읽음|읽지 못|키를 설정/.test(st.textContent); })()"), 6)
+            page.wait_for_timeout(80)
+            page.evaluate("document.querySelector('form[data-form=\"expense\"]').requestSubmit()")
+            wait_until(lambda: page.evaluate("document.getElementById('sheet').hidden"), 2)
+            wait_until(lambda: page.evaluate("window.__bp.readOutbox().some(x => x.action === 'receipts.upload' && x.payload.expenseId === 'E002' && x.lastError)"), 4)
+            wait_inflight_done(page, 4)
+            page.evaluate("window.__bp.setExpenseCardOpen('E002', true)"); page.wait_for_timeout(80)
+            page.click('[data-action="edit-expense"][data-id="E002"]'); page.wait_for_timeout(150)
+            page.locator("input[data-receipt-input]").first.set_input_files(str(r4))
+            wait_until(lambda: page.evaluate("(() => { const st = document.getElementById('ocr-status'); return st && /사진은 첨부|영수증에서 읽음|읽지 못|키를 설정/.test(st.textContent); })()"), 6)
+            page.wait_for_timeout(80)
+            page.evaluate("document.querySelector('form[data-form=\"expense\"]').requestSubmit()")
+            wait_until(lambda: page.evaluate("document.getElementById('sheet').hidden"), 2)
+            wait_until(lambda: page.evaluate("window.__bp.readOutbox().some(x => x.action === 'receipts.upload' && x.payload.expenseId === 'E002' && x.lastError)"), 4)
+            wait_inflight_done(page, 4)
+            b2 = page.evaluate("window.__bp.readOutbox().find(x => x.action === 'receipts.upload' && x.payload.expenseId === 'E002')")
+            b2_op = b2["opId"] if b2 else ""
+            b2_blob = page.evaluate("(op) => window.__bp.idb.get(window.__bp.pendingReceiptImageKey('E002', op)).then(b => b ? b.size : 0).catch(() => 0)", b2_op)
+            chk.ok("11b 오프라인 A→B 교체: 대기 항목 1개(B)·B 이미지 opId 키에 보존", bool(b2) and b2_blob > 0 and b2.get("imageKey", "").endswith(b2_op) and b2["payload"].get("baseFileId") == cur11, (b2 and {k: b2.get(k) for k in ("opId", "imageKey")}, b2_blob))
+            page.reload(); wait_boot(page); page.wait_for_timeout(500)
+            persisted = page.evaluate("""async (op) => {
+                const o = window.__bp.readOutbox().find(x => x.action === 'receipts.upload' && x.payload.expenseId === 'E002');
+                const e = window.__bp.store.expenses().find(x => x.id === 'E002');
+                const b = await window.__bp.idb.get(window.__bp.pendingReceiptImageKey('E002', op));
+                return { entry: o && { id: o.id, opId: o.opId, imageKey: o.imageKey, baseFileId: o.payload.baseFileId }, pending: e && e.receipt && e.receipt.pending, pop: e && e.receipt && e.receipt.pendingOpId, blob: b ? b.size : 0 };
+            }""", b2_op)
+            chk.ok("11b 재시작 후 B 대기 항목·pendingOpId·이미지 유지", persisted["entry"] and persisted["entry"]["opId"] == b2_op and persisted["pending"] is True and persisted["pop"] == b2_op and persisted["blob"] > 0, persisted)
+            mock.offline_all = False
+            up_before_b = len(mock.uploads_by_expense.get("E002", []))
+            open_tab(page, "settings")
+            page.evaluate("document.querySelector('details.acc-outbox').open = true"); page.wait_for_timeout(120)
+            page.click('[data-action="retry-outbox"][data-id="%s"]' % persisted["entry"]["id"])
+            wait_until(lambda: page.evaluate("window.__bp.readOutbox().length === 0 && window.__bp.bgState.inflight === 0"), 8)
+            wait_inflight_done(page, 4)
+            fin11b = page.evaluate("window.__bp.store.expenses().find(x => x.id === 'E002').receipt")
+            chk.ok("11b 재시작 후 수동 재시도 → B 이미지로 새 파일 확정(업로드 1회)", bool(fin11b) and fin11b.get("pending") is False and fin11b.get("id") != cur11 and len(mock.uploads_by_expense.get("E002", [])) == up_before_b + 1 and mock.expense_rows["E002"]["receipt_id"] == fin11b.get("id") and page.evaluate("window.__bp.readOutbox().length") == 0, (fin11b, up_before_b, len(mock.uploads_by_expense.get("E002", [])), page.evaluate("window.__bp.readOutbox().length")))
+            cur11b = fin11b["id"]
+
+            # 11c. 구버전 Apps Script 응답 {fileId: baseFileId, reused:true} 거부 → 이미지 보존·재시도 가능 실패
+            wait_synced(page, 6)
+            open_tab(page, "expense")
+            page.evaluate("window.__bp.ui.expensePeriod = '2026-12'; window.__bp.render();"); page.wait_for_timeout(120)
+            mock.legacy_receipt_ack = True
+            up_before_old = len(mock.uploads_by_expense.get("E002", []))
+            page.evaluate("window.__bp.setExpenseCardOpen('E002', true)"); page.wait_for_timeout(80)
+            page.click('[data-action="edit-expense"][data-id="E002"]'); page.wait_for_timeout(160)
+            page.locator("input[data-receipt-input]").first.set_input_files(str(r1))
+            wait_until(lambda: page.evaluate("(() => { const st = document.getElementById('ocr-status'); return st && /사진은 첨부|영수증에서 읽음|읽지 못|키를 설정/.test(st.textContent); })()"), 6)
+            page.wait_for_timeout(80)
+            page.evaluate("document.querySelector('form[data-form=\"expense\"]').requestSubmit()")
+            wait_until(lambda: page.evaluate("document.getElementById('sheet').hidden"), 2)
+            old_fail = wait_until(lambda: page.evaluate("window.__bp.readOutbox().find(x => x.action === 'receipts.upload' && x.payload.expenseId === 'E002' && x.lastError)"), 4)
+            wait_inflight_done(page, 4)
+            old_state = page.evaluate("""async (op) => {
+                const e = window.__bp.store.expenses().find(x => x.id === 'E002');
+                const b = await window.__bp.idb.get(window.__bp.pendingReceiptImageKey('E002', op));
+                return { receipt: e.receipt, blob: b ? b.size : 0 };
+            }""", old_fail["opId"] if old_fail else "")
+            chk.ok("11c 구버전 교체 응답은 거부 — 큐·pending·이미지 보존, 옛 ID로 성공 처리 안 함", bool(old_fail) and old_state["receipt"].get("pending") is True and old_state["receipt"].get("id") == cur11b and old_state["receipt"].get("pendingOpId") == old_fail["opId"] and old_state["blob"] > 0 and mock.expense_rows["E002"]["receipt_id"] == cur11b and len(mock.uploads_by_expense.get("E002", [])) == up_before_old, (old_fail, old_state, mock.expense_rows["E002"]["receipt_id"]))
+            chk.ok("11c 구버전 서버 오류 문구 재시도 가능 안내", "구버전" in (old_fail.get("lastError") or "") or "확인하지 못" in (old_fail.get("lastError") or ""), old_fail.get("lastError"))
+            legacy_ui = page.evaluate("window.__bp.readOutbox().length")
+            mock.legacy_receipt_ack = False
+            open_tab(page, "settings")
+            page.evaluate("document.querySelector('details.acc-outbox').open = true"); page.wait_for_timeout(120)
+            page.click('[data-action="retry-outbox"]')
+            wait_until(lambda: page.evaluate("window.__bp.readOutbox().length === 0 && window.__bp.bgState.inflight === 0"), 6)
+            wait_inflight_done(page, 4)
+            fin11c = page.evaluate("window.__bp.store.expenses().find(x => x.id === 'E002').receipt")
+            chk.ok("11c 서버 업데이트 후 같은 opId 재시도 → 새 파일 확정·pending 해제", legacy_ui == 1 and bool(fin11c) and fin11c.get("pending") is False and fin11c.get("id") != cur11b and mock.expense_rows["E002"]["receipt_id"] == fin11c.get("id"), fin11c)
+
+            # =========================================================
+            # 보완 2. 충돌 편집 보존 — 의존 영수증 차단·성공 건수 제외
+            # =========================================================
+            open_tab(page, "expense")
+            page.evaluate("window.__bp.ui.expensePeriod = '2026-12'; window.__bp.render();"); page.wait_for_timeout(120)
+            wait_synced(page, 6)
+            mock.offline_all = True
+            page.evaluate("window.__bp.setExpenseCardOpen('E003', true)"); page.wait_for_timeout(80)
+            page.click('[data-action="edit-expense"][data-id="E003"]'); page.wait_for_timeout(160)
+            page.locator("input[data-receipt-input]").first.set_input_files(str(r2))
+            wait_until(lambda: page.evaluate("(() => { const st = document.getElementById('ocr-status'); return st && /사진은 첨부|영수증에서 읽음|읽지 못|키를 설정/.test(st.textContent); })()"), 6)
+            page.fill("#exp-memo", "충돌지출")
+            page.evaluate("document.querySelector('form[data-form=\"expense\"]').requestSubmit()")
+            wait_until(lambda: page.evaluate("document.getElementById('sheet').hidden"), 2)
+            open_tab(page, "dues")
+            page.click('[data-action="add-payment"]'); page.wait_for_timeout(150)
+            page.click('.member-chip[data-id="M02"]')
+            page.fill("#pay-paid-at", "2026-12-21")
+            page.fill("#pay-amount", "5100")
+            page.fill("#pay-memo", "함께대기입금")
+            page.evaluate("document.querySelector('form[data-form=\"payment\"]').requestSubmit()")
+            wait_until(lambda: page.evaluate("document.getElementById('sheet').hidden"), 2)
+            wait_until(lambda: page.evaluate("window.__bp.readOutbox().length >= 3"), 4)
+            wait_inflight_done(page, 4)
+            mock.other_device_expense("E003", "다른기기최신", 50)
+            mock.offline_all = False
+            uploads_e3_before = len(mock.uploads_by_expense.get("E003", []))
+            done12 = page.evaluate("window.__bp.flushOutbox()")
+            page.wait_for_timeout(200)
+            out12 = page.evaluate("window.__bp.readOutbox()")
+            e3_srv = mock.expense_rows.get("E003", {}).get("memo")
+            pay12_ok = any(v.get("memo") == "함께대기입금" for v in mock.payments.values())
+            chk.ok("12 전체 재시도 성공 건수에서 충돌 제외(독립 입금 1건만 전송)", done12 == 1 and pay12_ok and len(out12) == 2, (done12, len(out12), pay12_ok))
+            eg = next((x for x in out12 if x["action"] == "expenses.save" and str(x["payload"].get("id")) == "E003"), None)
+            rg = next((x for x in out12 if x["action"] == "receipts.upload" and x["payload"].get("expenseId") == "E003"), None)
+            chk.ok("12 지출 저장 충돌 보존·의존 영수증 업로드 차단·최신 서버 유지", bool(eg) and eg.get("conflict") is True and eg["payload"].get("memo") == "충돌지출" and e3_srv == "다른기기최신" and bool(rg) and len(mock.uploads_by_expense.get("E003", [])) == uploads_e3_before, (eg and eg.get("conflict"), e3_srv, len(mock.uploads_by_expense.get("E003", []))))
+            open_tab(page, "settings")
+            page.evaluate("document.querySelector('details.acc-outbox').open = true"); page.wait_for_timeout(120)
+            chk.ok("12 설정 미전송 목록에 충돌 배지·충돌 건수 표시", "충돌" in page.inner_text("details.acc-outbox") and "충돌 1건" in page.inner_text("details.acc-outbox"), page.inner_text("details.acc-outbox")[:160].replace("\n", " | "))
+            page.evaluate("window.__bp.writeOutbox([]); window.__bp.updateSyncStatus();")
+            page.evaluate("window.__bp.refreshFromServer({quiet:true})"); page.wait_for_timeout(350)
+            wait_synced(page, 5)
+
+            # =========================================================
+            # 보완 3. 미전송 신규 지출·입금 삭제 병합 + 서버 삭제 리비전(NOT_FOUND 포함)
+            # =========================================================
+            # 13a 지출
+            open_tab(page, "expense")
+            page.evaluate("window.__bp.ui.expensePeriod = '2026-12'; window.__bp.render();"); page.wait_for_timeout(120)
+            mock.offline_all = True
+            page.click('[data-action="add-expense"]'); page.wait_for_timeout(180)
+            page.click("#expense-mode-toggle"); page.wait_for_timeout(120)
+            page.click('[data-action="exp-cat"][data-cat="general"]')
+            page.fill("#exp-vendor", "병합삭제가게")
+            page.fill("#exp-total", "4000")
+            page.evaluate("document.querySelector('form[data-form=\"expense\"]').requestSubmit()")
+            wait_until(lambda: page.evaluate("document.getElementById('sheet').hidden"), 2)
+            new_exp = wait_until(lambda: page.evaluate("window.__bp.store.expenses().find(e => e.vendor === '병합삭제가게')"), 3)
+            eid13 = new_exp["id"] if new_exp else ""
+            wait_until(lambda: page.evaluate("window.__bp.readOutbox().some(x => x.action === 'expenses.save' && x.payload.vendor === '병합삭제가게' && x.lastError)"), 4)
+            wait_inflight_done(page, 4)
+            page.evaluate("(id) => { window.__bp.setExpenseCardOpen(id, true); }", eid13)
+            page.wait_for_timeout(80)
+            page.click('[data-action="delete-expense"][data-id="%s"]' % eid13); page.wait_for_timeout(160)
+            page.click('[data-action="confirm-ok"]'); page.wait_for_timeout(180)
+            wait_until(lambda: page.evaluate("!window.__bp.store.expenses().some(e => e.id === '%s')" % eid13), 2)
+            out13a = page.evaluate("window.__bp.readOutbox()")
+            chk.ok("13a 미전송 신규 지출 삭제 → 대기 save와 병합(삭제 1건·rev 2)", len(out13a) == 1 and out13a[0]["action"] == "expenses.delete" and out13a[0]["payload"].get("id") == eid13 and out13a[0]["rev"] >= 2, out13a)
+            mock.offline_all = False
+            open_tab(page, "settings")
+            page.evaluate("document.querySelector('details.acc-outbox').open = true"); page.wait_for_timeout(120)
+            page.click('[data-action="retry-outbox"]')
+            wait_until(lambda: page.evaluate("window.__bp.readOutbox().length === 0 && window.__bp.bgState.inflight === 0"), 6)
+            wait_inflight_done(page, 4)
+            st13a = mock.op_state.get("expenses:" + eid13)
+            chk.ok("13a 행 없는 삭제(NOT_FOUND)도 서버 삭제 리비전 유지", st13a and st13a.get("rev") >= 2 and st13a.get("deleted") is True and eid13 not in mock.expense_rows, st13a)
+            delayed13a = mock.handle({"action": "expenses.save", "token": "test-token", "payload": {
+                "id": eid13, "date": "2026-12-22", "vendor": "병합삭제가게", "memo": "", "category": "general",
+                "menus": [{"name": "x", "qty": 1, "unitPrice": 4000, "discount": 0, "options": []}],
+                "deliveryFee": 0, "discount": 0, "discountApplied": False, "totalOnly": 0,
+                "opId": "delayed-save-13a", "rev": 1}})
+            chk.ok("13a 지연 도착한 save(rev 1)는 서버 삭제 리비전에 막혀 재생성 실패", delayed13a.get("ok") is False and delayed13a.get("error") == "STALE_REVISION" and eid13 not in mock.expense_rows, delayed13a)
+
+            # 13b 입금
+            open_tab(page, "dues")
+            page.evaluate("window.__bp.ui.duesPeriod = '2026-12'; window.__bp.render();"); page.wait_for_timeout(120)
+            mock.offline_all = True
+            page.click('[data-action="add-payment"]'); page.wait_for_timeout(160)
+            page.click('.member-chip[data-id="M02"]')
+            page.fill("#pay-paid-at", "2026-12-23")
+            page.fill("#pay-amount", "5500")
+            page.fill("#pay-memo", "병합삭제입금")
+            page.evaluate("document.querySelector('form[data-form=\"payment\"]').requestSubmit()")
+            wait_until(lambda: page.evaluate("document.getElementById('sheet').hidden"), 2)
+            new_pay = wait_until(lambda: page.evaluate("window.__bp.store.payments().find(p => p.memo === '병합삭제입금')"), 3)
+            pid13 = new_pay["id"] if new_pay else ""
+            wait_until(lambda: page.evaluate("window.__bp.readOutbox().some(x => x.action === 'payments.save' && x.payload.memo === '병합삭제입금' && x.lastError)"), 4)
+            wait_inflight_done(page, 4)
+            page.click('[data-action="delete-payment"][data-id="%s"]' % pid13); page.wait_for_timeout(160)
+            page.click('[data-action="confirm-ok"]'); page.wait_for_timeout(180)
+            wait_until(lambda: page.evaluate("!window.__bp.store.payments().some(p => p.id === '%s')" % pid13), 2)
+            out13b = page.evaluate("window.__bp.readOutbox()")
+            chk.ok("13b 미전송 신규 입금 삭제 → 대기 save와 병합(삭제 1건·rev 2)", len(out13b) == 1 and out13b[0]["action"] == "payments.delete" and out13b[0]["payload"].get("id") == pid13 and out13b[0]["rev"] >= 2, out13b)
+            mock.offline_all = False
+            open_tab(page, "settings")
+            page.evaluate("document.querySelector('details.acc-outbox').open = true"); page.wait_for_timeout(120)
+            page.click('[data-action="retry-outbox"]')
+            wait_until(lambda: page.evaluate("window.__bp.readOutbox().length === 0 && window.__bp.bgState.inflight === 0"), 6)
+            wait_inflight_done(page, 4)
+            st13b = mock.op_state.get("payments:" + pid13)
+            chk.ok("13b 입금도 행 없는 삭제 리비전 유지", st13b and st13b.get("rev") >= 2 and st13b.get("deleted") is True and pid13 not in mock.payments, st13b)
+            delayed13b = mock.handle({"action": "payments.save", "token": "test-token", "payload": {
+                "id": pid13, "memberId": "M02", "kind": "other", "paidAt": "2026-12-23", "amount": 5500,
+                "allocations": [], "memo": "병합삭제입금", "opId": "delayed-save-13b", "rev": 1}})
+            chk.ok("13b 지연 save(rev 1)는 입금 삭제 리비전에 막힘", delayed13b.get("ok") is False and delayed13b.get("error") == "STALE_REVISION" and pid13 not in mock.payments, delayed13b)
+
+            # 13c. ID 없는 회원 추가 응답 유실 → 같은 opId 재시도 중복 회원 없음
+            def lost_member_pred(action, payload):
+                return action in ("members.save", "members.v2.save") and payload.get("name") == "중복방지회원" and not payload.get("id")
+            mock.response_lost_pred = lost_member_pred
+            open_tab(page, "members")
+            page.click('[data-action="add-member"]'); page.wait_for_timeout(180)
+            page.fill("#new-member-name", "중복방지회원")
+            page.evaluate("document.querySelector('form[data-form=\"member-add\"]').requestSubmit()")
+            wait_until(lambda: page.evaluate("document.getElementById('sheet').hidden"), 2)
+            lost_m = wait_until(lambda: page.evaluate("window.__bp.readOutbox().find(x => x.action === 'members.save' && x.payload.name === '중복방지회원' && x.lastError)"), 4)
+            wait_inflight_done(page, 4)
+            chk.ok("13c 회원 추가 응답 유실: 서버엔 1명 생성·대기 항목 유지(요청 id 없음)", bool(lost_m) and "id" not in (lost_m.get("payload") or {}) and len([m for m in mock.members if m["name"] == "중복방지회원"]) == 1, (lost_m and lost_m.get("payload"), [m for m in mock.members if m["name"] == "중복방지회원"]))
+            mock.response_lost_pred = None
+            open_tab(page, "settings")
+            page.evaluate("document.querySelector('details.acc-outbox').open = true"); page.wait_for_timeout(120)
+            page.click('[data-action="retry-outbox"]')
+            wait_until(lambda: page.evaluate("window.__bp.readOutbox().length === 0 && window.__bp.bgState.inflight === 0"), 6)
+            page.wait_for_timeout(400); wait_inflight_done(page, 4)
+            dup_count = len([m for m in mock.members if m["name"] == "중복방지회원"])
+            chk.ok("13c 같은 opId 재시도 → 첫 할당 ID 반환, 회원 중복 생성 0", dup_count == 1 and len([m for m in page.evaluate("window.__bp.store.members()") if m["name"] == "중복방지회원"]) == 1, dup_count)
+            page.evaluate("window.__bp.refreshFromServer({quiet:true})"); page.wait_for_timeout(300)
+
+            # =========================================================
+            # 보완 4. 회원 로그 필터 — 로컬·수신·큐·전송 일관성
+            # =========================================================
+            migrated_logs = [
+                {"at": "2026-12-01T00:00:00.000Z", "type": "role", "text": "직책 변경: 단장 → 단장, 고문"},
+                {"at": "2026-12-03T00:00:00.000Z", "type": "info", "text": "이름 변경: 가 → 나"},
+                {"at": "2026-12-04T00:00:00Z", "type": "exemption", "text": "정기회비 면제 변경: 없음 → 2027-01~2027-02 면제"},
+                {"at": "2026-12-05T00:00:00Z", "type": "deactivate", "text": "비활성화 (2026-12-05 · 다음 달부터 정기회비 대상 제외)"},
+            ]
+            raw_logs = [
+                {"at": "2026-12-01T00:00:00.000Z", "type": "role", "text": "직책·파트 변경: 일렉 · 단장 → 단장 · 고문 · 일렉 · 트럼펫"},
+                {"at": "2026-12-02T00:00:00.000Z", "type": "role", "text": "직책·파트 변경: 일렉 → 드럼"},
+                {"at": "2026-12-03T00:00:00.000Z", "type": "info", "text": "이름 변경: 가 → 나"},
+                {"at": "2026-12-04T00:00:00Z", "type": "exemption", "text": "정기회비 면제 변경: 없음 → 2027-01~2027-02 면제"},
+                {"at": "2026-12-05T00:00:00Z", "type": "deactivate", "text": "비활성화 (2026-12-05 · 다음 달부터 정기회비 대상 제외)"},
+            ]
+            with mock.lock:
+                m02srv = next(m for m in mock.members if m["id"] == "M02")
+                m02srv["changeLogs"] = copy.deepcopy(migrated_logs)
+                mock.settings["memberLogs"] = {"M02": copy.deepcopy(migrated_logs)}
+            page.evaluate("""(raw) => {
+                const st = window.__bp.store;
+                const m = st.memberById('M02');
+                m.changeLogs = raw;
+                st.persist();
+            }""", raw_logs)
+            page.evaluate("window.__bp.refreshFromServer({quiet:true})"); page.wait_for_timeout(350)
+            synced4 = page.evaluate("""() => {
+                const m = window.__bp.store.memberById('M02');
+                return { logs: (m.changeLogs || []).map(x => ({ at: x.at, type: x.type, text: x.text })), role: m.role };
+            }""")
+            texts4 = [x["text"] for x in synced4["logs"]]
+            chk.ok("14 수신 동기화: 옛 파트 로그 제거·혼합 직책 변경 1회 보존·이름/면제/상태 보존", not any(("파트 변경" in t or "일렉 → 드럼" in t) for t in texts4) and sum(1 for t in texts4 if t.startswith("직책 변경: 단장 → 단장, 고문")) == 1 and any(t.startswith("이름 변경") for t in texts4) and any("면제" in t for t in texts4) and any(t.startswith("비활성화") for t in texts4), texts4)
+            chk.ok("14 현재 회원 파트(역할)는 보존", synced4["role"] == "일렉, 단장", synced4["role"])
+            open_tab(page, "members")
+            page.click('.member-row[data-id="M02"] .member-main'); page.wait_for_timeout(180)
+            page.fill("#mem-name", "김테스트수정1")
+            page.evaluate("document.querySelector('form[data-form=\"member-edit\"]').requestSubmit()")
+            wait_until(lambda: page.evaluate("document.getElementById('sheet').hidden"), 2)
+            wait_until(lambda: page.evaluate("window.__bp.readOutbox().length === 0 && window.__bp.bgState.inflight === 0"), 6)
+            wait_inflight_done(page, 4)
+            calls4 = [c for c in mock.calls_of("members.save") if c[2].get("id") == "M02"]
+            last4 = calls4[-1][2] if calls4 else {}
+            sent_texts4 = [x.get("text", "") for x in (last4.get("changeLogs") or [])]
+            chk.ok("14 회원 편집 전송 payload에 옛 파트 로그 없음·직책 변경 1회·이름 로그 보존", last4.get("id") == "M02" and not any(("파트 변경" in t or "일렉 → 드럼" in t) for t in sent_texts4) and sum(1 for t in sent_texts4 if t.startswith("직책 변경: 단장 → 단장, 고문")) == 1 and any(t.startswith("이름 변경") for t in sent_texts4), sent_texts4)
+            srv_texts4 = [x.get("text", "") for x in (m02srv.get("changeLogs") or [])]
+            chk.ok("14 편집 뒤 서버 회원 로그에도 파트 로그 복원 없음", not any(("파트 변경" in t or "일렉 → 드럼" in t) for t in srv_texts4), srv_texts4)
+            # 다른 동기화·두 번째 편집도 유지
+            page.evaluate("window.__bp.refreshFromServer({quiet:true})"); page.wait_for_timeout(300)
+            open_tab(page, "members")
+            page.click('.member-row[data-id="M02"] .member-main'); page.wait_for_timeout(180)
+            page.fill("#mem-name", "김테스트수정2")
+            page.evaluate("document.querySelector('form[data-form=\"member-edit\"]').requestSubmit()")
+            wait_until(lambda: page.evaluate("document.getElementById('sheet').hidden"), 2)
+            wait_until(lambda: page.evaluate("window.__bp.readOutbox().length === 0 && window.__bp.bgState.inflight === 0"), 6)
+            wait_inflight_done(page, 4)
+            srv_texts4b = [x.get("text", "") for x in (m02srv.get("changeLogs") or [])]
+            chk.ok("14 두 번째 동기화·편집 후에도 파트 로그 없음·직책 변경 1회", not any(("파트 변경" in t or "일렉 → 드럼" in t) for t in srv_texts4b) and sum(1 for t in srv_texts4b if t.startswith("직책 변경: 단장 → 단장, 고문")) == 1, srv_texts4b)
+            # 큐에 이미 들어가 있던 옛 로그 payload도 전송 직전 필터
+            page.evaluate("""(raw) => {
+                const st = window.__bp.store;
+                const m = st.memberById('M02');
+                window.__bp.enqueueOutbox('members.save', { id: 'M02', name: m.name, joined: m.joined, role: m.role, note: m.note || '', changeLogs: raw }, { opId: 'op-oldlog-queue' });
+                window.__bp.updateSyncStatus();
+            }""", raw_logs)
+            page.evaluate("window.__bp.refreshFromServer({quiet:true})"); page.wait_for_timeout(200)
+            open_tab(page, "settings")
+            page.evaluate("document.querySelector('details.acc-outbox').open = true"); page.wait_for_timeout(120)
+            page.click('[data-action="retry-outbox"]')
+            wait_until(lambda: page.evaluate("window.__bp.readOutbox().length === 0 && window.__bp.bgState.inflight === 0"), 6)
+            wait_inflight_done(page, 4)
+            calls4c = [c for c in mock.calls_of("members.save") if c[2].get("opId") == "op-oldlog-queue"]
+            sent4c = [x.get("text", "") for x in ((calls4c[-1][2].get("changeLogs") if calls4c else []) or [])]
+            chk.ok("14 큐에 남은 옛 로그 payload도 전송 직전 필터(파트 로그 없음)", bool(calls4c) and not any(("파트 변경" in t or "일렉 → 드럼" in t) for t in sent4c) and sum(1 for t in sent4c if t.startswith("직책 변경")) == 1, sent4c)
+            mig_prev = page.evaluate("""(raw) => {
+                const st = window.__bp.store;
+                const m = st.memberById('M02');
+                const saved = (m.changeLogs || []).slice();
+                m.changeLogs = raw.slice();
+                const pv = st.migrateMemberLogs({ apply: false });
+                const afterPreview = (m.changeLogs || []).length;
+                m.changeLogs = saved;
+                return { pv: { changed: pv.changed, removed: pv.removed, categories: pv.categories }, afterPreview, len: raw.length };
+            }""", raw_logs)
+            chk.ok("14 기기 마이그레이션 미리보기: 카테고리별 분리·이름/가입일 보존·미적용 시 원본 유지", mig_prev["pv"]["changed"] >= 1 and mig_prev["pv"]["categories"]["partOnlyRemoved"] == 1 and mig_prev["pv"]["categories"]["mixedConverted"] == 1 and mig_prev["pv"]["categories"]["nameJoinPreserved"] == 1 and mig_prev["afterPreview"] == mig_prev["len"], mig_prev)
+
+            # =========================================================
+            # 보완 7. 연도 전환(2027년 1월 + 캐시된 2026년 장부 → 2027년 장부 동기화)
+            # =========================================================
+            ctx3 = browser.new_context(viewport={"width": 390, "height": 844}, service_workers="block")
+            ctx3.add_init_script("""
+                (() => {
+                  const FIXED = new Date('2027-01-05T10:00:00+09:00').getTime();
+                  const RealDate = Date;
+                  class FakeDate extends RealDate {
+                    constructor(...args) { if (args.length === 0) super(FIXED); else super(...args); }
+                    static now() { return FIXED; }
+                  }
+                  window.Date = FakeDate;
+                })();
+            """)
+            page3 = ctx3.new_page()
+            page3.on("pageerror", lambda e: errors.append("ctx3:" + str(e)))
+            load_app(page3, base, mock_port)
+            p3_initial = page3.evaluate("({tab: window.__bp.ui.tab, home: window.__bp.ui.homePeriod, dues: window.__bp.ui.duesPeriod, expense: window.__bp.ui.expensePeriod, year: window.__bp.store.year(), cal: window.__bp.currentCalendarPeriod()})")
+            chk.ok("15 2027년 1월 + 캐시된 2026년 장부: 장부 연도 밖 달력 월은 유효 월(2026-12)로 고정", p3_initial["year"] == 2026 and p3_initial["home"] == "2026-12" and p3_initial["dues"] == "2026-12" and p3_initial["expense"] == "2026-12", p3_initial)
+            open_tab(page3, "dues")
+            chk.ok("15 화면 라벨도 기간에서 파생(2026년 12월)", "2026년 12월" in page3.inner_text(".month-nav-label"), page3.inner_text(".month-nav-label"))
+            # 2027년 장부 동기화
+            with mock.lock:
+                mock.meta["year"] = 2027
+                mock.payments["P202701"] = {"id": "P202701", "memberId": "M02", "kind": "other", "eventId": "", "paidAt": "2027-01-02", "amount": 40000, "allocations": [], "memo": "2027년 첫 입금"}
+            page3.evaluate("window.__bp.refreshFromServer({quiet:true})"); page3.wait_for_timeout(450)
+            p3_sync = page3.evaluate("({year: window.__bp.store.year(), home: window.__bp.ui.homePeriod, dues: window.__bp.ui.duesPeriod, expense: window.__bp.ui.expensePeriod, label: document.querySelector('.month-nav-label')?.innerText || ''})")
+            chk.ok("15 2027년 장부 동기화 후 기간이 새 장부 연도·달력 월(2027-01)로 함께 이동", p3_sync["year"] == 2027 and p3_sync["home"] == "2027-01" and p3_sync["dues"] == "2027-01" and p3_sync["expense"] == "2027-01", p3_sync)
+            open_tab(page3, "dues")
+            dues3 = page3.inner_text("#view")
+            dues3_stats = page3.evaluate("[...document.querySelectorAll('.stat-grid .stat')].map(s => s.innerText.replace(/\\n/g, ' '))")
+            chk.ok("15 회비 진입: '2027년 1월' 라벨·'2027년 전체 회비 수입 40,000원' 일치(2026년 1월 없음)", "2027년 1월" in page3.inner_text(".month-nav-label") and "2026년 1월" not in dues3 and any("2027년 전체 회비 수입" in s and "40,000원" in s for s in dues3_stats) and any("1월 전체 회비 수입" in s and "40,000원" in s for s in dues3_stats), dues3_stats)
+            # 탭 안 의도적 이동 보존 + 같은 장부 연도 재동기화에도 유지
+            page3.click('[data-action="month"][data-scope="dues"][data-dir="1"]'); page3.wait_for_timeout(120)
+            chk.ok("15 새 장부 연도 안에서 월 이동(2027-02) 유지", page3.evaluate("window.__bp.ui.duesPeriod") == "2027-02" and "2027년 2월" in page3.inner_text(".month-nav-label"))
+            page3.evaluate("window.__bp.refreshFromServer({quiet:true})"); page3.wait_for_timeout(350)
+            chk.ok("15 같은 장부 연도 재동기화는 의도적 탐색 월(2027-02)을 유지", page3.evaluate("window.__bp.ui.duesPeriod") == "2027-02", page3.evaluate("window.__bp.ui.duesPeriod"))
+            miss = page3.evaluate("""() => {
+                const st = window.__bp.store;
+                const savedYear = st.state.meta.year;
+                st.state.meta.year = null;
+                const explicit = window.__bp.periodForToday('2027-01-05', null);
+                const undef = window.__bp.periodForToday('2027-01-05', undefined);
+                const none = window.__bp.periodForToday('2027-01-05');
+                const ly = window.__bp.currentLedgerYear();
+                window.__bp.render();
+                const label = document.querySelector('.month-nav-label')?.innerText || '';
+                const persisted = window.__bp.syncPeriodsWithLedgerYear();
+                st.state.meta.year = savedYear;
+                window.__bp.render();
+                return { explicit, undef, none, ly, label, persisted };
+            }""")
+            chk.ok("15 장부 연도 미제공: 달력 월 그대로 명시 반환·라벨은 기간 연도로 표시(undefined 없음)", miss["explicit"] == "2027-01" and miss["undef"] == "2027-01" and miss["none"] == "2027-01" and miss["ly"] is None and "undefined" not in miss["label"] and "2027년 2월" in miss["label"] and miss["persisted"] is False, miss)
+            ctx3.close()
 
             # =========================================================
             # 회귀: 화면 넘침·페이지 오류

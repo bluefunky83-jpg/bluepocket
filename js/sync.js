@@ -7,6 +7,8 @@
  *  - 로그인 토큰은 api 모듈 메모리에만 있다.
  */
 
+import { sanitizeMemberChangeLogs } from './store.js';
+
 function hasOwn(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
 function hasItemDiscountModel(e) {
   return !!e && (e.menus || []).some((m) => m && hasOwn(m, 'discount') && m.discount !== undefined);
@@ -107,14 +109,14 @@ export function normalizeServerPayment(p) {
   return p;
 }
 
-/** 회원 변경 로그 합치기(같은 시각·내용은 한 번만, 시각 오름차순) */
+/** 회원 변경 로그 합치기(같은 시각·내용은 한 번만, 시각 오름차순)
+ * v0.4.11 보완: 기기 로그·서버 수신 로그 모두 같은 파트 로그 필터를 통과시켜
+ * 마이그레이션 뒤에도 옛 파트 변경 이력이 되살아나지 않게 한다. */
 export function mergeChangeLogs(a, b) {
   const seen = new Set();
   const out = [];
-  [...(a || []), ...(b || [])].forEach((x) => {
-    if (!x) return;
-    const entry = typeof x === 'string' ? { at: '', type: 'log', text: x } : { at: String(x.at || ''), type: String(x.type || 'log'), text: String(x.text || '') };
-    if (!entry.text) return;
+  [...sanitizeMemberChangeLogs(a).entries, ...sanitizeMemberChangeLogs(b).entries].forEach((entry) => {
+    if (!entry || !entry.text) return;
     const k = `${entry.at}|${entry.type}|${entry.text}`;
     if (seen.has(k)) return;
     seen.add(k);

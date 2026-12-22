@@ -41,15 +41,32 @@ const actionBar = document.getElementById('action-bar');
 const tabbar = document.getElementById('tabbar');
 
 const TABS = ['home', 'members', 'dues', 'expense', 'settings'];
-const Y = store.year();
-/** v0.4.11: 현재 달력 월을 장부 연도 안으로 맞춘다(연도 경계는 유효 월 1~12월로 고정). */
-function periodForToday(todayPeriod, ledgerYear = Y) {
-  const t = String(todayPeriod || '').slice(0, 7);
-  if (!/^\d{4}-\d{2}$/.test(t)) return `${ledgerYear}-12`;
-  if (t.slice(0, 4) === String(ledgerYear)) return t;
-  return t < `${ledgerYear}-01` ? `${ledgerYear}-01` : `${ledgerYear}-12`;
+/** v0.4.11 보완: 장부 연도를 고정 상수로 붙들지 않고 항상 현재 state(meta.year)에서 파생한다.
+ *  장부 연도가 없거나 잘못된 경우 null을 돌려 명시적으로 처리한다(암묵 2026년 가정 없음). */
+function currentLedgerYear() {
+  const raw = store.state && store.state.meta ? store.state.meta.year : undefined;
+  const y = Number(raw);
+  return Number.isInteger(y) && y >= 2000 && y <= 2999 ? y : null;
 }
-function currentCalendarPeriod() { return periodForToday(kstPeriod(), store.year()); }
+/** v0.4.11: 현재 달력 월을 장부 연도 안으로 맞춘다(연도 경계는 유효 월 1~12월로 고정).
+ *  ledgerYear 인자가 없으면 현재 state의 장부 연도를 쓰고, 명시적으로 null/빈 값이면 장부 연도 미제공으로 보고
+ *  달력 월을 그대로 돌려준다. */
+function periodForToday(todayPeriod, ledgerYear) {
+  const t = String(todayPeriod || '').slice(0, 7);
+  let ly = null;
+  if (arguments.length >= 2) {
+    const n = Number(ledgerYear);
+    if (ledgerYear !== null && ledgerYear !== undefined && ledgerYear !== '' && Number.isInteger(n) && n >= 2000 && n <= 2999) ly = String(n);
+  } else {
+    const n = currentLedgerYear();
+    ly = n != null ? String(n) : null;
+  }
+  if (!/^\d{4}-\d{2}$/.test(t)) return ly ? `${ly}-12` : '';
+  if (!ly) return t; /* 장부 연도 미제공: 달력 월을 그대로 사용 */
+  if (t.slice(0, 4) === ly) return t;
+  return t < `${ly}-01` ? `${ly}-01` : `${ly}-12`;
+}
+function currentCalendarPeriod() { return periodForToday(kstPeriod(), currentLedgerYear()); }
 const NOW_PERIOD = currentCalendarPeriod();
 
 const ui = {
@@ -300,8 +317,12 @@ function receiptCacheKey(expenseId, receipt) {
   const fileId = receipt && receipt.id ? String(receipt.id) : 'local';
   return `r2:${receiptCtxId()}:${fileId}:${String(expenseId)}`;
 }
-function pendingReceiptImageKey(expenseId) {
-  return `pending:${receiptCtxId()}:${String(expenseId)}`;
+/** v0.4.11 보완: 대기 영수증 이미지는 작업(opId)별 키에 따로 저장한다.
+ *  같은 지출에 교체가 연달아 대기해도 앞선 작업의 완료가 뒤 작업의 이미지를 지우지 않는다.
+ *  opId 없는 예전(v0.4.10 이하) 대기 항목은 공유 키를 그대로 읽는다. */
+function pendingReceiptImageKey(expenseId, opId) {
+  const base = `pending:${receiptCtxId()}:${String(expenseId)}`;
+  return opId ? `${base}:${String(opId)}` : base;
 }
 function dataUrlToBlob(dataUrl) {
   const s = String(dataUrl || '');
@@ -323,7 +344,10 @@ function recordReceiptMetric(entry) {
 async function findCachedReceiptBlob(expenseId, receipt) {
   const keys = [];
   /* 대기 중(새 사진·교체 사진)이면 새 pending 이미지를 먼저 보여 준다(기존 서버 파일 캐시보다 우선). */
-  if (receipt && receipt.pending) keys.push(pendingReceiptImageKey(expenseId));
+  if (receipt && receipt.pending) {
+    if (receipt.pendingOpId) keys.push(pendingReceiptImageKey(expenseId, receipt.pendingOpId));
+    keys.push(pendingReceiptImageKey(expenseId));
+  }
   if (receipt) keys.push(receiptCacheKey(expenseId, receipt));
   keys.push(pendingReceiptImageKey(expenseId));
   /* v0.4.8 이전에 기기에만 저장된 로컬 영수증만 예전 키(expenseId)를 읽는다. 서버 영수증에는 쓰지 않는다. */
@@ -481,7 +505,9 @@ function normalizeOutboxEntry(x, i = 0) {
     attempts: Number(x.attempts) || 0,
     lastError: x.lastError || '',
     lastAttemptAt: x.lastAttemptAt || '',
-    imageKey: x.imageKey || (x.action === 'receipts.upload' ? pendingReceiptImageKey(x.payload && x.payload.expenseId) : ''),
+    conflict: !!x.conflict,
+    conflictAt: x.conflictAt || '',
+    imageKey: x.imageKey || (x.action === 'receipts.upload' ? pendingReceiptImageKey(x.payload && x.payload.expenseId, legacy ? '' : opId) : ''),
   };
 }
 function readOutbox() {
@@ -542,7 +568,7 @@ function outboxKeyOf(action, payload) {
  * 같은 레코드의 대기 항목은 최신 payload + 새 opId + 높은 rev로 교체한다.
  */
 function enqueueOutbox(action, payload, opts = {}) {
-  const list = readOutbox();
+  let list = readOutbox();
   const key = outboxKeyOf(action, payload);
   const meta = outboxActionMeta(action, payload);
   const now = new Date().toISOString();
@@ -559,8 +585,27 @@ function enqueueOutbox(action, payload, opts = {}) {
     amount: opts.amount != null ? opts.amount : meta.amount,
     summary: opts.summary != null ? opts.summary : meta.summary,
     at: now, attempts: 0, lastError: opts.lastError || '', lastAttemptAt: opts.lastError ? now : '',
-    imageKey: opts.imageKey || (action === 'receipts.upload' ? pendingReceiptImageKey(payload && payload.expenseId) : ''),
+    conflict: false,
+    imageKey: opts.imageKey || (action === 'receipts.upload' ? pendingReceiptImageKey(payload && payload.expenseId, opts.legacy ? '' : opId) : ''),
   };
+  /* v0.4.11 보완: 같은 레코드의 대기 중 save(새 지출·신규 입금)가 아직 전송 전이면 삭제와 병합한다.
+     삭제(rev 2)만 보내고 save(rev 1)가 뒤따라 행을 다시 만들지 않게 하며, 지출이면 딸린 영수증 대기 항목도 정리한다. */
+  if (action === 'expenses.delete' || action === 'payments.delete') {
+    const prefix = action.split('.')[0];
+    const targetId = String((payload && payload.id) || '');
+    const dropKeys = [];
+    list = list.filter((x) => {
+      if (!x || !x.payload) return true;
+      const saveHit = x.action === prefix + '.save' && String(x.payload.id || '') === targetId;
+      const recHit = action === 'expenses.delete' && x.action === 'receipts.upload' && String(x.payload.expenseId || '') === targetId;
+      if (saveHit || recHit) {
+        if (recHit && x.imageKey) dropKeys.push(x.imageKey);
+        return false;
+      }
+      return true;
+    });
+    dropKeys.forEach((k) => { try { idb.del(k).catch(() => {}); } catch (e) {} });
+  }
   const replaceable = /^(payments\.(save|delete)|expenses\.(save|delete)|events\.(save|delete)|members\.(save|v2\.save|leave|approve)|notices\.(save|delete)|bankAlerts\.(save|delete)|dues\.save|receipts\.upload)$/.test(action);
   const idx = replaceable ? list.findIndex((x) => outboxKeyOf(x.action, x.payload) === key) : -1;
   if (idx >= 0) {
@@ -638,12 +683,17 @@ async function transmitOutboxEntry(entryId, opId, opts = {}) {
     return Object.assign({ ok: true }, res || {});
   } catch (e) {
     if (e && e.code === 'STALE_REVISION') {
-      /* 서버에 더 최신 저장이 있어 이 구버전 작업은 적용하지 않는다 — 재시도 목록에서 정리. */
+      /* v0.4.11 보완: 서버에 더 최신 저장이 있어 이 구버전 편집은 반영되지 않았다.
+         항목을 지우거나 성공으로 넘기지 않고, 검토할 충돌 상태로 보존한다.
+         성공 건수에서 제외되고 딸린 영수증 업로드도 차단된다. 최신 서버 데이터는 덮지 않는다. */
       const cur = readOutbox();
       const still = cur.find((x) => x.id === entryId);
-      if (still && still.opId === entry.opId) writeOutbox(cur.filter((x) => x.id !== entryId));
+      if (still && still.opId === entry.opId) {
+        markOutboxConflict(still, e);
+        try { writeOutbox(cur); } catch (e2) {}
+      }
       updateSyncStatus();
-      return { ok: true, stale: true };
+      return { ok: false, conflict: true, stale: true, error: (still && still.lastError) || '충돌: 서버에 더 최신 저장이 있습니다', entry: still || entry };
     }
     if (e && e.tokenRejected) ui.sync.error = '총무 토큰이 맞지 않습니다. 설정을 확인해 주세요.';
     const cur = readOutbox();
@@ -699,12 +749,70 @@ async function serverWrite(action, payload) {
 
 async function ensureReceiptBlobForEntry(entry) {
   const expenseId = entry.payload && entry.payload.expenseId;
-  const keys = [entry.imageKey || pendingReceiptImageKey(expenseId), pendingReceiptImageKey(expenseId)];
-  if (expenseId) keys.push(String(expenseId));
+  const keys = [];
+  if (entry.imageKey) keys.push(entry.imageKey);
+  if (expenseId) {
+    keys.push(pendingReceiptImageKey(expenseId, entry.opId));
+    keys.push(pendingReceiptImageKey(expenseId));
+    keys.push(String(expenseId));
+  }
   for (const key of keys) {
     try { const blob = await idb.get(key); if (blob) return blob; } catch (e) {}
   }
   return null;
+}
+/** 대기 기록 하나를 서버로 보낸다. 성공 확인 뒤에만 호출부가 목록에서 지운다. */
+function receiptAckError(message, code) {
+  const err = new Error(message);
+  err.code = code || 'RECEIPT_ACK_INVALID';
+  return err;
+}
+/** v0.4.11 보완: 서버 응답이 교체/재사용 계약을 실제로 확인했는지 검증한다.
+ *  구버전 Apps Script는 교체 요청에 {fileId: baseFileId, reused: true}를 돌려주는데, 이걸 성공으로 받으면
+ *  큐를 지우고 새 이미지를 옛 ID 캐시에 덮는다. 확인되지 않은 응답은 재시도 가능한 실패로 남긴다. */
+function validateReceiptAck(entry, res) {
+  const payload = entry.payload || {};
+  const mode = payload.mode || (payload.baseFileId ? 'replace' : 'initial');
+  const baseId = payload.baseFileId != null ? String(payload.baseFileId) : '';
+  const fileId = res && res.fileId ? String(res.fileId) : '';
+  if (!res || typeof res !== 'object' || !fileId) {
+    throw receiptAckError('영수증 업로드 응답에 파일 ID가 없습니다. 이미지는 기기에 보관 중입니다.');
+  }
+  if (res.opId != null && String(res.opId) !== String(entry.opId)) {
+    throw receiptAckError('영수증 작업 ID가 일치하지 않습니다. 구버전 Apps Script일 수 있습니다. 이미지는 기기에 보관 중이며 서버 업데이트 후 재시도할 수 있습니다.', 'RECEIPT_ACK_MISMATCH');
+  }
+  if (res.reused) {
+    /* 같은 작업 재시도 재사용은 opId가 정확히 일치해야 성공으로 본다. */
+    if (!res.opId || String(res.opId) !== String(entry.opId)) {
+      throw receiptAckError('서버가 영수증 교체를 확인하지 못했습니다(구버전 Apps Script). 이미지는 기기에 보관 중이며 서버 업데이트 후 재시도할 수 있습니다.', 'RECEIPT_ACK_LEGACY');
+    }
+    if (mode === 'replace' && baseId && fileId === baseId) {
+      throw receiptAckError('서버가 새 영수증 파일을 확인하지 못했습니다(구버전 Apps Script). 이미지는 기기에 보관 중이며 서버 업데이트 후 재시도할 수 있습니다.', 'RECEIPT_ACK_LEGACY');
+    }
+    return;
+  }
+  /* 새 파일 응답: 교체라면 기존 파일 ID와 다른 새 ID여야 한다. */
+  if (mode === 'replace' && baseId && fileId === baseId) {
+    throw receiptAckError('영수증 교체가 새 파일 ID로 확인되지 않았습니다. 이미지는 기기에 보관 중입니다.', 'RECEIPT_ACK_INVALID');
+  }
+}
+/** 앞선 영수증 작업 A가 완료됐을 때, 뒤에 대기 중인 교체 B의 baseFileId를 A의 새 파일로 이어 준다. */
+function reconcileReceiptSuccessor(expenseId, completedOpId, newFileId, prevIds) {
+  const list = readOutbox();
+  let changed = false;
+  const prevSet = new Set((prevIds || []).filter(Boolean).map(String));
+  const next = list.map((x) => {
+    if (x.action !== 'receipts.upload' || x.opId === completedOpId) return x;
+    if (String((x.payload && x.payload.expenseId) || '') !== String(expenseId)) return x;
+    const base = x.payload.baseFileId != null ? String(x.payload.baseFileId) : '';
+    if (base === String(newFileId)) return x;
+    if (base === '' || prevSet.has(base)) {
+      x.payload = Object.assign({}, x.payload, { baseFileId: newFileId, mode: 'replace' });
+      changed = true;
+    }
+    return x;
+  });
+  if (changed) { try { writeOutbox(next); } catch (e) {} }
 }
 /** 대기 기록 하나를 서버로 보낸다. 성공 확인 뒤에만 호출부가 목록에서 지운다. */
 async function postOutboxEntry(entry) {
@@ -727,6 +835,10 @@ async function postOutboxEntry(entry) {
     sendPayload = JSON.parse(JSON.stringify(payload));
     if (entry.opId) sendPayload.opId = entry.opId;
     if (entry.rev != null) sendPayload.rev = entry.rev;
+    /* v0.4.11 보완: 예전에 큐에 들어간 회원 변경 로그도 같은 필터를 통과시켜 보낸다. */
+    if ((entry.action === 'members.save' || entry.action === 'members.v2.save') && Array.isArray(sendPayload.changeLogs)) {
+      sendPayload.changeLogs = store.sanitizeMemberChangeLogs(sendPayload.changeLogs).entries.slice(-200);
+    }
   }
   let res;
   try {
@@ -737,12 +849,17 @@ async function postOutboxEntry(entry) {
     }
     throw e;
   }
-  if (entry.action === 'receipts.upload' && res && res.fileId) {
+  if (entry.action === 'receipts.upload') {
+    /* 응답을 검증하기 전에는 메타·캐시·pending 상태를 절대 바꾸지 않는다. */
+    validateReceiptAck(entry, res);
     const expenseId = payload.expenseId;
     const cur = store.expenses().find((e) => e.id === expenseId);
     const prev = (cur && cur.receipt) || {};
+    const pendingOpId = prev.pendingOpId ? String(prev.pendingOpId) : '';
+    /* 뒤에 대기 중인 교체 B가 있으면 이 작업 A는 B의 pending 상태를 건드리지 않는다. */
+    const newerPending = !!(prev.pending && pendingOpId && pendingOpId !== entry.opId);
     const oldId = prev.id ? String(prev.id) : '';
-    if (cur) {
+    if (cur && !newerPending) {
       const nextReceipt = Object.assign({}, prev, {
         id: res.fileId, uploaded: true, localOnly: false, pending: false,
         width: prev.width || payload.width || null,
@@ -753,13 +870,23 @@ async function postOutboxEntry(entry) {
       });
       delete nextReceipt.pendingOpId; delete nextReceipt.prevFileId;
       store.attachReceipt(expenseId, nextReceipt);
+    } else if (cur && newerPending) {
+      /* A 완료 시점에 B가 아직 대기 중: B의 pending 플래그·메타·이미지는 보존하고
+         서버 참조만 A의 새 파일로 갱신한다. B의 baseFileId는 A의 새 파일로 이어 준다. */
+      const nextReceipt = Object.assign({}, prev, { id: res.fileId, uploaded: true, localOnly: false, prevFileId: res.fileId });
+      store.attachReceipt(expenseId, nextReceipt);
+      const prevIds = [oldId, payload.baseFileId != null ? String(payload.baseFileId) : '', prev.prevFileId ? String(prev.prevFileId) : ''];
+      reconcileReceiptSuccessor(expenseId, entry.opId, res.fileId, prevIds);
     }
     try { await idb.put(receiptCacheKey(expenseId, { id: res.fileId }), receiptBlob); } catch (e) {}
-    try { await idb.del(entry.imageKey || pendingReceiptImageKey(expenseId)); } catch (e) {}
+    /* 이 작업이 소유한 대기 이미지만 지운다(다른 opId의 이미지는 보존). */
+    try { await idb.del(entry.imageKey || pendingReceiptImageKey(expenseId, entry.opId)); } catch (e) {}
+    if (!newerPending) { try { await idb.del(pendingReceiptImageKey(expenseId)); } catch (e) {} }
     /* 교체 확정: 구 파일 캐시(파일ID 포함 키)를 무효화한다. 다른 기기는 새 fileId 키로 받는다. */
     const oldIds = new Set();
     if (oldId && oldId !== res.fileId) oldIds.add(oldId);
     if (res.replacedFileId && res.replacedFileId !== res.fileId) oldIds.add(String(res.replacedFileId));
+    if (payload.baseFileId && String(payload.baseFileId) !== res.fileId) oldIds.add(String(payload.baseFileId));
     for (const oid of oldIds) {
       try { await idb.del(receiptCacheKey(expenseId, { id: oid })); } catch (e) {}
     }
@@ -768,24 +895,42 @@ async function postOutboxEntry(entry) {
   }
   return { ok: true, result: res, fileId: res && res.fileId };
 }
+
 function markOutboxFailure(entry, err) {
   entry.attempts = (Number(entry.attempts) || 0) + 1;
   entry.lastAttemptAt = new Date().toISOString();
   entry.lastError = (err && (err.message || err.code)) || '전송 실패';
   return entry;
 }
+/** v0.4.11 보완: 서버가 더 최신 저장을 갖고 있어 거절된 편집을 충돌 상태로 보존한다. */
+function markOutboxConflict(entry, err) {
+  entry.attempts = (Number(entry.attempts) || 0) + 1;
+  entry.lastAttemptAt = new Date().toISOString();
+  entry.conflict = true;
+  entry.conflictAt = entry.lastAttemptAt;
+  entry.lastError = '충돌: 서버에 더 최신 저장이 있어 이 편집은 반영하지 않았습니다. 내용을 확인해 주세요.';
+  return entry;
+}
 
-/** 대기 기록을 순서대로 전부 보낸다(수동 전체 재시도). 성공한 것만 목록에서 지운다. 서버 성공 확인 후에만 제거. */
+/** 대기 기록을 순서대로 전부 보낸다(수동 전체 재시도). 성공한 것만 목록에서 지우고 충돌 건은 성공 건수에서 제외한다. */
 async function flushOutbox() {
   if (!CONNECTED || !api) return 0;
   return runInBackgroundTask(async () => {
     let done = 0;
+    const seen = new Set();
     while (true) {
       const list = readOutbox();
-      if (!list.length) break;
-      const entry = list[0];
+      const entry = list.find((x) => !seen.has(x.id) && !x.conflict);
+      if (!entry) break;
+      seen.add(entry.id);
+      /* 의존 지출 저장이 아직 남아 있으면(충돌 포함) 영수증은 보내지 않는다. */
+      if (entry.action === 'receipts.upload') {
+        const dep = list.find((x) => x.action === 'expenses.save' && String(x.payload && x.payload.id) === String(entry.payload.expenseId));
+        if (dep) continue;
+      }
       const res = await transmitOutboxEntry(entry.id, entry.opId);
       if (res && res.ok) { done += 1; continue; }
+      if (res && res.conflict) continue; /* 충돌 보존·성공 건수 제외 */
       break;
     }
     updateSyncStatus();
@@ -811,7 +956,8 @@ async function retryOutboxEntry(id) {
       }
     }
     const res = await transmitOutboxEntry(entry.id, entry.opId);
-    return res && res.ok ? Object.assign({ ok: true }, res) : { ok: false, error: (res && res.error) || '전송 실패' };
+    if (res && res.ok) return Object.assign({ ok: true }, res);
+    return { ok: false, conflict: !!(res && res.conflict), stale: !!(res && res.stale), error: (res && res.error) || '전송 실패' };
   });
 }
 
@@ -842,6 +988,7 @@ async function refreshFromServer({ quiet = false } = {}) {
     if (next.settings) delete next.settings.opState;
     store.replaceState(next);
     ensureTreasurerSession();
+    syncPeriodsWithLedgerYear();
     noteServerSuccess();
     if (!quiet) toast('구글 시트와 동기화했습니다');
     syncBusy = false;
@@ -1005,12 +1152,13 @@ function renderOutboxListHtml() {
       <div class="outbox-main">
         <span class="outbox-top">
           <span class="badge ${outboxBadgeClass(e.kind)}">${esc(e.kindLabel || '전송')}</span>
+          ${e.conflict ? '<span class="badge badge-warn">충돌</span>' : ''}
           ${e.amount != null && Number.isFinite(Number(e.amount)) ? `<b class="num outbox-amt">${money(e.amount)}</b>` : ''}
           <span class="hint">${esc(fmtStamp(e.at))}</span>
         </span>
         <span class="outbox-sub">${esc(e.summary || '')}${e.attempts ? ` · 시도 ${e.attempts}회` : ''}${e.lastError ? ` · <span class="neg">${esc(e.lastError)}</span>` : ''}</span>
       </div>
-      <button type="button" class="btn btn-ghost btn-sm" data-action="retry-outbox" data-id="${esc(e.id)}">재시도</button>
+      <button type="button" class="btn btn-ghost btn-sm" data-action="retry-outbox" data-id="${esc(e.id)}">${e.conflict ? '충돌 확인' : '재시도'}</button>
     </div>`).join('');
 }
 function refreshOutboxUI() {
@@ -1018,7 +1166,10 @@ function refreshOutboxUI() {
   const countEl = document.getElementById('outbox-count');
   if (countEl) countEl.textContent = list.length ? `${list.length}건` : '없음';
   const summaryEl = document.getElementById('outbox-acc-state');
-  if (summaryEl) summaryEl.textContent = list.length ? `미전송 ${list.length}건 · 실패 사유 확인 후 재시도` : '없음 · 모두 전송됨';
+  const conflictCount = list.filter((x) => x.conflict).length;
+  if (summaryEl) summaryEl.textContent = list.length
+    ? `미전송 ${list.length}건${conflictCount ? ` · 충돌 ${conflictCount}건` : ''} · 실패 사유 확인 후 재시도`
+    : '없음 · 모두 전송됨';
   const listEl = document.getElementById('outbox-list');
   if (listEl) listEl.innerHTML = renderOutboxListHtml();
   const allBtn = document.getElementById('outbox-flush-all');
@@ -1214,7 +1365,7 @@ function openMemberAddSheet() {
   const html = `
     <form data-form="member-add">
       <div class="field"><label for="new-member-name">이름</label><input type="text" id="new-member-name" name="name" required></div>
-      <div class="field"><label for="new-member-joined">가입일</label><input type="date" id="new-member-joined" name="joined" value="${NOW_PERIOD}-01" required>
+      <div class="field"><label for="new-member-joined">가입일</label><input type="date" id="new-member-joined" name="joined" value="${currentCalendarPeriod()}-01" required>
         <span class="hint">가입일이 속한 달부터 정기회비 대상이 됩니다.</span></div>
       ${roleEditorHtml(null)}
       <div class="field"><label for="new-member-memo">메모</label><input type="text" id="new-member-memo" name="note"></div>
@@ -1244,7 +1395,11 @@ function memberServerPayload(m) {
     exemptPeriods: Array.isArray(m.exemptPeriods) ? m.exemptPeriods : [],
     exemptCell: store.exemptionCell(m),
   };
-  if (Array.isArray(m.changeLogs) && m.changeLogs.length) payload.changeLogs = m.changeLogs.slice(-200);
+  /* v0.4.11 보완: 전송 직전에도 같은 필터를 적용해 옛 파트 로그가 서버로 돌아가지 않게 한다. */
+  if (Array.isArray(m.changeLogs) && m.changeLogs.length) {
+    const filtered = store.sanitizeMemberChangeLogs(m.changeLogs).entries.slice(-200);
+    if (filtered.length) payload.changeLogs = filtered;
+  }
   return payload;
 }
 
@@ -1288,7 +1443,7 @@ function openDuesInfoSheet() {
       </span>
     </div>`).join('') : '<div class="empty">정기회비를 변경한 기록이 없습니다.</div>';
   const html = `<div class="dues-info-head">
-      <div class="kv"><dt>${Y}년 ${Number(nowPeriod.slice(5))}월 정기회비</dt><dd class="num dues-info-amt">${money(cur)}</dd></div>
+      <div class="kv"><dt>${nowPeriod.slice(0, 4)}년 ${Number(nowPeriod.slice(5))}월 정기회비</dt><dd class="num dues-info-amt">${money(cur)}</dd></div>
     </div>
     <div class="card">
       <div class="dues-rule-head"><span>적용 시작월</span><span>월 정기회비</span></div>
@@ -1366,6 +1521,7 @@ function openEventDetailSheet(eventId) {
 
 function render() {
   ensureTreasurerSession();
+  syncPeriodsWithLedgerYear();
   gate.hidden = true;
   blocked.hidden = true;
   app.hidden = false;
@@ -1422,7 +1578,9 @@ function shiftMonthPeriod(scope, dir) {
   const keyP = monthPeriodKey(scope);
   const p = String(ui[keyP] || '');
   const y = Number(p.slice(0, 4)); const m = Number(p.slice(5, 7));
-  if (y !== Number(store.year()) || !(m >= 1 && m <= 12)) return false;
+  if (!(y >= 2000 && y <= 2999) || !(m >= 1 && m <= 12)) return false;
+  const ly = currentLedgerYear();
+  if (ly != null && y !== ly) return false;
   if (dir < 0 && m <= 1) return false;
   if (dir > 0 && m >= 12) return false;
   const nm = m + dir;
@@ -1430,12 +1588,25 @@ function shiftMonthPeriod(scope, dir) {
   return true;
 }
 
+/** v0.4.11 보완: 장부 연도가 바뀌면(동기화로 새 연도 장부를 받으면) 장부 연도 밖 기간을 현재 달력 월로 맞춘다.
+ *  같은 장부 연도 안에서 사용자가 의도적으로 옮긴 기간은 그대로 둔다. 장부 연도가 없으면 임의 보정하지 않는다. */
+function syncPeriodsWithLedgerYear() {
+  const ly = currentLedgerYear();
+  if (ly == null) return false;
+  let changed = false;
+  ['homePeriod', 'duesPeriod', 'expensePeriod'].forEach((k) => {
+    if (String(ui[k] || '').slice(0, 4) !== String(ly)) { ui[k] = currentCalendarPeriod(); changed = true; }
+  });
+  return changed;
+}
+
 function monthNav(scope) {
   const p = scope === 'home' ? ui.homePeriod : (scope === 'dues' ? ui.duesPeriod : ui.expensePeriod);
   const m = Number(p.slice(5));
+  const yLabel = /^\d{4}/.test(String(p)) ? p.slice(0, 4) : '';
   return `<div class="month-nav month-nav-mini" data-month-nav="${scope}">
     <button type="button" class="icon-btn icon-btn-sm" data-action="month" data-scope="${scope}" data-dir="-1" ${m > 1 ? '' : 'disabled'} aria-label="이전 달">${ic(I.chevL)}</button>
-    <div class="month-nav-label">${Y}년 ${m}월</div>
+    <div class="month-nav-label">${yLabel ? `${yLabel}년 ` : ''}${m}월</div>
     <button type="button" class="icon-btn icon-btn-sm" data-action="month" data-scope="${scope}" data-dir="1" ${m < 12 ? '' : 'disabled'} aria-label="다음 달">${ic(I.chevR)}</button>
   </div>`;
 }
@@ -2526,7 +2697,10 @@ function openReceiptView(expenseId) {
        교체·업로드 대기 중이면 새 pending 이미지를 먼저 보여 준다. */
     try {
       let blob = null;
-      if (r.pending) { try { blob = await idb.get(pendingReceiptImageKey(expenseId)); } catch (err) {} }
+      if (r.pending) {
+        if (r.pendingOpId) { try { blob = await idb.get(pendingReceiptImageKey(expenseId, r.pendingOpId)); } catch (err) {} }
+        if (!blob) { try { blob = await idb.get(pendingReceiptImageKey(expenseId)); } catch (err) {} }
+      }
       if (!blob) blob = await idb.get(receiptCacheKey(expenseId, r));
       if (blob) { url = URL.createObjectURL(blob); source = r.pending ? 'local' : 'cache'; bytes = blob.size || bytes; }
     } catch (err) {}
@@ -2938,11 +3112,20 @@ document.addEventListener('click', async (e) => {
       /* 기기에서 먼저 삭제하고 화면을 바로 갱신한다. 서버 삭제는 뒤에서 진행한다. */
       const prevReceipt = exp.receipt;
       store.removeExpense(id);
-      if (prevReceipt) idb.del(receiptCacheKey(id, prevReceipt)).catch(() => {});
+      if (prevReceipt) {
+        idb.del(receiptCacheKey(id, prevReceipt)).catch(() => {});
+        if (prevReceipt.pendingOpId) idb.del(pendingReceiptImageKey(id, prevReceipt.pendingOpId)).catch(() => {});
+      }
       idb.del(pendingReceiptImageKey(id)).catch(() => {});
       idb.del(String(id)).catch(() => {});
       try {
-        const rest = readOutbox().filter((x) => !(x.action === 'receipts.upload' && String(x.payload && x.payload.expenseId) === String(id)));
+        const removedRec = [];
+        const rest = readOutbox().filter((x) => {
+          const hit = x.action === 'receipts.upload' && String(x.payload && x.payload.expenseId) === String(id);
+          if (hit) removedRec.push(x);
+          return !hit;
+        });
+        removedRec.forEach((x) => { if (x.imageKey) idb.del(x.imageKey).catch(() => {}); });
         writeOutbox(rest);
       } catch (e) {}
       serverWriteInBackground('expenses.delete', { id });
@@ -3014,7 +3197,7 @@ document.addEventListener('click', async (e) => {
     if (!CONNECTED) { toast('연결 설정이 없습니다', true); return; }
     el.disabled = true;
     const res = await retryOutboxEntry(id);
-    toast(res.ok ? '미전송 기록을 보냈습니다' : `재시도 실패 · ${res.error || '오류'}`, !res.ok);
+    toast(res.ok ? '미전송 기록을 보냈습니다' : (res.conflict ? res.error || '충돌: 서버에 더 최신 저장이 있습니다' : `재시도 실패 · ${res.error || '오류'}`), !res.ok);
     updateSyncStatus();
     if (ui.tab === 'settings') render();
     return;
@@ -3286,9 +3469,14 @@ document.addEventListener('submit', async (e) => {
       const oldReceipt = existing && existing.receipt ? existing.receipt : null;
       let saved = null;
       let outboxEntries = [];
+      let receiptOpId = '';
+      let receiptImageKey = '';
       try {
         saved = existing ? store.updateExpense(existing.id, payload) : store.addExpense(payload);
         if (pendingReceipt) {
+          receiptOpId = pendingReceipt.receiptOpId || newOpId();
+          /* v0.4.11 보완: 대기 이미지를 opId별 키에 저장해 뒤따르는 교체가 앞 작업의 이미지를 덮지 않게 한다. */
+          receiptImageKey = pendingReceiptImageKey(saved.id, receiptOpId);
           if (CONNECTED && api) {
             /* 교체 실패에도 기존 유효 서버 참조(id)는 로컬에 남겨 둔다. 서버는 새 파일이 확정된 뒤에만 바뀐다. */
             const oldId = oldReceipt && oldReceipt.id ? String(oldReceipt.id) : '';
@@ -3296,7 +3484,7 @@ document.addEventListener('submit', async (e) => {
               width: pendingReceipt.width, height: pendingReceipt.height, bytes: pendingReceipt.bytes,
               capturedAt: pendingReceipt.capturedAt, ocr: pendingReceipt.ocr || (oldReceipt && oldReceipt.ocr) || null,
               uploaded: !!oldId, localOnly: !oldId, pending: true,
-              pendingOpId: pendingReceipt.receiptOpId || null,
+              pendingOpId: receiptOpId,
             });
             if (oldId) nextReceipt.prevFileId = oldId; else { delete nextReceipt.id; delete nextReceipt.prevFileId; }
             store.attachReceipt(saved.id, nextReceipt);
@@ -3305,7 +3493,7 @@ document.addEventListener('submit', async (e) => {
           }
           /* 최초 백그라운드 전송 전에 새 영수증 Blob을 IndexedDB에 먼저 영속화한다. 실패는 명시적으로 알린다. */
           try {
-            await idb.put(pendingReceiptImageKey(saved.id), pendingReceipt.blob);
+            await idb.put(receiptImageKey, pendingReceipt.blob);
           } catch (err) {
             throw new Error('영수증 사진을 기기에 저장하지 못했습니다. 저장 공간을 확인해 주세요.');
           }
@@ -3323,7 +3511,7 @@ document.addEventListener('submit', async (e) => {
                 amount: store.expenseTotal(expNow), summary: expNow.vendor,
                 mode: pendingReceipt.mode || (pendingReceipt.baseFileId ? 'replace' : 'initial'),
                 baseFileId: pendingReceipt.baseFileId != null ? pendingReceipt.baseFileId : '',
-              }, { opId: pendingReceipt.receiptOpId || newOpId(), rev: null, legacy: false });
+              }, { opId: receiptOpId, rev: null, legacy: false, imageKey: receiptImageKey });
               outboxEntries.push(recEntry);
             }
           } catch (err) {
@@ -3359,7 +3547,7 @@ document.addEventListener('submit', async (e) => {
           } else if (saved) {
             try { store.removeExpense(saved.id); } catch (e3) {}
           }
-          if (saved) { try { await idb.del(pendingReceiptImageKey(saved.id)); } catch (e3) {} }
+          if (receiptImageKey) { try { await idb.del(receiptImageKey); } catch (e3) {} }
           const orphanIds = new Set(outboxEntries.map((x) => x.id));
           if (orphanIds.size) writeOutbox(readOutbox().filter((x) => !orphanIds.has(x.id)));
         } catch (e2) {}
@@ -3566,7 +3754,9 @@ window.__bp = {
   transmitOutboxEntry,
   waitForBackground,
   periodForToday,
+  currentLedgerYear,
   currentCalendarPeriod,
+  syncPeriodsWithLedgerYear,
   shiftMonthPeriod,
   setExpenseCardOpen,
   nextRev,

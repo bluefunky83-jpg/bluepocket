@@ -35,6 +35,10 @@ class Range {
   }
   setValues(vals) {
     if (this.sheet.name === '지출' && this.col === 1 && this.numCols >= 13 && MOCK.faults.failExpenseHeaderSet) { MOCK.faults.failExpenseHeaderSet = 0; throw new Error('HEADER_SET_FAIL'); }
+    if (this.sheet.name === '지출' && this.col === 1 && this.numCols >= 13) {
+      if (MOCK.faults.corruptHeaderDeliveryOnce) { MOCK.faults.corruptHeaderDeliveryOnce = 0; vals = vals.map((r) => r.slice()); vals[0][10] = 0; }
+      if (MOCK.faults.corruptHeaderTotalOnce) { MOCK.faults.corruptHeaderTotalOnce = 0; vals = vals.map((r) => r.slice()); vals[0][4] = Math.max(0, Number(vals[0][4]) - 500); }
+    }
     for (let r = 0; r < this.numRows; r++) {
       while (!this.sheet.values[this.row - 1 + r]) this.sheet.values.push([]);
       const target = this.sheet.values[this.row - 1 + r];
@@ -58,6 +62,22 @@ class Sheet {
     if (this.name === '지출항목' && MOCK.faults.corruptItemNameOnce) {
       MOCK.faults.corruptItemNameOnce = false;
       row = row.slice(); row[4] = String(row[4]) + '!';
+    }
+    if (this.name === '지출항목' && MOCK.faults.corruptItemDiscountOnce && row[2] === 'menu' && Number(row[7]) > 0) {
+      MOCK.faults.corruptItemDiscountOnce = false;
+      row = row.slice(); row[7] = 0; /* 500원 할인이 0으로 읽히는 손상 */
+    }
+    if (this.name === '지출항목' && MOCK.faults.corruptOptionParentOnce && row[2] === 'option') {
+      MOCK.faults.corruptOptionParentOnce = false;
+      row = row.slice(); row[3] = '99';
+    }
+    if (this.name === '지출' && MOCK.faults.corruptHeaderDeliveryOnce) {
+      MOCK.faults.corruptHeaderDeliveryOnce = 0;
+      row = row.slice(); row[10] = 0;
+    }
+    if (this.name === '지출' && MOCK.faults.corruptHeaderTotalOnce) {
+      MOCK.faults.corruptHeaderTotalOnce = 0;
+      row = row.slice(); row[4] = Math.max(0, Number(row[4]) - 500);
     }
     this.values.push(row.slice());
   }
@@ -352,20 +372,216 @@ async function run() {
   const membersBefore = JSON.parse(JSON.stringify(MOCK.sheets['멤버'].values));
   const preview = migrateMemberLogs_();
   check('migrateMemberLogs_ 미리보기: 시트를 바꾸지 않음', preview.applied === false && preview.changed === 2 && JSON.parse(getSettingMock('MEMBER_LOGS')).M01.length === 9, preview);
+  check('migrateMemberLogs_ 미리보기 카테고리 분리: 파트 제거만·혼합 직책 보존·이름/가입일 보존', preview.categories && preview.categories.partOnlyRemoved === 2 && preview.categories.mixedConverted === 2 && preview.categories.nameJoinPreserved === 2 && preview.removed === 2, preview.categories);
   const applied = migrateMemberLogs_(true);
   const outLogs = JSON.parse(getSettingMock('MEMBER_LOGS'));
-  check('migrateMemberLogs_(true) 적용: 변경 회원 수·제거 수', applied.applied === true && applied.changed === 2 && applied.removed === 4, applied);
-  check('혼합 직책+파트 → 직책 변경만 보존, 파트만/이름/가입일 제거', EQ(outLogs.M01.slice(0, 4), [
+  check('migrateMemberLogs_(true) 적용: 변경 회원 수·제거 수(파트 2건만)', applied.applied === true && applied.changed === 2 && applied.removed === 2 && applied.converted === 2, applied);
+  check('혼합 직책+파트 → 직책 변경만 보존, 이름·가입일 이력 보존, 파트만 제거', EQ(outLogs.M01.slice(0, 5), [
     { at: '2026-12-01T00:00:00Z', type: 'role', text: '직책 변경: 단장 → 단장, 고문' },
     { at: '2026-12-02T00:00:00Z', type: 'role', text: '직책 변경: 단장 → 고문' },
+    { at: '2026-12-04T00:00:00Z', type: 'info', text: '이름 변경: 가 → 나' },
+    { at: '2026-12-05T00:00:00Z', type: 'info', text: '가입일 변경: 2026-10-01 → 2026-10-02' },
     { at: '2026-12-06T00:00:00Z', type: 'deactivate', text: '비활성화 (2026-12-06 · 다음 달부터 정기회비 대상 제외)' },
-    { at: '2026-12-07T00:00:00Z', type: 'exemption', text: '정기회비 면제 변경: 없음 → 2027-01~2027-02 면제' },
   ]), outLogs.M01);
-  check('비활성화·면제·재활성화·무관한 감사 이력 보존', outLogs.M01.some((x) => x.type === 'reactivate') && outLogs.M01.some((x) => x.type === 'log' && x.text === '무관한 감사 기록') && outLogs.M01.length === 6, outLogs.M01.length);
+  check('비활성화·면제·재활성화·무관한 감사 이력 보존(이름/가입일 포함 8건)', outLogs.M01.some((x) => x.type === 'reactivate') && outLogs.M01.some((x) => x.type === 'log' && x.text === '무관한 감사 기록') && outLogs.M01.length === 8 && !outLogs.M01.some((x) => /파트 변경|일렉 → 드럼/.test(x.text)), outLogs.M01);
   check('파트만 바뀐 회원(M02) 로그는 면제만 남음', outLogs.M02.length === 1 && outLogs.M02[0].type === 'exemption', outLogs.M02);
   check('현재 회원 직책·파트(멤버 시트)는 그대로 보존', EQ(MOCK.sheets['멤버'].values, membersBefore), MOCK.sheets['멤버'].values);
   check('마이그레이션 감사로그 기록', MOCK.sheets['감사로그'].values.some((r) => r[2] === 'members.logs.migrate'));
   check('migrateMemberLogs_ 재실행은 변경 없음(멱등)', migrateMemberLogs_(true).changed === 0);
+
+  /* 7b. 마이그레이션 뒤 옛 로그를 가진 기기의 편집이 서버에 파트 로그를 복원하지 않음 + 수신 필터 */
+  resetBackend();
+  seedMember('M01', '테스터', '총무');
+  seedMember('M02', '김테스트', '일렉, 단장');
+  const migratedSeed = [
+    { at: '2026-12-01T00:00:00Z', type: 'role', text: '직책 변경: 단장 → 단장, 고문' },
+    { at: '2026-12-03T00:00:00Z', type: 'info', text: '이름 변경: 가 → 나' },
+    { at: '2026-12-04T00:00:00Z', type: 'exemption', text: '정기회비 면제 변경: 없음 → 2027-01~2027-02 면제' },
+  ];
+  setSetting('MEMBER_LOGS', JSON.stringify({ M02: migratedSeed }));
+  saveMember_(WHO, { id: 'M02', name: '김테스트', role: '일렉, 단장', changeLogs: [
+    { at: '2026-12-01T00:00:00Z', type: 'role', text: '직책·파트 변경: 일렉 · 단장 → 단장 · 고문 · 일렉 · 트럼펫' },
+    { at: '2026-12-02T00:00:00Z', type: 'role', text: '직책·파트 변경: 일렉 → 드럼' },
+    { at: '2026-12-03T00:00:00Z', type: 'info', text: '이름 변경: 가 → 나' },
+    { at: '2026-12-05T00:00:00Z', type: 'deactivate', text: '비활성화 (2026-12-05 · 다음 달부터 정기회비 대상 제외)' },
+  ] });
+  const mlog1 = memberLogsAll_().M02 || [];
+  check('7b 서버 수신 로그 필터: 파트 로그 복원 없음·혼합 직책 변경 1회·이름/면제/상태 보존', !mlog1.some((x) => /파트 변경|일렉 → 드럼/.test(x.text)) && mlog1.filter((x) => x.text === '직책 변경: 단장 → 단장, 고문').length === 1 && mlog1.some((x) => x.text === '이름 변경: 가 → 나') && mlog1.some((x) => x.type === 'exemption') && mlog1.some((x) => x.type === 'deactivate'), mlog1);
+  check('7b stateFor_ memberLogs도 같은 필터 적용', !((stateFor_(WHO).settings.memberLogs.M02 || []).some((x) => /파트 변경|일렉 → 드럼/.test(x.text))) && (stateFor_(WHO).settings.memberLogs.M02 || []).some((x) => x.text === '직책 변경: 단장 → 단장, 고문'));
+  const roleRow = MOCK.sheets['멤버'].values.find((r) => String(r[0]) === 'M02');
+  check('7b 현재 회원 파트(역할 토큰)는 보존', !!roleRow && roleTokens_(roleRow[4]).includes('일렉') && roleTokens_(roleRow[4]).includes('단장'), roleRow);
+  saveMember_(WHO, { id: 'M02', name: '김테스트', role: '일렉, 단장', changeLogs: [
+    { at: '2026-12-02T00:00:00Z', type: 'role', text: '직책·파트 변경: 건반 → 베이스' },
+    { at: '2026-12-01T00:00:00Z', type: 'role', text: '직책·파트 변경: 일렉 · 단장 → 단장 · 고문 · 일렉 · 트럼펫' },
+  ] });
+  const mlog2 = memberLogsAll_().M02 || [];
+  check('7b 다시 편집해도 파트 로그 없음·직책 변경 중복 없음', !mlog2.some((x) => /파트 변경|건반 → 베이스/.test(x.text)) && mlog2.filter((x) => x.text === '직책 변경: 단장 → 단장, 고문').length === 1, mlog2);
+
+  /* 9. ID 없는 신규 생성 opId 멱등(회원·입금·지출) */
+  resetBackend();
+  seedMember('M01', '테스터', '총무');
+  const mCreate = { name: '신규회원', joined: '2026-12-22', role: '일렉', opId: 'op-m-new' };
+  const mc1 = saveMember_(WHO, mCreate);
+  const mc2 = saveMember_(WHO, mCreate);
+  const mCount = MOCK.sheets['멤버'].values.filter((r) => String(r[1]) === '신규회원').length;
+  check('9 members.save ID 없는 신규 생성: 같은 opId 재전송 같은 ID·중복 0', !!mc1.id && mc2.id === mc1.id && mc2.duplicate === true && mCount === 1, { mc1, mc2, mCount });
+  const pCreate = { memberId: 'M01', kind: 'other', paidAt: '2026-12-22', amount: 3000, allocations: [], memo: '신규입금', opId: 'op-p-new' };
+  const pc1 = savePayment_(WHO, pCreate);
+  const pc2 = savePayment_(WHO, pCreate);
+  const pCount = MOCK.sheets['입금'].values.filter((r) => String(r[7]) === '신규입금').length;
+  check('9 payments.save ID 없는 신규 생성: 같은 opId 재전송 같은 ID·중복 0', !!pc1.id && pc2.id === pc1.id && pc2.duplicate === true && pCount === 1 && (opCreateGet_('payments', 'op-p-new') || {}).id === pc1.id, { pc1, pc2, pCount });
+  const eCreate = { date: '2026-12-22', vendor: '신규가게', memo: '신규지출', category: 'general',
+    menus: [{ name: '커피', qty: 2, unitPrice: 1500, options: [], discount: 0 }],
+    deliveryFee: 0, discount: 0, discountApplied: false, totalOnly: 0, opId: 'op-e-new', rev: 1 };
+  const ec1 = saveExpense_(WHO, eCreate);
+  const ec2 = saveExpense_(WHO, eCreate);
+  const eCount = MOCK.sheets['지출'].values.filter((r) => String(r[2]) === '신규가게').length;
+  check('9 expenses.save ID 없는 신규 생성: 같은 opId 재전송 같은 ID·중복 0(품목 포함)', !!ec1.id && ec2.id === ec1.id && ec2.duplicate === true && eCount === 1 && MOCK.sheets['지출항목'].values.filter((r) => String(r[0]) === ec1.id).length === 1, { ec1, ec2, eCount, items: MOCK.sheets['지출항목'].values.length });
+
+  /* 10. 행 없는 삭제도 삭제 리비전 유지(지출·입금) → 지연 save 차단 */
+  resetBackend();
+  seedMember('M01', '테스터', '총무');
+  let nfE = '';
+  try { deleteById_('expenses', 'E404', WHO, 'expenses.delete', { id: 'E404', opId: 'op-del404', rev: 2 }); } catch (e) { nfE = String(e.message || e); }
+  check('10 행 없는 expenses.delete도 삭제 리비전 커밋 후 NOT_FOUND', nfE === 'NOT_FOUND' && opStateAll_()['expenses:E404'] && opStateAll_()['expenses:E404'].rev === 2 && opStateAll_()['expenses:E404'].deleted === true, { nfE, st: opStateAll_()['expenses:E404'] });
+  let lateE = '';
+  try { saveExpense_(WHO, { id: 'E404', date: '2026-12-22', vendor: '지연가게', memo: '', category: 'general', menus: [{ name: 'x', qty: 1, unitPrice: 1000, options: [], discount: 0 }], deliveryFee: 0, discount: 0, discountApplied: false, totalOnly: 0, opId: 'op-save-old-e', rev: 1 }); } catch (e) { lateE = String(e.message || e); }
+  check('10 삭제 리비전 뒤 지연 expenses.save(rev 1)는 STALE_REVISION·행 재생성 없음', lateE === 'STALE_REVISION' && !MOCK.sheets['지출'].values.some((r) => String(r[0]) === 'E404'), lateE);
+  let nfP = '';
+  try { deleteById_('payments', 'P404', WHO, 'payments.delete', { id: 'P404', opId: 'op-pdel404', rev: 2 }); } catch (e) { nfP = String(e.message || e); }
+  check('10 행 없는 payments.delete도 삭제 리비전 유지', nfP === 'NOT_FOUND' && opStateAll_()['payments:P404'] && opStateAll_()['payments:P404'].rev === 2 && opStateAll_()['payments:P404'].deleted === true, { nfP, st: opStateAll_()['payments:P404'] });
+  let lateP = '';
+  try { savePayment_(WHO, { id: 'P404', memberId: 'M01', kind: 'other', paidAt: '2026-12-22', amount: 1000, allocations: [], memo: '지연입금', opId: 'op-save-old-p', rev: 1 }); } catch (e) { lateP = String(e.message || e); }
+  check('10 삭제 리비전 뒤 지연 payments.save(rev 1)도 STALE_REVISION', lateP === 'STALE_REVISION' && !MOCK.sheets['입금'].values.some((r) => String(r[0]) === 'P404'), lateP);
+
+  /* 11. 지출 정합성: 할인·부모순번·배송비·재계산 총액 검증 + 날짜 없는 패치 + OP_STATE 실패 롤백 */
+  resetBackend();
+  seedExpense('E500', { total: 9000, receiptId: '' });
+  const beforeD = JSON.parse(JSON.stringify(MOCK.sheets['지출'].values));
+  const beforeDI = JSON.parse(JSON.stringify(MOCK.sheets['지출항목'].values));
+  MOCK.faults.corruptItemDiscountOnce = true;
+  let discErr = '';
+  try { saveExpense_(WHO, { id: 'E500', date: '2026-12-10', vendor: '할인가게', category: 'regular',
+    menus: [{ name: '세트', qty: 1, unitPrice: 10000, options: [], discount: 500 }],
+    deliveryFee: 0, discount: 0, discountApplied: false, totalOnly: 0, opId: 'op-d500', rev: 1 }); } catch (e) { discErr = String(e.message || e); }
+  check('11 품목 할인 500원이 0으로 읽히면 EXPENSE_VERIFY_FAILED·이전 스냅샷 복구', discErr === 'EXPENSE_VERIFY_FAILED' && EQ(MOCK.sheets['지출'].values, beforeD) && EQ(MOCK.sheets['지출항목'].values, beforeDI), discErr);
+  const discOk = saveExpense_(WHO, { id: 'E500', date: '2026-12-10', vendor: '할인가게', category: 'regular',
+    menus: [{ name: '세트', qty: 1, unitPrice: 10000, options: [], discount: 500 }],
+    deliveryFee: 0, discount: 0, discountApplied: false, totalOnly: 0, opId: 'op-d500', rev: 1 });
+  check('11 손상 없으면 같은 저장 성공(10,000 − 500 = 9,500)', discOk.total === 9500 && num_(MOCK.sheets['지출'].values[1][4]) === 9500 && num_(MOCK.sheets['지출항목'].values[1][7]) === 500, discOk);
+
+  resetBackend();
+  seedExpense('E510', { total: 8000 });
+  const bP = JSON.parse(JSON.stringify(MOCK.sheets['지출'].values));
+  const bPI = JSON.parse(JSON.stringify(MOCK.sheets['지출항목'].values));
+  MOCK.faults.corruptOptionParentOnce = true;
+  let parErr = '';
+  try { saveExpense_(WHO, { id: 'E510', date: '2026-12-10', vendor: '옵션가게', category: 'regular',
+    menus: [{ name: '김밥', qty: 2, unitPrice: 3000, options: [{ name: '소스', qty: 1, unitPrice: 500 }], discount: 0 }],
+    deliveryFee: 0, discount: 0, discountApplied: false, totalOnly: 0, opId: 'op-par1', rev: 1 }); } catch (e) { parErr = String(e.message || e); }
+  check('11 옵션 부모 순번이 어긋나면 EXPENSE_VERIFY_FAILED·복구', parErr === 'EXPENSE_VERIFY_FAILED' && EQ(MOCK.sheets['지출'].values, bP) && EQ(MOCK.sheets['지출항목'].values, bPI), parErr);
+
+  resetBackend();
+  seedExpense('E520', { total: 9000 });
+  const bF = JSON.parse(JSON.stringify(MOCK.sheets['지출'].values));
+  const bFI = JSON.parse(JSON.stringify(MOCK.sheets['지출항목'].values));
+  MOCK.faults.corruptHeaderDeliveryOnce = true;
+  let feeErr = '';
+  try { saveExpense_(WHO, { id: 'E520', date: '2026-12-10', vendor: '배송가게', category: 'regular',
+    menus: [{ name: '김밥', qty: 2, unitPrice: 3000, options: [], discount: 0 }],
+    deliveryFee: 1000, discount: 0, discountApplied: false, totalOnly: 0, opId: 'op-fee1', rev: 1 }); } catch (e) { feeErr = String(e.message || e); }
+  check('11 헤더 배송비가 다르게 읽히면 EXPENSE_VERIFY_FAILED·복구', feeErr === 'EXPENSE_VERIFY_FAILED' && EQ(MOCK.sheets['지출'].values, bF) && EQ(MOCK.sheets['지출항목'].values, bFI), feeErr);
+
+  resetBackend();
+  seedExpense('E530', { total: 9000 });
+  const bT = JSON.parse(JSON.stringify(MOCK.sheets['지출'].values));
+  const bTI = JSON.parse(JSON.stringify(MOCK.sheets['지출항목'].values));
+  MOCK.faults.corruptHeaderTotalOnce = true;
+  let totErr = '';
+  try { saveExpense_(WHO, { id: 'E530', date: '2026-12-10', vendor: '총액가게', category: 'regular',
+    menus: [{ name: '김밥', qty: 2, unitPrice: 3000, options: [], discount: 0 }],
+    deliveryFee: 0, discount: 0, discountApplied: false, totalOnly: 0, opId: 'op-tot1', rev: 1 }); } catch (e) { totErr = String(e.message || e); }
+  check('11 재읽기 헤더 총액·재계산 총액 검증 실패 → EXPENSE_VERIFY_FAILED·복구', totErr === 'EXPENSE_VERIFY_FAILED' && EQ(MOCK.sheets['지출'].values, bT) && EQ(MOCK.sheets['지출항목'].values, bTI), totErr);
+
+  /* 11b. 날짜 없는 메모 전용(sparse)·전체 필드 수정 모두 기존 필드 병합 후 검증 */
+  resetBackend();
+  seedExpense('E540', { memo: '원래메모', total: 9000 });
+  const sparseRes = saveExpense_(WHO, { id: 'E540', memo: '메모만날짜없이', opId: 'op-sp1', rev: 1 });
+  const afterSparse = expenses_().find((x) => x.id === 'E540');
+  check('11b 날짜 없는 메모 전용 패치도 기존 날짜·품목 병합 후 성공', sparseRes.total === 9000 && afterSparse.memo === '메모만날짜없이' && afterSparse.date === '2026-12-10' && afterSparse.menus.length === 2 && afterSparse.menus[1].discount === 500, afterSparse);
+  const fullRes = saveExpense_(WHO, { id: 'E540', date: '2026-12-11', vendor: '전체수정가게', memo: '전체수정', category: 'irregular',
+    menus: [{ name: '생수', qty: 2, unitPrice: 1000, options: [], discount: 0 }, { name: '김밥', qty: 2, unitPrice: 3000, options: [{ name: '소스', qty: 1, unitPrice: 500 }], discount: 500 }],
+    deliveryFee: 1000, discount: 0, discountApplied: false, totalOnly: 0, opId: 'op-full1', rev: 2 });
+  const afterFull = expenses_().find((x) => x.id === 'E540');
+  check('11b 전체 필드 수정도 정합 검증 통과(할인·배송비·품목 유지)', fullRes.total === 9000 && afterFull.vendor === '전체수정가게' && afterFull.menus.length === 2 && afterFull.menus[1].discount === 500 && afterFull.deliveryFee === 1000, afterFull);
+  const fullNoDate = saveExpense_(WHO, { id: 'E540', vendor: '전체수정가게2', category: 'general',
+    menus: [{ name: '생수', qty: 2, unitPrice: 1000, options: [], discount: 0 }, { name: '김밥', qty: 2, unitPrice: 3000, options: [{ name: '소스', qty: 1, unitPrice: 500 }], discount: 500 }],
+    deliveryFee: 1000, discount: 0, discountApplied: false, totalOnly: 0, opId: 'op-full2', rev: 3 });
+  const afterFull2 = expenses_().find((x) => x.id === 'E540');
+  check('11b 전체 필드에서 날짜만 빠진 수정도 기존 날짜 병합 후 성공', fullNoDate.total === 9000 && afterFull2.date === '2026-12-11' && afterFull2.vendor === '전체수정가게2' && afterFull2.category === 'general', afterFull2);
+
+  /* 11c. OP_STATE 저장 실패 시 헤더·품목 스냅샷까지 함께 롤백 */
+  resetBackend();
+  seedExpense('E550', { memo: '메타실패원래', vendor: '원래가게', total: 9000 });
+  const mBefore = JSON.parse(JSON.stringify(MOCK.sheets['지출'].values));
+  const mBeforeI = JSON.parse(JSON.stringify(MOCK.sheets['지출항목'].values));
+  const origSetSetting = window.setSetting_;
+  let metaFired = false;
+  window.setSetting_ = function (k, v) { if (k === 'OP_STATE' && !metaFired) { metaFired = true; throw new Error('OP_STATE_FAIL'); } return origSetSetting(k, v); };
+  let metaErr = '';
+  try {
+    saveExpense_(WHO, { id: 'E550', date: '2026-12-10', vendor: '메타실패가게', memo: '메타실패', category: 'regular',
+      menus: [{ name: '메타메뉴', qty: 1, unitPrice: 5000, options: [], discount: 0 }],
+      deliveryFee: 0, discount: 0, discountApplied: false, totalOnly: 0, opId: 'op-meta1', rev: 1 });
+  } catch (e) { metaErr = String(e.message || e); }
+  window.setSetting_ = origSetSetting;
+  check('11c 행 쓰기 뒤 OP_STATE 실패 → 오류 전파·헤더·품목 이전 스냅샷 롤백', metaErr === 'OP_STATE_FAIL' && EQ(MOCK.sheets['지출'].values, mBefore) && EQ(MOCK.sheets['지출항목'].values, mBeforeI) && !opStateAll_()['expenses:E550'], { metaErr, st: opStateAll_()['expenses:E550'] });
+  const metaRetry = saveExpense_(WHO, { id: 'E550', date: '2026-12-10', vendor: '메타실패가게', memo: '메타실패', category: 'regular',
+    menus: [{ name: '메타메뉴', qty: 1, unitPrice: 5000, options: [], discount: 0 }],
+    deliveryFee: 0, discount: 0, discountApplied: false, totalOnly: 0, opId: 'op-meta1', rev: 1 });
+  check('11c 같은 opId·rev 재시도 성공', metaRetry.total === 5000 && String(MOCK.sheets['지출'].values[1][2]) === '메타실패가게' && opStateAll_()['expenses:E550'].opId === 'op-meta1', metaRetry);
+
+  /* 12. uploadReceipt_: RECEIPT_STATE 저장 실패 복구 + cleanupFailed 추적·재시도 */
+  resetBackend();
+  seedExpense('E600', { receiptId: '', total: 5000 });
+  const origSetReceipt = window.setReceiptState_;
+  let rsFired = false;
+  window.setReceiptState_ = function (all) { if (!rsFired) { rsFired = true; throw new Error('RECEIPT_STATE_FAIL'); } return origSetReceipt(all); };
+  let rsErr = '';
+  try { uploadReceipt_(WHO, { expenseId: 'E600', dataUrl: JPEG, opId: 'rop-state1', baseFileId: '' }); } catch (e) { rsErr = String(e.message || e); }
+  window.setReceiptState_ = origSetReceipt;
+  const aliveAfterFail = Object.keys(MOCK.files).filter((id) => !MOCK.files[id].trashed);
+  check('12 시트 F열 연결 뒤 RECEIPT_STATE 실패 → 시트 참조 복구·새 파일 휴지통·살아있는 중복 0', rsErr === 'RECEIPT_STATE_FAIL' && String(MOCK.sheets['지출'].values[1][5] || '') === '' && aliveAfterFail.length === 0 && !receiptStateAll_()['E600'], { rsErr, aliveAfterFail, st: receiptStateAll_()['E600'] });
+  const rsRetry = uploadReceipt_(WHO, { expenseId: 'E600', dataUrl: JPEG, opId: 'rop-state1', baseFileId: '' });
+  const aliveAfterRetry = Object.keys(MOCK.files).filter((id) => !MOCK.files[id].trashed);
+  check('12 같은 opId 재시도 → 새 파일 1개만 살아남아 정합', rsRetry.reused === false && aliveAfterRetry.length === 1 && String(MOCK.sheets['지출'].values[1][5]) === rsRetry.fileId && aliveAfterRetry[0] === rsRetry.fileId, { rsRetry, aliveAfterRetry });
+
+  resetBackend();
+  seedExpense('E610', { receiptId: 'F0', total: 5000 });
+  MOCK.files['F0'] = { id: 'F0', name: 'old', mime: 'image/jpeg', bytes: [1, 2, 3], trashed: false };
+  let rsFired2 = false;
+  window.setReceiptState_ = function (all) { if (!rsFired2) { rsFired2 = true; throw new Error('RECEIPT_STATE_FAIL2'); } return origSetReceipt(all); };
+  let rsErr2 = '';
+  try { uploadReceipt_(WHO, { expenseId: 'E610', dataUrl: JPEG2, opId: 'rop-state2', baseFileId: 'F0' }); } catch (e) { rsErr2 = String(e.message || e); }
+  window.setReceiptState_ = origSetReceipt;
+  const alive2 = Object.keys(MOCK.files).filter((id) => !MOCK.files[id].trashed);
+  check('12 교체 중 RECEIPT_STATE 실패 → 시트 F0 유지·새 파일 휴지통·F0만 생존', rsErr2 === 'RECEIPT_STATE_FAIL2' && String(MOCK.sheets['지출'].values[1][5]) === 'F0' && alive2.length === 1 && alive2[0] === 'F0' && !receiptStateAll_()['E610'], { rsErr2, alive2 });
+  const rsRetry2 = uploadReceipt_(WHO, { expenseId: 'E610', dataUrl: JPEG2, opId: 'rop-state2', baseFileId: 'F0' });
+  const alive2b = Object.keys(MOCK.files).filter((id) => !MOCK.files[id].trashed);
+  check('12 같은 opId 교체 재시도 → 새 파일 확정·F0 휴지통·중복 0', rsRetry2.reused === false && rsRetry2.fileId !== 'F0' && String(MOCK.sheets['지출'].values[1][5]) === rsRetry2.fileId && alive2b.length === 1 && MOCK.files['F0'].trashed === true, { rsRetry2, alive2b });
+
+  /* cleanupFailed 추적: 정리 재시도 때 재업로드 없이 구 파일만 정리 */
+  resetBackend();
+  seedExpense('E620', { receiptId: '', total: 5000 });
+  const c1 = uploadReceipt_(WHO, { expenseId: 'E620', dataUrl: JPEG, opId: 'rop-c1', baseFileId: '' });
+  MOCK.faults.trashThrows = 1;
+  const c2 = uploadReceipt_(WHO, { expenseId: 'E620', dataUrl: JPEG2, opId: 'rop-c2', baseFileId: c1.fileId });
+  const stC2 = receiptStateAll_()['E620'];
+  check('12 cleanupFailed·이전 파일 ID를 RECEIPT_STATE에 추적', c2.cleanupFailed === true && c2.fileId !== c1.fileId && stC2 && stC2.cleanupFailed === true && stC2.replacedFileId === c1.fileId && MOCK.files[c1.fileId].trashed === false, { c2, stC2 });
+  const filesBeforeReplay = Object.keys(MOCK.files).length;
+  const c3 = uploadReceipt_(WHO, { expenseId: 'E620', dataUrl: JPEG2, opId: 'rop-c2', baseFileId: c1.fileId });
+  const stC3 = receiptStateAll_()['E620'];
+  check('12 같은 opId 정리 재시도 → 재업로드 없이 구 파일만 휴지통·cleanupFailed 해제', c3.reused === true && c3.fileId === c2.fileId && c3.trashOld === true && c3.cleanupFailed === false && Object.keys(MOCK.files).length === filesBeforeReplay && MOCK.files[c1.fileId].trashed === true && stC3.cleanupFailed === false, { c3, stC3, files: Object.keys(MOCK.files).length, before: filesBeforeReplay });
 
   /* 8. stateFor_ opState 노출·비총무 미노출 */
   check('stateFor_(총무) settings.opState에 expenses:E300 없음(리셋 후)·형식 객체', typeof stateFor_(WHO).settings.opState === 'object');

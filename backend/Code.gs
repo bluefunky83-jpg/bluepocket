@@ -83,16 +83,49 @@ function memberLogsAll_() {
   var v = parseJsonSetting_('MEMBER_LOGS', {});
   return (v && typeof v === 'object' && !Array.isArray(v)) ? v : {};
 }
+/* v0.4.11 보완: 회원 로그 필터를 한 곳에 모은다.
+   - 악기 파트만 바뀐 항목('파트 변경', '직책·파트 변경: A → B'에서 직책 변화 없음)은 제거한다.
+   - 혼합 직책+파트 항목은 직책이 바뀐 경우에만 '직책 변경'으로 한 번 보존한다.
+   - 이름·가입일 변경, 비활성화·재활성화·면제 등 그 밖의 기록은 그대로 보존한다(삭제 금지). */
+function sanitizeMemberLogList_(list) {
+  var out = [];
+  var stats = { partOnlyRemoved: 0, mixedConverted: 0, nameJoinPreserved: 0, otherPreserved: 0 };
+  (Array.isArray(list) ? list : []).forEach(function (x) {
+    var e;
+    if (typeof x === 'string') e = { at: '', type: 'log', text: x };
+    else if (!x) return;
+    else e = { at: String(x.at || ''), type: String(x.type || 'log'), text: String(x.text || '') };
+    var t = String(e.text).replace(/^\s+|\s+$/g, '');
+    if (!t) return;
+    var mixed = /^직책\s*[·,]?\s*파트\s*변경\s*:\s*(.*?)\s*→\s*(.*)$/.exec(t);
+    if (mixed) {
+      var before = rolePositionTokens_(mixed[1]);
+      var after = rolePositionTokens_(mixed[2]);
+      if (JSON.stringify(before) !== JSON.stringify(after)) {
+        out.push({ at: e.at, type: 'role', text: '직책 변경: ' + (before.join(', ') || '없음') + ' → ' + (after.join(', ') || '없음') });
+        stats.mixedConverted += 1;
+      } else {
+        stats.partOnlyRemoved += 1;
+      }
+      return;
+    }
+    if (e.type === 'role' || e.type === 'part') {
+      if (/파트\s*변경/.test(t) && !/직책\s*변경/.test(t)) { stats.partOnlyRemoved += 1; return; }
+    }
+    if (/^(이름|가입일)\s*변경\s*:/.test(t)) { stats.nameJoinPreserved += 1; out.push(e); return; }
+    stats.otherPreserved += 1;
+    out.push(e);
+  });
+  return { entries: out, stats: stats };
+}
 function mergeMemberLogs_(id, incoming) {
   if (!id || !Array.isArray(incoming)) return;
   var all = memberLogsAll_();
-  var cur = Array.isArray(all[id]) ? all[id] : [];
+  /* 기존 로그와 들어오는 로그 모두 같은 필터를 통과시켜 파트 로그가 되살아나지 않게 한다. */
+  var cur = sanitizeMemberLogList_(Array.isArray(all[id]) ? all[id] : []).entries;
   var seen = {};
   cur.forEach(function (x) { seen[String(x.at || '') + '|' + String(x.type || '') + '|' + String(x.text || '')] = true; });
-  incoming.forEach(function (x) {
-    if (!x) return;
-    var e = { at: String(x.at || ''), type: String(x.type || 'log'), text: String(x.text || '') };
-    if (!e.text) return;
+  sanitizeMemberLogList_(incoming).entries.forEach(function (e) {
     var k = e.at + '|' + e.type + '|' + e.text;
     if (seen[k]) return;
     seen[k] = true; cur.push(e);
@@ -108,52 +141,36 @@ function rolePositionTokens_(role) {
   return ROLE_POSITIONS_.filter(function (t) { return set.indexOf(t) >= 0; });
 }
 function migrateMemberLogList_(list) {
-  var out = [];
-  (Array.isArray(list) ? list : []).forEach(function (x) {
-    if (typeof x === 'string') { if (x) out.push({ at: '', type: 'log', text: x }); return; }
-    if (!x) return;
-    var e = { at: String(x.at || ''), type: String(x.type || 'log'), text: String(x.text || '') };
-    var t = e.text.replace(/^\s+|\s+$/g, '');
-    if (!t) return;
-    var mixed = /^직책\s*[·,]?\s*파트\s*변경\s*:\s*(.*?)\s*→\s*(.*)$/.exec(t);
-    if (mixed) {
-      var before = rolePositionTokens_(mixed[1]);
-      var after = rolePositionTokens_(mixed[2]);
-      if (JSON.stringify(before) !== JSON.stringify(after)) {
-        out.push({ at: e.at, type: 'role', text: '직책 변경: ' + (before.join(', ') || '없음') + ' → ' + (after.join(', ') || '없음') });
-      }
-      return;
-    }
-    if (/^(이름|가입일)\s*변경\s*:/.test(t)) return;
-    if (e.type === 'role' || e.type === 'part') {
-      if (/파트\s*변경/.test(t) && !/직책\s*변경/.test(t)) return;
-    }
-    out.push(e);
-  });
-  return out;
+  return sanitizeMemberLogList_(list).entries;
 }
 /**
- * v0.4.11: 실장부 MEMBER_LOGS 정리(수동 실행 전용).
+ * v0.4.11 보완: 실장부 MEMBER_LOGS 정리(수동 실행 전용).
  *  - 인자 없이 부르면 미리보기만 하고 시트를 바꾸지 않는다.
  *  - 디렉터 승인 후 migrateMemberLogs_(true)로 실행해야 설정 시트에 반영된다.
- *  - 비활성화·재활성화·면제·직책 변경·그 밖의 기록과 현재 회원 직책/파트는 보존한다.
+ *  - 승인 범위는 악기 파트 변경 이력 제거뿐이다. 이름·가입일 변경 이력은 삭제하지 않는다.
+ *    (혼합 직책+파트는 직책 변경만 남긴다.)
+ *  - 카테고리별 건수를 함께 돌려주어 적용 전에 분류별 미리보기를 확인할 수 있게 한다.
  */
 function migrateMemberLogs_(apply) {
   var all = memberLogsAll_();
   var ids = Object.keys(all);
   var changed = 0, removed = 0;
+  var categories = { partOnlyRemoved: 0, mixedConverted: 0, nameJoinPreserved: 0, otherPreserved: 0 };
   var next = {};
   ids.forEach(function (id) {
     var before = Array.isArray(all[id]) ? all[id] : [];
-    var after = migrateMemberLogList_(before);
+    var res = sanitizeMemberLogList_(before);
+    var after = res.entries;
     if (JSON.stringify(after) !== JSON.stringify(before)) { changed++; removed += Math.max(0, before.length - after.length); }
+    Object.keys(categories).forEach(function (k) { categories[k] += res.stats[k] || 0; });
     next[id] = after;
   });
   if (apply === true && changed) {
     setSetting_('MEMBER_LOGS', JSON.stringify(next));
-    audit_('', 'members.logs.migrate', 'MEMBER_LOGS', { members: changed, removed: removed });
+    audit_('', 'members.logs.migrate', 'MEMBER_LOGS', { members: changed, removed: removed, categories: categories });
   }
-  return { applied: apply === true, members: ids.length, changed: changed, removed: removed };
+  return { applied: apply === true, members: ids.length, changed: changed, removed: removed,
+    converted: categories.mixedConverted, categories: categories };
 }
 /* v0.4.11: 쓰기 작업 식별(opId)·리비전(rev) 상태. 같은 opId 재시도는 중복 적용하지 않고,
    더 낮은(또는 같은 다른 작업의) rev는 구버전으로 거절해 최신 수정을 덮지 않는다. */
@@ -185,6 +202,24 @@ function opCommit_(guard, info) {
   var next = { opId: guard.opId || '', rev: useRev, deleted: !!(info && info.deleted), at: nowIso_() };
   if (info && info.result) next.result = info.result;
   state[guard.key] = next;
+  /* ID 없는 신규 생성의 같은 opId 재전송에 첫 할당 ID를 돌려주기 위한 기록을 같은 쓰기로 남긴다. */
+  if (info && info.createKey) {
+    state[info.createKey] = { opId: guard.opId || '', rev: 1, deleted: false, at: nowIso_(), result: info.result || null };
+  }
+  setSetting_('OP_STATE', JSON.stringify(state));
+}
+/* v0.4.11 보완: ID 없는 신규 생성(members/payments/expenses)의 opId→할당 ID 대장. */
+function opCreateKey_(kind, opId) { return 'create:' + String(kind) + ':' + String(opId); }
+function opCreateGet_(kind, opId) {
+  if (!opId) return null;
+  var state = opStateAll_();
+  var hit = state[opCreateKey_(kind, opId)];
+  return hit && hit.result ? hit.result : null;
+}
+function opCreateSet_(kind, opId, result) {
+  if (!opId) return;
+  var state = opStateAll_();
+  state[opCreateKey_(kind, opId)] = { opId: String(opId), rev: 1, deleted: false, at: nowIso_(), result: result || null };
   setSetting_('OP_STATE', JSON.stringify(state));
 }
 function receiptStateAll_() {
@@ -586,7 +621,13 @@ function stateFor_(who) {
     bankAlerts: who.isTreasurer ? bankAlerts_() : [],
     viewer: { memberId: who.memberId, isTreasurer: who.isTreasurer, status: who.status },
   };
-  if (who.isTreasurer) payload.settings.memberLogs = memberLogsAll_();
+  if (who.isTreasurer) {
+    /* v0.4.11 보완: 서버에 남은 옛 파트 로그도 내려보내기 전에 같은 필터를 적용한다. */
+    var rawLogs = memberLogsAll_();
+    var cleanLogs = {};
+    Object.keys(rawLogs).forEach(function (id) { cleanLogs[id] = sanitizeMemberLogList_(rawLogs[id]).entries; });
+    payload.settings.memberLogs = cleanLogs;
+  }
   if (who.isTreasurer) payload.settings.opState = opStateAll_();
   /* 개인 누계는 총무에게만 내려 보낸다(멤버 payload에 아예 담지 않는다). 기타수입 시스템 멤버는 제외. */
   if (who.isTreasurer) {
@@ -622,6 +663,12 @@ function findMember_(id) { return rows_('members').find((r) => String(r[0]) === 
 function savePayment_(who, p) {
   return withLock_(() => {
     const id = String(p.id || '');
+    const opId = p && p.opId ? String(p.opId) : '';
+    /* ID 없는 신규 입금: 같은 opId 재전송이면 처음 할당한 ID를 돌려주고 중복 생성하지 않는다. */
+    if (!id && opId) {
+      const done = opCreateGet_('payments', opId);
+      if (done && done.id) return { id: String(done.id), duplicate: true, rev: 1 };
+    }
     if (id) {
       const guard = opBegin_('payments', id, p);
       if (guard.stale) throw new Error('STALE_REVISION');
@@ -646,9 +693,26 @@ function savePayment_(who, p) {
     const values = sh.getDataRange().getValues();
     let hit = -1;
     if (id) for (let i = 1; i < values.length; i++) if (String(values[i][0]) === id) hit = i + 1;
+    const isCreate = !(hit > 0);
     if (hit > 0) sh.getRange(hit, 1, 1, row.length).setValues([row]);
     else { row[0] = id || nextId_('P'); sh.appendRow(row); }
-    if (row[0]) opCommit_(opBegin_('payments', row[0], p), { deleted: false, result: { id: row[0] } });
+    try {
+      if (row[0]) {
+        opCommit_(opBegin_('payments', row[0], p), {
+          deleted: false, result: { id: row[0] },
+          createKey: isCreate && opId ? opCreateKey_('payments', opId) : '',
+        });
+      }
+    } catch (metaErr) {
+      if (isCreate) {
+        /* 메타 저장 실패 시 방금 추가한 행을 되돌려 재시도가 중복 행을 만들지 않게 한다. */
+        try {
+          const vv = sheet_('payments').getDataRange().getValues();
+          for (let i = vv.length - 1; i >= 1; i--) if (String(vv[i][0]) === String(row[0])) { sheet_('payments').deleteRow(i + 1); break; }
+        } catch (e2) {}
+      }
+      throw metaErr;
+    }
     bumpVersion_();
     audit_(who.email, hit > 0 ? 'payments.update' : 'payments.create', row[0], { amount: row[5] });
     return { id: row[0] };
@@ -680,6 +744,9 @@ function deleteById_(key, id, who, action, p) {
         return { deleted: true };
       }
     }
+    /* v0.4.11 보완: 행이 아직 없는 지출·입금의 삭제도 삭제 리비전을 남긴다.
+       지연 도착한 낮은 rev의 save가 행을 되살리지 못하게 하기 위해서다. */
+    if (guarded) opCommit_(guard, { deleted: true, result: { missing: true } });
     throw new Error('NOT_FOUND');
   });
 }
@@ -692,21 +759,35 @@ function clearItems_(expenseId) {
 
 function saveExpense_(who, e) {
   return withLock_(() => {
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(e.date))) throw new Error('INVALID_DATE');
-    /* v0.4.11 Q21: 품목·총액 필드가 없는 부분 수정은 기존 품목·옵션·할인·배송비·합계를 그대로 보존한다. */
-    if (e && e.id && e.menus === undefined && e.totalOnly === undefined && e.total === undefined) {
-      const curExp = expenses_().find((x) => String(x.id) === String(e.id));
+    const opId0 = e && e.opId ? String(e.opId) : '';
+    const incomingId = String((e && e.id) || '');
+    /* v0.4.11 보완: ID 없는 신규 지출도 같은 opId 재전송이면 처음 할당한 ID를 돌려주고 중복 생성하지 않는다. */
+    if (!incomingId && opId0) {
+      const done = opCreateGet_('expenses', opId0);
+      if (done && done.id) return { id: String(done.id), total: done.total, duplicate: true };
+    }
+    /* v0.4.11 보완: 부분 수정(sparse patch)·전체 수정 모두 기존 레코드의 빠진 필드를 먼저 병합한 뒤 검증한다.
+       (날짜 없는 메모 전용 패치가 INVALID_DATE로 먼저 실패하지 않도록) */
+    if (incomingId) {
+      const curExp = expenses_().find((x) => String(x.id) === incomingId);
       if (curExp) {
-        e = Object.assign({}, curExp, e, {
-          menus: curExp.menus, totalOnly: curExp.totalOnly, deliveryFee: curExp.deliveryFee,
-          discount: curExp.discount, discountApplied: curExp.discountApplied,
-        });
-        if (e.category === undefined || e.category === '') e.category = curExp.category;
-        if (e.vendor === undefined) e.vendor = curExp.vendor;
-        if (e.memo === undefined) e.memo = curExp.memo;
-        if (e.date === undefined) e.date = curExp.date;
+        const src = e || {};
+        const merged = Object.assign({}, src);
+        if (merged.date === undefined || merged.date === null || merged.date === '') merged.date = curExp.date;
+        if (merged.vendor === undefined) merged.vendor = curExp.vendor;
+        if (merged.memo === undefined) merged.memo = curExp.memo;
+        if (merged.category === undefined || merged.category === '') merged.category = curExp.category;
+        if (merged.menus === undefined) merged.menus = curExp.menus;
+        if (merged.totalOnly === undefined && merged.total === undefined) { merged.totalOnly = curExp.totalOnly; merged.total = curExp.total; }
+        if (merged.deliveryFee === undefined) merged.deliveryFee = curExp.deliveryFee;
+        if (merged.discount === undefined) merged.discount = curExp.discount;
+        if (merged.discountApplied === undefined) merged.discountApplied = curExp.discountApplied;
+        if (merged.source === undefined) merged.source = curExp.source;
+        if (merged.needsDetails === undefined) merged.needsDetails = curExp.needsDetails;
+        e = merged;
       }
     }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(e.date))) throw new Error('INVALID_DATE');
     const menus = (e.menus || []).filter((m) => String(m.name || '').trim());
     const totalOnly = menus.length ? 0 : num_(e.totalOnly != null ? e.totalOnly : e.total);
     if (!menus.length && !(totalOnly > 0)) throw new Error('NO_ITEMS');
@@ -732,7 +813,7 @@ function saveExpense_(who, e) {
     const discount = itemDiscountModel ? 0 : (e.discountApplied === false ? 0 : num_(e.discount));
     total = menus.length ? total + num_(e.deliveryFee) - discount : totalOnly;
     if (total <= 0) throw new Error('INVALID_TOTAL');
-    const id = String(e.id || '') || nextId_('E');
+    const id = incomingId || nextId_('E');
     /* v0.4.11: 같은 opId 재시도는 중복 적용하지 않고, 더 낮은 rev의 구버전 저장은 거절한다. */
     const guard = opBegin_('expenses', id, e);
     if (guard.stale) throw new Error('STALE_REVISION');
@@ -742,20 +823,15 @@ function saveExpense_(who, e) {
     let hit = -1;
     let receiptId = '';
     for (let i = 1; i < values.length; i++) if (String(values[i][0]) === id) { hit = i + 1; receiptId = String(values[i][5] || ''); }
+    const expectedDelivery = menus.length ? num_(e.deliveryFee) : 0;
+    const expectedDiscount = menus.length ? discount : 0;
+    const expectedCategory = EXPENSE_CATEGORY[expenseCategoryKey_(e.category)] || '';
     const row = [id, e.date, e.vendor || '', e.memo || '', total, receiptId, who.email, nowIso_(), e.source || 'manual', e.needsDetails ? 'Y' : '',
-      menus.length ? num_(e.deliveryFee) : 0, menus.length ? discount : 0,
-      EXPENSE_CATEGORY[expenseCategoryKey_(e.category)] || ''];
-    /* v0.4.11: 헤더·품목 원자적/복구 가능 업데이트 — 기존 행 스냅샷을 잡고, 부분 실패·검증 실패 시 되돌린다. */
+      expectedDelivery, expectedDiscount, expectedCategory];
+    /* v0.4.11 보완: 헤더·품목 원자적/복구 가능 업데이트 — 기존 행 스냅샷을 잡고, 부분 실패·검증 실패·OP_STATE 저장 실패 시 되돌린다. */
     const beforeRow = hit > 0 ? values[hit - 1].slice() : null;
     const beforeItems = rows_('items').filter((it) => String(it[0]) === String(id)).map((it) => it.slice());
     const expectedItems = [];
-    menus.forEach((m) => {
-      expectedItems.push(['menu', String(m.name).trim(), num_(m.unitPrice), Number(m.qty) || 0]);
-      (m.options || []).forEach((o) => {
-        if (!String(o.name || '').trim()) return;
-        expectedItems.push(['option', String(o.name).trim(), num_(o.unitPrice), Number(o.qty) || 0]);
-      });
-    });
     const restoreExpense_ = () => {
       try {
         const sh = sheet_('expenses');
@@ -784,26 +860,64 @@ function saveExpense_(who, e) {
         /* 예전 전체 할인 모델이면 할인 열을 비워 둬서, 다시 읽을 때 품목별 할인 모델로 오해하지 않게 한다. */
         const mdCell = itemDiscountModel ? num_(m.discount) : '';
         itemSh.appendRow([id, menuSeq, 'menu', '', String(m.name).trim(), num_(m.unitPrice), Number(m.qty) || 0, mdCell]);
+        expectedItems.push({ seq: menuSeq, kind: 'menu', parent: '', name: String(m.name).trim(), unitPrice: num_(m.unitPrice), qty: Number(m.qty) || 0, discount: String(mdCell) });
         (m.options || []).forEach((o) => {
           if (!String(o.name || '').trim()) return;
-          itemSh.appendRow([id, seq++, 'option', menuSeq, String(o.name).trim(), num_(o.unitPrice), Number(o.qty) || 0, '']);
+          const optSeq = seq++;
+          itemSh.appendRow([id, optSeq, 'option', menuSeq, String(o.name).trim(), num_(o.unitPrice), Number(o.qty) || 0, '']);
+          expectedItems.push({ seq: optSeq, kind: 'option', parent: String(menuSeq), name: String(o.name).trim(), unitPrice: num_(o.unitPrice), qty: Number(o.qty) || 0, discount: '' });
         });
       });
-      /* 저장 후 재읽기 검증: 헤더 합계와 품목 수·내용이 보낸 값과 맞아야 성공으로 본다. */
+      /* 저장 후 재읽기 검증: 헤더 합계·배송비·할인·품목 할인·부모 순번까지 보낸 값과 맞고,
+         재읽기한 행만으로 다시 계산한 총액이 헤더 합계와 같아야 성공으로 본다. */
       const reExp = rows_('expenses').find((r) => String(r[0]) === String(id));
       const reItems = rows_('items').filter((r) => String(r[0]) === String(id) && (String(r[2]) === 'menu' || String(r[2]) === 'option'))
         .sort((a, b) => Number(a[1]) - Number(b[1]));
       const savedTotal = reExp ? num_(reExp[4]) : -1;
-      const contentOk = reItems.length === expectedItems.length && reItems.every((r, idx) => (
-        String(r[2]) === expectedItems[idx][0] && String(r[4]) === expectedItems[idx][1]
-        && num_(r[5]) === expectedItems[idx][2] && Number(r[6]) === expectedItems[idx][3]
-      ));
-      if (!reExp || savedTotal !== total || !contentOk) throw new Error('EXPENSE_VERIFY_FAILED');
+      const savedDelivery = reExp ? (reExp[10] === '' || reExp[10] == null ? 0 : num_(reExp[10])) : -1;
+      const savedDiscount = reExp ? (reExp[11] === '' || reExp[11] == null ? 0 : num_(reExp[11])) : -1;
+      const savedCategory = reExp ? (EXPENSE_CATEGORY[expenseCategoryKey_(reExp[12])] || '') : '';
+      let contentOk = reItems.length === expectedItems.length;
+      if (contentOk) {
+        for (let idx = 0; idx < expectedItems.length; idx++) {
+          const r = reItems[idx];
+          const ex = expectedItems[idx];
+          const cellDiscount = (r[7] === '' || r[7] == null) ? '' : String(num_(r[7]));
+          if (String(r[1]) !== String(ex.seq) || String(r[2]) !== ex.kind || String(r[3] == null ? '' : r[3]) !== String(ex.parent || '')
+            || String(r[4]) !== ex.name || num_(r[5]) !== ex.unitPrice || Number(r[6]) !== ex.qty
+            || cellDiscount !== ex.discount) { contentOk = false; break; }
+        }
+      }
+      let recomputedOk = false;
+      if (reExp) {
+        const itemModelStored = reItems.some((r) => String(r[2]) === 'menu' && r[7] !== '' && r[7] != null);
+        let reTotal = 0;
+        reItems.filter((r) => String(r[2]) === 'menu').forEach((r) => {
+          const own = num_(r[5]) * Number(r[6]);
+          const opts = reItems.filter((o) => String(o[2]) === 'option' && String(o[3]) === String(r[1]))
+            .reduce((s, o) => s + num_(o[5]) * Number(o[6]), 0);
+          reTotal += own + opts - (itemModelStored ? num_(r[7]) : 0);
+        });
+        if (menus.length) reTotal = reTotal + savedDelivery - (itemModelStored ? 0 : savedDiscount);
+        else reTotal = savedTotal;
+        recomputedOk = reTotal === savedTotal;
+      }
+      if (!reExp || savedTotal !== total || savedDelivery !== expectedDelivery || savedDiscount !== expectedDiscount
+        || savedCategory !== expectedCategory || !contentOk || !recomputedOk) throw new Error('EXPENSE_VERIFY_FAILED');
     } catch (err) {
       restoreExpense_();
       throw err;
     }
-    opCommit_(guard, { deleted: false, result: { id: id, total: total } });
+    /* v0.4.11 보완: OP_STATE 저장이 실패하면 행 스냅샷도 함께 되돌려 메타와 행이 같이 복구되게 한다. */
+    try {
+      opCommit_(guard, {
+        deleted: false, result: { id: id, total: total },
+        createKey: !incomingId && opId0 ? opCreateKey_('expenses', opId0) : '',
+      });
+    } catch (metaErr) {
+      restoreExpense_();
+      throw metaErr;
+    }
     bumpVersion_();
     audit_(who.email, hit > 0 ? 'expenses.update' : 'expenses.create', id, { total: total });
     return { id, total };
@@ -914,6 +1028,12 @@ function setMemberStatus_(who, id, statusEn, extra) {
 function saveMember_(who, p) {
   return withLock_(() => {
     const id = String(p.id || '');
+    const opId = p && p.opId ? String(p.opId) : '';
+    /* ID 없는 신규 회원: 같은 opId 재전송이면 처음 할당한 ID를 돌려주고 중복 생성하지 않는다. */
+    if (!id && opId) {
+      const done = opCreateGet_('members', opId);
+      if (done && done.id) return { id: String(done.id), role: done.role, duplicate: true };
+    }
     if (p.joined && !/^\d{4}-\d{2}-\d{2}$/.test(String(p.joined))) throw new Error('INVALID_DATE');
     if (id) {
       const idx = memberRowIndex_(id);
@@ -938,6 +1058,17 @@ function saveMember_(who, p) {
     append_('members', [newId, p.name, String(p.email || '').toLowerCase(), '', newRole,
       p.status === 'pending' ? STATUS.PENDING : STATUS.ACTIVE, p.joined || today_(), '', exemptionCellFrom_(p, ''), p.note || '', '', '']);
     if (Array.isArray(p.changeLogs)) mergeMemberLogs_(newId, p.changeLogs);
+    if (opId) {
+      try { opCreateSet_('members', opId, { id: newId, role: newRole }); }
+      catch (metaErr) {
+        /* 메타 저장 실패 시 방금 추가한 회원 행을 되돌려 재시도가 중복 회원을 만들지 않게 한다. */
+        try {
+          const vv = sheet_('members').getDataRange().getValues();
+          for (let i = vv.length - 1; i >= 1; i--) if (String(vv[i][0]) === String(newId)) { sheet_('members').deleteRow(i + 1); break; }
+        } catch (e2) {}
+        throw metaErr;
+      }
+    }
     bumpVersion_();
     audit_(who.email, 'members.add', newId, p.name);
     return { id: newId, role: newRole };
@@ -980,11 +1111,36 @@ function uploadReceipt_(who, payload) {
     };
     const stateAll = receiptStateAll_();
     const st = stateAll[expenseId] || null;
-    /* v0.4.11: 같은 영수증 작업(receiptOpId) 재시도는 이미 만든 파일을 그대로 돌려준다(응답 유실·중복 방지). */
+    /* v0.4.11 보완: 같은 영수증 작업(receiptOpId) 재시도는 이미 만든 파일을 그대로 돌려준다(응답 유실·중복 방지).
+       앞선 교체에서 옛 파일 정리(cleanupFailed)만 남았다면 새로 업로드하지 않고 구 파일 정리만 재시도한다. */
     if (opId && st && st.opId === opId && st.fileId) {
       if (fileAlive_(st.fileId)) {
         if (existingId !== st.fileId) { try { sh.getRange(rowIdx, 6).setValue(st.fileId); existingId = st.fileId; } catch (e) {} }
-        return { fileId: st.fileId, opId: opId, reused: true };
+        const oldReplaced = String(st.replacedFileId || '');
+        let trashOld = false;
+        let cleanupFailed = !!st.cleanupFailed;
+        if (oldReplaced && oldReplaced !== st.fileId) {
+          if (fileAlive_(oldReplaced)) {
+            try {
+              const old = DriveApp.getFileById(oldReplaced);
+              if (old && !old.isTrashed()) { old.setTrashed(true); trashOld = true; }
+              cleanupFailed = false;
+            } catch (e) { cleanupFailed = true; }
+          } else {
+            cleanupFailed = false;
+          }
+        } else {
+          cleanupFailed = false;
+        }
+        if (cleanupFailed !== !!st.cleanupFailed || trashOld) {
+          stateAll[expenseId] = Object.assign({}, st, { cleanupFailed: cleanupFailed, cleanupAt: nowIso_() });
+          try { setReceiptState_(stateAll); } catch (e) {}
+        }
+        return {
+          fileId: st.fileId, opId: opId, reused: true,
+          replacedFileId: oldReplaced && oldReplaced !== st.fileId ? oldReplaced : '',
+          trashOld: trashOld, cleanupFailed: cleanupFailed,
+        };
       }
     }
     const currentAlive = fileAlive_(existingId);
@@ -1018,22 +1174,40 @@ function uploadReceipt_(who, payload) {
       try { file.setTrashed(true); } catch (e2) {}
       throw err;
     }
-    stateAll[expenseId] = { opId: opId || '', fileId: newId, baseFileId: hasBase ? baseFileId : (existingId || ''), at: nowIso_() };
-    setReceiptState_(stateAll);
-    /* 새 파일·시트 참조가 확정된 뒤에만 옛 Drive 파일을 휴지통으로 옮긴다(별도 아카이브 없음). 실패해도 교체 자체는 성공. */
+    const oldReplaced = existingId && existingId !== newId ? existingId : '';
+    stateAll[expenseId] = {
+      opId: opId || '', fileId: newId, baseFileId: hasBase ? baseFileId : (existingId || ''),
+      replacedFileId: oldReplaced, cleanupFailed: false, at: nowIso_(),
+    };
+    /* v0.4.11 보완: 시트 F열에 새 파일을 연결한 뒤 RECEIPT_STATE 저장이 실패하면
+       시트 참조를 이전 값으로 되돌리고 새 파일을 휴지통으로 보내 시트/상태를 일관되게 복구한다.
+       같은 opId 재시도는 이전 baseFileId 기준으로 새 파일을 다시 만들며, 살아 있는 중복 파일을 남기지 않는다. */
+    try {
+      setReceiptState_(stateAll);
+    } catch (stateErr) {
+      try { sh.getRange(rowIdx, 6).setValue(existingId || ''); } catch (e3) {}
+      try { file.setTrashed(true); } catch (e2) {}
+      throw stateErr;
+    }
+    /* 새 파일·시트 참조·상태가 확정된 뒤에만 옛 Drive 파일을 휴지통으로 옮긴다(별도 아카이브 없음).
+       실패해도 교체 자체는 성공이며 cleanupFailed=true와 옛 파일 ID를 상태에 남겨 재시도 때 정리만 다시 한다. */
     let trashOld = false;
     let cleanupFailed = false;
-    if (existingId && existingId !== newId) {
+    if (oldReplaced) {
       try {
-        const old = DriveApp.getFileById(existingId);
+        const old = DriveApp.getFileById(oldReplaced);
         if (old && !old.isTrashed()) { old.setTrashed(true); trashOld = true; }
       } catch (e) { cleanupFailed = true; }
     }
+    if (cleanupFailed) {
+      stateAll[expenseId] = Object.assign({}, stateAll[expenseId], { cleanupFailed: true });
+      try { setReceiptState_(stateAll); } catch (e) {}
+    }
     bumpVersion_();
-    audit_(who.email, 'receipts.upload', expenseId, { bytes: bytes.length, replaced: !!(existingId && existingId !== newId), cleanupFailed: cleanupFailed });
+    audit_(who.email, 'receipts.upload', expenseId, { bytes: bytes.length, replaced: !!oldReplaced, cleanupFailed: cleanupFailed });
     return {
       fileId: newId, opId: opId, reused: false,
-      replacedFileId: existingId && existingId !== newId ? existingId : '',
+      replacedFileId: oldReplaced,
       trashOld: trashOld, cleanupFailed: cleanupFailed,
     };
   });

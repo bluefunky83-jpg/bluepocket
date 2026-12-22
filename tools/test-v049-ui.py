@@ -735,13 +735,13 @@ def main():
             chk.ok("T7 영수증 업로드 실패 → 미전송 기록에 영수증 보관(금액·실패 사유)", out_r and out_r["kindLabel"] == "영수증" and out_r["amount"] == 12345 and out_r["lastError"], out_r and {k: out_r[k] for k in ("kindLabel", "amount", "lastError")})
             exp_r = page.evaluate("window.__bp.store.expenses().find(e => e.vendor === '영수증실패가게')")
             chk.ok("T7 기기에 영수증 이미지·연결 정보 보존(로컬 pending)", exp_r and exp_r["receipt"] and exp_r["receipt"].get("uploaded") is False and exp_r["receipt"].get("pending") is True and exp_r["total"] == 12345, exp_r and exp_r.get("receipt"))
-            img_info = page.evaluate("""async (eid) => { const b = await window.__bp.idb.get(window.__bp.pendingReceiptImageKey(eid)); return b ? { size: b.size, type: b.type } : null; }""", exp_r["id"])
+            img_info = page.evaluate("""async (args) => { const b = await window.__bp.idb.get(window.__bp.pendingReceiptImageKey(args.eid, args.op)); return b ? { size: b.size, type: b.type } : null; }""", {"eid": exp_r["id"], "op": exp_r["receipt"].get("pendingOpId")})
             chk.ok("T7 영수증 이미지가 IndexedDB에 보존(1000px·380KB 정책)", bool(img_info) and img_info["size"] <= 380 * 1024, img_info)
             chk.ok("T7 1000px·380KB 축소 정책 유지", exp_r["receipt"]["width"] <= 1000 and exp_r["receipt"]["height"] <= 1000 and exp_r["receipt"]["bytes"] <= 380 * 1024, exp_r["receipt"])
             # 재시작(여전히 업로드 실패) 후에도 보존
             mock.fail_counts = {"receipts.upload": 5}
             page.reload(); page.wait_for_function("window.__bp && !document.getElementById('app').hidden", timeout=10000); page.wait_for_timeout(700)
-            chk.ok("T7 재시작 뒤에도 실패 영수증 기록·이미지·로컬 pending 유지", page.evaluate("window.__bp.readOutbox().some(x => x.action === 'receipts.upload')") and page.evaluate("!!window.__bp.store.expenses().find(e => e.vendor === '영수증실패가게' && e.receipt && e.receipt.pending)") and page.evaluate("""async (eid) => { const b = await window.__bp.idb.get(window.__bp.pendingReceiptImageKey(eid)); return !!b; }""", exp_r["id"]))
+            chk.ok("T7 재시작 뒤에도 실패 영수증 기록·이미지·로컬 pending 유지", page.evaluate("window.__bp.readOutbox().some(x => x.action === 'receipts.upload')") and page.evaluate("!!window.__bp.store.expenses().find(e => e.vendor === '영수증실패가게' && e.receipt && e.receipt.pending)") and page.evaluate("""async (op) => { const e = window.__bp.store.expenses().find(x => x.vendor === '영수증실패가게'); const b = await window.__bp.idb.get(window.__bp.pendingReceiptImageKey(e.id, op || (e.receipt && e.receipt.pendingOpId))); return !!b; }""", exp_r["receipt"].get("pendingOpId")))
             mock.fail_counts = {}
             page.click('.tab[data-tab="settings"]'); page.wait_for_timeout(200)
             page.evaluate("document.querySelector('details.acc-outbox').open = true"); page.wait_for_timeout(120)

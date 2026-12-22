@@ -105,18 +105,21 @@ export function rolePositionTokens(v) {
   return ROLE_POSITIONS.filter((t) => set.has(t));
 }
 /**
- * v0.4.11 회원 변경 로그 마이그레이션(순수 함수).
- *  - 예전 '직책·파트 변경: A → B' 항목은 직책(총무·단장·고문) 변화가 있을 때만 '직책 변경'으로 보존한다.
- *  - 파트만 바뀐 항목, 이름·가입일 변경 항목은 제거한다.
- *  - 비활성화·다시 활성화·면제 변경과 그 밖의 감사 기록은 그대로 보존한다.
+ * v0.4.11 보완: 회원 변경 로그 필터(순수 함수). 로컬·동기화 수신·대기(payload) 로그에 같은 기준을 쓴다.
+ *  - 악기 파트만 바뀐 항목('파트 변경', 또는 '직책·파트 변경: A → B'에서 직책 변화 없음)만 제거한다.
+ *  - 혼합 직책+파트 항목은 직책(총무·단장·고문)이 바뀐 경우에만 '직책 변경' 한 번으로 보존한다.
+ *  - 기존 이름·가입일 변경 이력, 비활성화·재활성화·면제 등 그 밖의 기록은 지우지 않고 보존한다.
  *  - 회원의 현재 직책·파트(member.role)는 건드리지 않는다.
+ *  - 카테고리별 건수(stats)를 함께 돌려주어 마이그레이션 미리보기를 분리한다.
  */
-export function migrateMemberChangeLogs(list) {
+export function sanitizeMemberChangeLogs(list) {
   const out = [];
+  const stats = { partOnlyRemoved: 0, mixedConverted: 0, nameJoinPreserved: 0, otherPreserved: 0 };
   (Array.isArray(list) ? list : []).forEach((x) => {
-    if (typeof x === 'string') { if (x) out.push({ at: '', type: 'log', text: x }); return; }
-    if (!x) return;
-    const e = { at: String(x.at || ''), type: String(x.type || 'log'), text: String(x.text || '') };
+    let e;
+    if (typeof x === 'string') e = { at: '', type: 'log', text: x };
+    else if (!x) return;
+    else e = { at: String(x.at || ''), type: String(x.type || 'log'), text: String(x.text || '') };
     const t = e.text.trim();
     if (!t) return;
     const mixed = /^직책\s*[·,]?\s*파트\s*변경\s*:\s*(.*?)\s*→\s*(.*)$/.exec(t);
@@ -125,16 +128,24 @@ export function migrateMemberChangeLogs(list) {
       const after = rolePositionTokens(mixed[2]);
       if (JSON.stringify(before) !== JSON.stringify(after)) {
         out.push({ at: e.at, type: 'role', text: `직책 변경: ${before.join(', ') || '없음'} → ${after.join(', ') || '없음'}` });
+        stats.mixedConverted += 1;
+      } else {
+        stats.partOnlyRemoved += 1;
       }
       return;
     }
-    if (/^(이름|가입일)\s*변경\s*:/.test(t)) return;
     if (e.type === 'role' || e.type === 'part') {
-      if (/파트\s*변경/.test(t) && !/직책\s*변경/.test(t)) return;
+      if (/파트\s*변경/.test(t) && !/직책\s*변경/.test(t)) { stats.partOnlyRemoved += 1; return; }
     }
+    if (/^(이름|가입일)\s*변경\s*:/.test(t)) { stats.nameJoinPreserved += 1; out.push(e); return; }
+    stats.otherPreserved += 1;
     out.push(e);
   });
-  return out;
+  return { entries: out, stats };
+}
+/** 마이그레이션 결과(배열). 내부적으로 동일한 필터를 적용한다. */
+export function migrateMemberChangeLogs(list) {
+  return sanitizeMemberChangeLogs(list).entries;
 }
 /** 선택한 토큰을 저장용 role 문자열로. 비어 있으면 '총무'/'멤버'로 보존한다. */
 export function serializeMemberRole(tokens, treasurer = false) {
@@ -197,11 +208,8 @@ function normalizeDuesHistory(list) {
 }
 
 function normalizeChangeLogs(list) {
-  if (!Array.isArray(list)) return [];
-  return list.map((x) => {
-    if (typeof x === 'string') return { at: '', type: 'log', text: x };
-    return { at: String((x && x.at) || ''), type: String((x && x.type) || 'log'), text: String((x && x.text) || '') };
-  }).filter((x) => x.text);
+  /* v0.4.11 보완: 기기에 남아 있는 옛 파트 로그도 로컬에서 같은 기준으로 걸러 낸다. */
+  return sanitizeMemberChangeLogs(list).entries;
 }
 function normalizeExemptPeriods(list) {
   const out = [];
@@ -645,6 +653,8 @@ export function createStore(options = {}) {
     assertTreasurer('멤버 정보 변경');
     const m = memberById(id);
     if (!m) throw new Error('멤버를 찾을 수 없습니다');
+    /* v0.4.11 보완: 편집 시에도 기기에 남은 옛 파트 로그를 같은 필터로 정리한다. */
+    if (Array.isArray(m.changeLogs)) m.changeLogs = normalizeChangeLogs(m.changeLogs);
     const next = Object.assign({}, patch);
     delete next.id;
     delete next.treasurer; // 총무 권한은 인수인계로만 바뀐다
@@ -1630,21 +1640,27 @@ export function createStore(options = {}) {
     return out;
   }
 
-  /** v0.4.11: 기기의 기존 회원 변경 로그를 타깃 마이그레이션한다. apply:true일 때만 저장소에 반영한다. */
+  /** v0.4.11 보완: 기기의 기존 회원 변경 로그를 타깃 마이그레이션한다. apply:true일 때만 저장소에 반영한다.
+   *  승인 범위는 악기 파트 변경 이력 제거뿐이며 이름·가입일 이력은 보존한다. 카테고리별 건수를 함께 돌려준다. */
   function migrateMemberLogs(opts = {}) {
     assertTreasurer('회원 로그 마이그레이션');
     const apply = !!(opts && opts.apply === true);
     const changes = [];
+    const categories = { partOnlyRemoved: 0, mixedConverted: 0, nameJoinPreserved: 0, otherPreserved: 0 };
+    let removed = 0;
     state.members.forEach((m) => {
       if (!m || !Array.isArray(m.changeLogs) || !m.changeLogs.length) return;
-      const after = migrateMemberChangeLogs(m.changeLogs);
+      const res = sanitizeMemberChangeLogs(m.changeLogs);
+      const after = res.entries;
       if (JSON.stringify(after) !== JSON.stringify(m.changeLogs)) {
-        changes.push({ id: m.id, name: m.name, before: m.changeLogs.length, after: after.length });
+        changes.push({ id: m.id, name: m.name, before: m.changeLogs.length, after: after.length, stats: res.stats });
+        removed += Math.max(0, m.changeLogs.length - after.length);
+        Object.keys(categories).forEach((k) => { categories[k] += res.stats[k] || 0; });
         if (apply) m.changeLogs = after;
       }
     });
     if (apply && changes.length) persist();
-    return { applied: apply, changed: changes.length, changes };
+    return { applied: apply, changed: changes.length, removed, converted: categories.mixedConverted, categories, changes };
   }
 
   function snapshot() { return clone(state); }
@@ -1727,7 +1743,7 @@ export function createStore(options = {}) {
     regularDues, duesForPeriod, duesRules, duesChangeLog, changeDues, year,
     members, memberById, membersForPeriod, isSystemMember, isRegularTarget, isExemptForPeriod, addMember, updateMember, leaveMember, approveMember, reactivateMember,
     exemptionOf, exemptionLabel, exemptionBadgeLabels, exemptionPeriods, exemptionCell, parseExemptionCell, setMemberExemption, addExemptionPeriods, memberPaymentSummary,
-    memberRoleTokens, memberRoleLabel, normalizeChangeLogs,
+    memberRoleTokens, memberRoleLabel, normalizeChangeLogs, sanitizeMemberChangeLogs,
     rejectMember, reapplyMember, rejections, duesMonthTotal, memberPaymentsForMonth,
     events, eventById, addEvent, updateEvent, removeEvent,
     payments, addPayment, updatePayment, removePayment, allocatedFor, allocationDates,
