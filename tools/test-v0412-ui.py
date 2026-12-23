@@ -193,6 +193,7 @@ def main():
                     const rows = [...body.querySelectorAll('.other-hist-row')];
                     const tr = total ? total.getBoundingClientRect() : null;
                     const first = rows[0] ? rows[0].getBoundingClientRect() : null;
+                    const descs = [...body.querySelectorAll('.other-hist-row .other-hist-desc')];
                     return {
                         hidden: document.getElementById('sheet').hidden,
                         bodyText: body.innerText,
@@ -200,6 +201,7 @@ def main():
                         totalAbove: !!(tr && first && tr.top < first.top),
                         sums, chips,
                         rows: rows.map(r => r.innerText.replace(/\\n/g, ' ')),
+                        descAligns: descs.map(d => getComputedStyle(d).textAlign),
                     };
                 }"""
             )
@@ -219,6 +221,13 @@ def main():
                    and "2026.11.02" in modal["rows"][2] and "기타수입" in modal["rows"][2] and "카드 결제 당첨금" in modal["rows"][2] and "+6" in modal["rows"][2]
                    and "2026.10.24" in modal["rows"][3] and "기타수입" in modal["rows"][3] and "입출금통장 이자" in modal["rows"][3] and "+5" in modal["rows"][3],
                    modal["rows"])
+            chk.ok("4 내역 왼쪽 정렬·내용이 먼저이고 배지가 뒤(가운데 점 없음)",
+                   len(modal["descAligns"]) == 4 and all(a == "left" for a in modal["descAligns"])
+                   and all("·" not in r for r in modal["rows"])
+                   and modal["rows"][0].index("완도군 공연 협찬") >= 0
+                   and modal["rows"][0].index("완도군 공연 협찬") < modal["rows"][0].index("공연비")
+                   and modal["rows"][1].index("캐시백") < modal["rows"][1].index("기타수입"),
+                   (modal["descAligns"], modal["rows"]))
             chk.ok("4 모달은 총액·분류·날짜·내용·금액만: 일반 회원 other·배분·미납·비정기 문구 없음",
                    "3,000" not in modal["bodyText"] and "배분" not in modal["bodyText"]
                    and "미납" not in modal["bodyText"] and "비정기" not in modal["bodyText"],

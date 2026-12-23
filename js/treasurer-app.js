@@ -2241,7 +2241,7 @@ function openMemberHistorySheet(memberId) {
     cats.forEach((c) => { counts[c] = sum.logs.filter((l) => l.category === c).length; });
     const rows = sum.logs.map((p) => `<div class="hist-row other-hist-row" data-category="${esc(p.category)}">
         <span class="hist-label">${fmtDate(p.date)}</span>
-        <span class="hist-date other-hist-desc"><span class="badge badge-muted other-cat-badge">${esc(p.category)}</span>${p.memo ? ' · ' + esc(p.memo) : ''}</span>
+        <span class="hist-date other-hist-desc">${p.memo ? esc(p.memo) + ' ' : ''}<span class="badge badge-muted other-cat-badge">${esc(p.category)}</span></span>
         <span class="hist-amt num">+${fmtWon(p.amount)}</span>
       </div>`).join('');
     const html = `

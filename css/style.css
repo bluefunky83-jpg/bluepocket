@@ -1069,4 +1069,5 @@ details.members-acc > .members-acc-inner { padding: 4px 14px 12px; }
 .other-filter-chip small { font-size: 9.5px; font-weight: 600; opacity: .8; }
 .other-cat-row .cat-chip { padding: 8px 6px; font-size: 12px; }
 .other-hist-row .hist-label { flex: none; white-space: nowrap; }
-.other-hist-row .other-hist-desc { flex: 1; min-width: 0; text-align: right; font-size: 11px; color: var(--text-2); overflow-wrap: anywhere; }
+.other-hist-row .other-hist-desc { flex: 1; min-width: 0; text-align: left; font-size: 11px; color: var(--text-2); overflow-wrap: anywhere; }
+.other-hist-row .other-cat-badge { flex: none; white-space: nowrap; }
