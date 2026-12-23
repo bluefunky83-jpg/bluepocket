@@ -1042,3 +1042,31 @@ details.dues-members-acc .dues-list { margin-top: 0; border-top: 0; padding-top:
 .member-log-row { align-items: flex-start; }
 .member-log-row .hist-date { flex: 1; min-width: 0; text-align: right; overflow-wrap: anywhere; color: var(--text-2); font-size: 11.5px; }
 .member-log-row .hist-label { flex: none; font-size: 10.5px; color: var(--muted); font-weight: 600; white-space: nowrap; }
+
+/* ==========================================================================
+   v0.4.12 — 회원명단 하단 기타입금 통합 조회
+   ========================================================================== */
+/* 회원 목록 아코디언(기본 펼침) */
+details.members-acc > summary { padding: 12px; }
+details.members-acc .acc-sum-title .hint { font-size: 10.5px; color: var(--muted); font-weight: 600; }
+details.members-acc > .members-acc-inner { padding: 4px 14px 12px; }
+
+/* 회원 목록 아래 기타입금 카드 */
+.other-income-card { margin-top: 10px; }
+.other-income-card .row { border-bottom: 0; padding: 2px 0; }
+.other-income-row .member-main .row-title { width: 100%; }
+.other-income-row .row-amount { margin-left: auto; }
+.other-income-row .row-amount.zero { color: var(--muted-2); }
+
+/* 기타입금 입금 기록 모달: 맨 위 총액, 분류별 합계·필터, 아래 날짜별 내역 */
+.other-hist-head { display: flex; flex-direction: column; gap: 6px; }
+.other-hist-label { font-size: 11px; color: var(--muted); font-weight: 650; }
+.other-hist-total { font-size: 22px; font-weight: 800; color: var(--accent-2); letter-spacing: -0.02em; }
+.other-hist-sums { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.other-hist-sum { display: flex; justify-content: space-between; align-items: baseline; gap: 6px; padding: 6px 8px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; font-size: 10.5px; color: var(--muted); }
+.other-hist-sum b { font-size: 12px; color: var(--text); }
+.other-filter-row .cat-chip { padding: 7px 6px; font-size: 11.5px; }
+.other-filter-chip small { font-size: 9.5px; font-weight: 600; opacity: .8; }
+.other-cat-row .cat-chip { padding: 8px 6px; font-size: 12px; }
+.other-hist-row .hist-label { flex: none; white-space: nowrap; }
+.other-hist-row .other-hist-desc { flex: 1; min-width: 0; text-align: right; font-size: 11px; color: var(--text-2); overflow-wrap: anywhere; }

@@ -612,6 +612,31 @@ ok('v0.4.11 보완 로컬 편집(직책 변경) 시에도 옛 파트 로그 정�
 const sanStats = sanitizeMemberChangeLogs(rawLocalLogs).stats;
 ok('v0.4.11 보완 로그 필터 카테고리: 파트 제거 1·혼합 변환 1·이름 보존 1', sanStats.partOnlyRemoved === 1 && sanStats.mixedConverted === 1 && sanStats.nameJoinPreserved === 1, sanStats);
 
+/* 14. v0.4.12 — 회원명단 하단 기타입금 통합 조회 */
+const sOther = newStore();
+const otherMember = sOther.ensureOtherIncomeMember();
+sOther.addPayment({ memberId: otherMember.id, kind: 'other', paidAt: '2026-10-24', amount: 5, allocations: [], memo: '8719 알림 · 입출금통장 이자' });
+sOther.addPayment({ memberId: otherMember.id, kind: 'other', paidAt: '2026-11-28', amount: 12, allocations: [], memo: '캐시백' });
+sOther.state.payments.push({ id: 'PX-ORPHAN', memberId: 'M999', kind: 'other', paidAt: '2026-11-02', amount: 6, allocations: [], memo: '카드 결제 당첨금' });
+sOther.addPayment({ memberId: 'M01', kind: 'other', paidAt: '2026-12-01', amount: 3000, allocations: [], memo: '면제 기간 비정기' });
+const sumOther = sOther.otherIncomeSummary();
+ok('v0.4.12 기타입금 요약: M00 + 멤버 없는 other만 합산(5+6+12=23, 3건), 일반 회원 other 제외', sumOther.total === 23 && sumOther.count === 3 && sumOther.logs.length === 3, sumOther);
+ok('v0.4.12 기타입금 로그: 최신 입금일 순·8719 알림 접두어 제거·설명 보존', sumOther.logs[0].date === '2026-11-28' && sumOther.logs[0].memo === '캐시백' && sumOther.logs[1].date === '2026-11-02' && sumOther.logs[1].memo === '카드 결제 당첨금' && sumOther.logs[2].memo === '입출금통장 이자' && sumOther.logs[2].amount === 5, sumOther.logs);
+ok('v0.4.12 기타입금 분류: 시스템·미연결 other만 참, 일반 회원 other·regular는 거짓', sOther.isOtherIncomePayment({ memberId: 'M00', kind: 'other' }) === true && sOther.isOtherIncomePayment({ memberId: 'M999', kind: 'other' }) === true && sOther.isOtherIncomePayment({ memberId: 'M01', kind: 'other' }) === false && sOther.isOtherIncomePayment({ memberId: otherMember.id, kind: 'regular' }) === false);
+ok('v0.4.12 기타입금은 활동 회원 수·정기회비 대상에서 제외', sOther.compute().activeCount === 3 && sOther.membersForPeriod('2026-12').every((m) => !sOther.isSystemMember(m)) && sOther.duesSummary('2026-12').target === 3, [sOther.compute().activeCount, sOther.duesSummary('2026-12').target]);
+/* 기타입금 세부 분류: 공연비([공연비] 접두어 또는 메모에 '공연' 포함) / 기타수입 */
+sOther.addPayment({ memberId: otherMember.id, kind: 'other', paidAt: '2026-12-05', amount: 50000, allocations: [], memo: '[공연비] 완도군 행사' });
+sOther.addPayment({ memberId: otherMember.id, kind: 'other', paidAt: '2026-12-06', amount: 10000, allocations: [], memo: '완도군 공연 협찬' });
+const sumCats = sOther.otherIncomeSummary();
+ok('v0.4.12 분류 합계: 공연비 60,000원 + 기타수입 23원 = 전체 60,023원·5건', sumCats.total === 60023 && sumCats.count === 5 && sumCats.categoryTotals['공연비'] === 60000 && sumCats.categoryTotals['기타수입'] === 23, sumCats.categoryTotals);
+ok('v0.4.12 분류: [공연비] 접두어와 메모 내 공연 모두 공연비, 나머지 기타수입', sumCats.logs.filter((l) => l.category === '공연비').length === 2 && sumCats.logs.filter((l) => l.category === '기타수입').length === 3 && sumCats.logs[0].category === '공연비' && sumCats.logs[0].memo === '완도군 공연 협찬' && sumCats.logs[1].category === '공연비' && sumCats.logs[1].memo === '완도군 행사', sumCats.logs.map((l) => [l.date, l.category, l.memo]));
+ok('v0.4.12 분류: 기존 메모 공연 포함만으로도 공연비·메모 접두어 제거 표시', sOther.otherIncomeCategoryOf({ memo: '공연 준비금' }) === '공연비' && sOther.otherIncomeCategoryOf({ memo: '이자' }) === '기타수입' && sOther.cleanOtherIncomeMemo('8719 알림 · [공연비] 행사비') === '행사비' && sOther.cleanOtherIncomeMemo('[공연비]') === '');
+const sNoM00 = newStore();
+sNoM00.state.payments.push({ id: 'P0', memberId: 'M00', kind: 'other', paidAt: '2026-10-24', amount: 5, allocations: [], memo: '8719 알림 · 이자' });
+sNoM00.state.payments.push({ id: 'P9', memberId: 'M777', kind: 'other', paidAt: '2026-11-02', amount: 6, allocations: [], memo: '' });
+const sumNoM00 = sNoM00.otherIncomeSummary();
+ok('v0.4.12 M00 멤버 행이 없어도 기타입금 요약 11원·2건', sumNoM00.total === 11 && sumNoM00.count === 2 && sNoM00.memberById('M00') === null, sumNoM00);
+
 (async () => {
   await testFetch();
   const out = document.getElementById('out');

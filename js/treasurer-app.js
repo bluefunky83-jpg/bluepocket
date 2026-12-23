@@ -1,5 +1,5 @@
 /**
- * 블루포켓 v0.4.11 — 총무 1인 전용 화면.
+ * 블루포켓 v0.4.12 — 총무 1인 전용 화면.
  *
  * - 로그인 없이 바로 총무 대시보드로 들어간다(설정에서 기존 로그인·전체 메뉴 모드로 전환 가능).
  * - 하단 메뉴는 홈·회원명단·회비·지출·설정 5개.
@@ -14,6 +14,7 @@ import {
   createStore, fmtWon, fmtDate, won, kstPeriod, kstDateStr, monthLabel,
   EXPENSE_CATEGORIES, expenseCategoryLabel, hasItemDiscountModel, menuSubtotal,
   memberRoleTokens, memberRoleLabel, roleTokenKind, serializeMemberRole, ROLE_POSITIONS, ROLE_PARTS,
+  OTHER_INCOME_MEMBER_ID,
 } from './store.js';
 import { bootConfig, isConnected, setConfig, clearConfig, ApiClient, validateAppsScriptUrl, normalizeAppsScriptUrl } from './api.js';
 import { mapServerState } from './sync.js';
@@ -1521,6 +1522,7 @@ function renderMembers() {
   const active = list.filter((m) => m.status === 'active');
   const nowPeriod = currentCalendarPeriod();
   const exemptNow = active.filter((m) => store.isExemptForPeriod(m, nowPeriod));
+  const otherIncome = store.otherIncomeSummary();
   const legacy = serverIsLegacy();
   return `
     ${renderBanners()}
@@ -1534,21 +1536,39 @@ function renderMembers() {
     </section>
     ${legacy ? `<div class="callout warn status-banner">${ic(I.info)}<div>새 백엔드(v0.4.11) 배포 전까지 면제 기간·회비 변경은 이 기기에 보관되고, 배포 후 시트로 전송됩니다.</div></div>` : ''}
     <section class="section">
-      <div class="section-head"><h2>회원 목록</h2><span class="hint">눌러서 가입일·면제·납부 기록</span></div>
-      <div class="card">
-        ${list.length ? list.map((m) => {
-          const sum = store.memberPaymentSummary(m.id);
-          const left = m.status === 'left';
-          const hasLogs = (m.changeLogs || []).length > 0;
-          return `<div class="row member-row" data-id="${esc(m.id)}">
-            <button type="button" class="member-main row-main" data-action="member-detail" data-id="${esc(m.id)}">
-              <span class="row-title"><span class="member-name">${esc(m.name)}</span>${memberRoleBadges(m)}${left ? '<span class="badge badge-muted">비활성</span>' : ''}${m.status === 'pending' ? '<span class="badge badge-warn">승인 대기</span>' : ''}${memberExemptionBadge(m)}</span>
-              <span class="row-sub"><span>가입 ${fmtDate(m.joined)}</span><span>납부 ${money(sum.total)}</span></span>
-            </button>
-            ${hasLogs ? `<button type="button" class="icon-btn icon-btn-sm member-log-btn" data-action="member-logs" data-id="${esc(m.id)}" aria-label="변경 로그" title="변경 로그">${ic(I.note)}</button>` : ''}
-            ${ic(I.chevR, 'row-chev')}
-          </div>`;
-        }).join('') : '<div class="empty">등록된 회원이 없습니다.</div>'}
+      <details class="acc members-acc" data-members-acc open>
+        <summary>
+          <span class="acc-sum-main">
+            <span class="acc-sum-title">회원 목록 <span class="hint">활동 중 ${active.length}명 · 전체 ${list.length}명</span></span>
+            <span class="acc-sum-state">눌러서 가입일·면제·납부 기록 · 접으면 기타입금만 보기</span>
+          </span>
+          ${ic(I.chevD, 'acc-chev')}
+        </summary>
+        <div class="acc-inner members-acc-inner">
+          ${list.length ? list.map((m) => {
+            const sum = store.memberPaymentSummary(m.id);
+            const left = m.status === 'left';
+            const hasLogs = (m.changeLogs || []).length > 0;
+            return `<div class="row member-row" data-id="${esc(m.id)}">
+              <button type="button" class="member-main row-main" data-action="member-detail" data-id="${esc(m.id)}">
+                <span class="row-title"><span class="member-name">${esc(m.name)}</span>${memberRoleBadges(m)}${left ? '<span class="badge badge-muted">비활성</span>' : ''}${m.status === 'pending' ? '<span class="badge badge-warn">승인 대기</span>' : ''}${memberExemptionBadge(m)}</span>
+                <span class="row-sub"><span>가입 ${fmtDate(m.joined)}</span><span>납부 ${money(sum.total)}</span></span>
+              </button>
+              ${hasLogs ? `<button type="button" class="icon-btn icon-btn-sm member-log-btn" data-action="member-logs" data-id="${esc(m.id)}" aria-label="변경 로그" title="변경 로그">${ic(I.note)}</button>` : ''}
+              ${ic(I.chevR, 'row-chev')}
+            </div>`;
+          }).join('') : '<div class="empty">등록된 회원이 없습니다.</div>'}
+        </div>
+      </details>
+      <div class="card other-income-card">
+        <div class="row other-income-row" data-id="${esc(OTHER_INCOME_MEMBER_ID)}">
+          <button type="button" class="member-main row-main other-income-main" data-action="member-history" data-id="${esc(OTHER_INCOME_MEMBER_ID)}" aria-label="기타입금 입금 기록 보기">
+            <span class="row-title"><span class="member-name">기타입금</span><span class="badge badge-muted">회비 외</span></span>
+            <span class="row-sub"><span>총 ${otherIncome.count}건</span><span>이자·당첨금·캐시백 등</span></span>
+          </button>
+          <span class="row-amount ${otherIncome.total > 0 ? 'pos' : 'zero'} num">+${fmtWon(otherIncome.total)}</span>
+          ${ic(I.chevR, 'row-chev')}
+        </div>
       </div>
     </section>`;
 }
@@ -2053,8 +2073,9 @@ function renderDues() {
       <div class="card">
         ${payments.length ? payments.map((p) => {
           const m = store.memberById(p.memberId);
-          const kindBadge = p.kind === 'special' ? '비정기' : (p.kind === 'other' ? (store.isSystemMember(m) ? '기타수입' : '비정기') : '정기');
-          const label = (kindBadge === '기타수입' && (!m || store.isSystemMember(m)))
+          const otherIncomePayment = store.isOtherIncomePayment(p);
+          const kindBadge = p.kind === 'special' ? '비정기' : (p.kind === 'other' ? (otherIncomePayment ? '기타수입' : '비정기') : '정기');
+          const label = otherIncomePayment
             ? (String(p.memo || '').replace(/^8719 알림 · /, '') || '기타수입')
             : (m ? m.name : p.memberId);
           const memo = [
@@ -2206,9 +2227,44 @@ function saveOcrFromForm() {
 }
 
 function openMemberHistorySheet(memberId) {
-  const m = store.memberById(memberId);
-  if (!m) return;
-  const pays = store.payments().filter((p) => p.memberId === memberId)
+  const id = String(memberId || '');
+  const isOtherIncome = id === OTHER_INCOME_MEMBER_ID;
+  const m = store.memberById(id);
+  if (!m && !isOtherIncome) return;
+
+  /* v0.4.12: 기타입금 — M00 멤버 행이 없어도 kind='other'의 시스템·미연결 입금을 모아 보여 준다.
+     사용자 요청: 맨 위에 총액, 그 아래에 입금 날짜·내용·금액만 간단히(배분·미납 문구 없음). */
+  if (isOtherIncome) {
+    const sum = store.otherIncomeSummary();
+    const cats = ['공연비', '기타수입'];
+    const counts = {};
+    cats.forEach((c) => { counts[c] = sum.logs.filter((l) => l.category === c).length; });
+    const rows = sum.logs.map((p) => `<div class="hist-row other-hist-row" data-category="${esc(p.category)}">
+        <span class="hist-label">${fmtDate(p.date)}</span>
+        <span class="hist-date other-hist-desc"><span class="badge badge-muted other-cat-badge">${esc(p.category)}</span>${p.memo ? ' · ' + esc(p.memo) : ''}</span>
+        <span class="hist-amt num">+${fmtWon(p.amount)}</span>
+      </div>`).join('');
+    const html = `
+      <div class="hist-head other-hist-head">
+        <span class="other-hist-label">기타입금 입금 기록</span>
+        <b class="other-hist-total num">${money(sum.total)}</b>
+        <div class="other-hist-sums">
+          ${cats.map((c) => `<div class="other-hist-sum"><span>${c}</span><b class="num">${money(sum.categoryTotals[c] || 0)}</b></div>`).join('')}
+        </div>
+        <div class="cat-row other-filter-row" role="group" aria-label="기타입금 분류 필터">
+          <button type="button" class="cat-chip other-filter-chip on" data-action="other-filter" data-filter="전체" aria-pressed="true">전체 <small>${sum.count}</small></button>
+          ${cats.map((c) => `<button type="button" class="cat-chip other-filter-chip" data-action="other-filter" data-filter="${c}" aria-pressed="false">${c} <small>${counts[c]}</small></button>`).join('')}
+        </div>
+      </div>
+      <div class="hist-list other-income-hist">
+        ${sum.count ? rows + '<div class="empty" data-other-filter-empty hidden>해당 입금 기록이 없습니다.</div>' : '<div class="empty">입금 기록이 없습니다.</div>'}
+      </div>
+      <button type="button" class="btn btn-ghost btn-block" data-action="close-sheet" style="margin-top:14px">닫기</button>`;
+    openSheet('입금 기록', html, { kind: 'history' });
+    return;
+  }
+
+  const pays = store.payments().filter((p) => p.memberId === id)
     .sort((a, b) => String(b.paidAt).localeCompare(String(a.paidAt)));
   const total = pays.reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
   const html = `
@@ -2218,7 +2274,7 @@ function openMemberHistorySheet(memberId) {
     <div class="hist-list">
       ${pays.length ? pays.map((p) => `<div class="hist-row">
         <span class="hist-label">${fmtDate(p.paidAt)}</span>
-        <span class="hist-date"><span class="badge badge-muted">${p.kind === 'special' ? '비정기' : (p.kind === 'other' ? (store.isSystemMember(store.memberById(p.memberId)) ? '기타수입' : '비정기') : '정기')}</span>${(p.allocations || []).length ? ' · ' + p.allocations.map((a) => esc(a.period)).join(', ') : ''}</span>
+        <span class="hist-date"><span class="badge badge-muted">${p.kind === 'special' ? '비정기' : (p.kind === 'other' ? (store.isOtherIncomePayment(p) ? '기타수입' : '비정기') : '정기')}</span>${(p.allocations || []).length ? ' · ' + p.allocations.map((a) => esc(a.period)).join(', ') : ''}</span>
         <span class="hist-amt num">+${fmtWon(p.amount)}</span>
       </div>`).join('') : '<div class="empty">입금 기록이 없습니다.</div>'}
     </div>
@@ -2557,7 +2613,7 @@ function payKindValueFromLabel(label) {
 function payKindLabelOfExisting(existing) {
   if (!existing) return 'regular';
   if (existing.kind === 'special') return 'special';
-  if (existing.kind === 'other') return store.isSystemMember(store.memberById(existing.memberId)) ? 'other' : 'irregular';
+  if (existing.kind === 'other') return store.isOtherIncomePayment(existing) ? 'other' : 'irregular';
   return 'regular';
 }
 function readPaymentDraft(form) {
@@ -2569,14 +2625,16 @@ function readPaymentDraft(form) {
   const amount = Number(form.elements.amount ? form.elements.amount.value : 0) || 0;
   const memo = String(form.elements.memo ? form.elements.memo.value : '').trim() || (sheetCtx.preservedMemo || '');
   const eventId = String(form.elements.eventId ? form.elements.eventId.value : '');
-  return { kindSel, kind, selected, paidAt, amount, memo, eventId };
+  const otherCatSel = form.querySelector('select[name="otherCat"]');
+  const otherCat = otherCatSel ? String(otherCatSel.value || '기타수입') : '기타수입';
+  return { kindSel, kind, selected, paidAt, amount, memo, eventId, otherCat };
 }
 function allocPeriodsText(allocations) {
   return (allocations || []).map((a) => `${Number(String(a.period).slice(5, 7))}월 ${fmtWon(a.amount)}원`).join(' · ');
 }
 function paymentSummaryHtml(draft) {
   if (draft.kindSel === 'other') {
-    return `<div class="pay-sum-line"><span class="badge badge-muted">기타수입</span><span>1건</span><b class="num">${draft.amount > 0 ? money(draft.amount) : '금액 입력'}</b></div>`;
+    return `<div class="pay-sum-line"><span class="badge badge-muted">${esc(draft.otherCat || '기타수입')}</span><span>1건</span><b class="num">${draft.amount > 0 ? money(draft.amount) : '금액 입력'}</b></div>`;
   }
   if (!draft.selected.length) {
     return '<div class="hint">멤버를 선택하면 선택 인원수·1인당 금액·총액이 표시됩니다.</div>';
@@ -2627,8 +2685,10 @@ function updatePaymentFields() {
   const draft = readPaymentDraft(form);
   const eventField = document.getElementById('pay-event-field');
   const memberField = document.getElementById('pay-member-field');
+  const otherCatField = document.getElementById('pay-other-cat-field');
   if (eventField) eventField.hidden = draft.kindSel !== 'special';
   if (memberField) memberField.hidden = draft.kindSel === 'other';
+  if (otherCatField) otherCatField.hidden = draft.kindSel !== 'other';
   const label = document.getElementById('pay-amount-label');
   if (label) label.textContent = sheetCtx.paymentExisting ? '금액(원)' : (draft.kindSel === 'other' ? '금액(원)' : '1인당 금액(원)');
   refreshPaymentSummary();
@@ -2651,6 +2711,8 @@ function openPaymentSheet(paymentId, presetKind, preset = {}) {
   const specialContext = payKindSel === 'special';
   const selectedIds = existing ? [existing.memberId] : (preset.memberId ? [preset.memberId] : []);
   const actualKind = payKindValueFromLabel(payKindSel);
+  const otherCat = existing && existing.kind === 'other' ? store.otherIncomeCategoryOf(existing) : '기타수입';
+  const memoForInput = p.kind === 'other' ? String(p.memo || '').replace(/^\[공연비\]\s*/, '').trim() : visibleMemo(p.memo);
   const chips = [
     { k: 'regular', label: '정기' },
     { k: 'irregular', label: '비정기' },
@@ -2672,6 +2734,17 @@ function openPaymentSheet(paymentId, presetKind, preset = {}) {
           ${chips.map((c) => `<button type="button" class="cat-chip pay-kind-chip ${payKindSel === c.k ? 'on' : ''}" data-action="pay-kind" data-kind="${c.k}" aria-pressed="${payKindSel === c.k}">${c.label}</button>`).join('')}
         </div>
       </div>
+      <div class="field" id="pay-other-cat-field" ${payKindSel === 'other' ? '' : 'hidden'}>
+        <label>기타수입 분류</label>
+        <select name="otherCat" aria-hidden="true" tabindex="-1" style="position:absolute;width:1px;height:1px;opacity:0;pointer-events:none">
+          <option value="공연비" ${otherCat === '공연비' ? 'selected' : ''}>공연비</option>
+          <option value="기타수입" ${otherCat === '기타수입' ? 'selected' : ''}>기타수입</option>
+        </select>
+        <div class="cat-row other-cat-row" role="group" aria-label="기타수입 분류">
+          ${['공연비', '기타수입'].map((c) => `<button type="button" class="cat-chip other-cat-chip ${otherCat === c ? 'on' : ''}" data-action="other-cat" data-cat="${c}" aria-pressed="${otherCat === c}">${c}</button>`).join('')}
+        </div>
+        <span class="hint">공연비를 고르면 메모 앞에 [공연비]가 붙어 기타입금 내역에서 공연비로 묶입니다.</span>
+      </div>
       <div class="field" id="pay-event-field" ${payKindSel === 'special' ? '' : 'hidden'}>
         <label>특별 행사</label>
         <select name="eventId">
@@ -2690,7 +2763,7 @@ function openPaymentSheet(paymentId, presetKind, preset = {}) {
       <div class="pay-summary" id="pay-summary" aria-live="polite"></div>
       <div class="field">
         <label for="pay-memo">메모</label>
-        <input type="text" id="pay-memo" name="memo" value="${esc(visibleMemo(p.memo))}" placeholder="선택">
+        <input type="text" id="pay-memo" name="memo" value="${esc(memoForInput)}" placeholder="선택">
         <span class="hint">정기는 미납 월부터 자동 배분됩니다. 면제 기간 중 정기 입금은 미납 과거 월에만 배분하고 남은 금액은 같은 입금일의 비정기로 나눕니다(면제 후 미래 월 선납 없음). 비정기·기타수입·특별회비는 배분 없이 잔액에만 반영됩니다.</span>
       </div>
       <div class="btn-row" style="margin-top:8px">
@@ -3205,6 +3278,19 @@ document.addEventListener('click', async (e) => {
     updatePaymentFields();
     return;
   }
+  if (act === 'other-cat') {
+    const form = sheetBody.querySelector('form[data-form="payment"]');
+    if (!form) return;
+    const sel = form.querySelector('select[name="otherCat"]');
+    if (sel) sel.value = el.dataset.cat;
+    form.querySelectorAll('.other-cat-chip').forEach((chip) => {
+      const on = chip.dataset.cat === el.dataset.cat;
+      chip.classList.toggle('on', on);
+      chip.setAttribute('aria-pressed', String(on));
+    });
+    refreshPaymentSummary();
+    return;
+  }
   if (act === 'toggle-pay-member') {
     const form = sheetBody.querySelector('form[data-form="payment"]');
     if (!form) return;
@@ -3417,6 +3503,26 @@ document.addEventListener('click', async (e) => {
     return;
   }
   if (act === 'member-history') { openMemberHistorySheet(el.dataset.id); return; }
+  if (act === 'other-filter') {
+    const filter = el.dataset.filter || '전체';
+    sheetBody.querySelectorAll('.other-filter-chip').forEach((chip) => {
+      const on = chip.dataset.filter === filter;
+      chip.classList.toggle('on', on);
+      chip.setAttribute('aria-pressed', String(on));
+    });
+    const list = sheetBody.querySelector('.other-income-hist');
+    if (list) {
+      let shown = 0;
+      list.querySelectorAll('.other-hist-row').forEach((row) => {
+        const match = filter === '전체' || row.dataset.category === filter;
+        row.hidden = !match;
+        if (match) shown++;
+      });
+      const empty = list.querySelector('[data-other-filter-empty]');
+      if (empty) empty.hidden = shown > 0;
+    }
+    return;
+  }
   if (act === 'test-connection') {
     try { saveConnectionFromForm(); } catch (err) { toast(err.message || '설정을 저장하지 못했습니다', true); return; }
     if (!CONNECTED || !api) { toast('Apps Script 주소와 총무 토큰을 넣어 주세요', true); return; }
@@ -3555,6 +3661,18 @@ document.addEventListener('change', async (e) => {
     }
     return;
   }
+  if (el && el.matches('select[name="otherCat"]')) {
+    const form = el.closest('form');
+    if (form) {
+      form.querySelectorAll('.other-cat-chip').forEach((chip) => {
+        const on = chip.dataset.cat === el.value;
+        chip.classList.toggle('on', on);
+        chip.setAttribute('aria-pressed', String(on));
+      });
+      refreshPaymentSummary();
+    }
+    return;
+  }
   if (el && el.matches('[data-receipt-input]')) {
     const file = el.files && el.files[0];
     if (file) await onReceiptFile(file);
@@ -3620,6 +3738,12 @@ document.addEventListener('submit', async (e) => {
       if (!draft.paidAt) throw new Error('실제 입금일을 입력하세요');
       if (!(draft.amount > 0)) throw new Error('금액은 1원 이상이어야 합니다');
       if (draft.kind === 'special' && !draft.eventId) throw new Error('특별 행사를 선택하세요');
+      /* v0.4.12: 기타입금 분류(공연비/기타수입)는 시트 스키마 변경 없이 메모 접두어 [공연비]로 구분한다. */
+      let memo = draft.memo;
+      if (draft.kindSel === 'other') {
+        const cleanMemo = String(memo || '').replace(/^\[공연비\]\s*/, '').trim();
+        memo = draft.otherCat === '공연비' ? (cleanMemo ? `[공연비] ${cleanMemo}` : '[공연비]') : cleanMemo;
+      }
       const existing = form.dataset.id ? store.payments().find((p) => p.id === form.dataset.id) : null;
       let memberIds = draft.selected.slice();
       if (draft.kindSel === 'other') memberIds = [store.ensureOtherIncomeMember().id];
@@ -3632,7 +3756,7 @@ document.addEventListener('submit', async (e) => {
       if (CONNECTED) assertOutboxWritable(4096);
       if (existing) {
         const memberId = memberIds[0];
-        const plan = store.planPayment({ memberId, kind: draft.kind, paidAt: draft.paidAt, amount: draft.amount, memo: draft.memo, eventId: draft.eventId });
+        const plan = store.planPayment({ memberId, kind: draft.kind, paidAt: draft.paidAt, amount: draft.amount, memo, eventId: draft.eventId });
         let records = plan.records;
         if (existing.kind === 'regular' && records.length === 1 && records[0].kind === 'regular'
           && existing.amount === draft.amount && existing.paidAt === draft.paidAt && (existing.allocations || []).length) {
@@ -3651,7 +3775,7 @@ document.addEventListener('submit', async (e) => {
       }
       const allRecords = [];
       memberIds.forEach((mid) => {
-        const plan = store.planPayment({ memberId: mid, kind: draft.kind, paidAt: draft.paidAt, amount: draft.amount, memo: draft.memo, eventId: draft.eventId });
+        const plan = store.planPayment({ memberId: mid, kind: draft.kind, paidAt: draft.paidAt, amount: draft.amount, memo, eventId: draft.eventId });
         plan.records.forEach((r) => allRecords.push(r));
       });
       sheetCtx.submitted = true;

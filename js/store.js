@@ -1583,6 +1583,41 @@ export function createStore(options = {}) {
     };
   }
 
+  /** v0.4.12: 회비 외 기타입금 — kind='other' 이면서 시스템 멤버(M00) 또는 연결된 멤버가 없는 기록.
+   *  면제 기간 정기 입금의 잔액 분할처럼 일반 회원에게 붙은 kind='other'는 비정기로 남긴다. */
+  function isOtherIncomePayment(p) {
+    if (!p || p.kind !== 'other') return false;
+    const m = memberById(p.memberId);
+    return !m || isSystemMember(m);
+  }
+
+  /** v0.4.12: 기타입금 세부 분류 — 메모에 '공연'이 들어 있으면 공연비, 아니면 기타수입.
+   *  새 공연비 입력은 메모 앞에 [공연비] 접두어를 붙여 저장하므로 시트 스키마 변경 없이 구분한다. */
+  function otherIncomeCategoryOf(p) {
+    const memo = String((p && p.memo) || '');
+    return memo.includes('공연') ? '공연비' : '기타수입';
+  }
+
+  /** 기타입금 내역 표시용 메모: 8719 알림 접두어·[공연비] 표지를 뗸다. */
+  function cleanOtherIncomeMemo(memo) {
+    return String(memo || '').replace(/^8719\s*알림\s*·\s*/, '').replace(/^\[공연비\]\s*/, '').trim();
+  }
+
+  /** v0.4.12: 기타입금 전체 누적 총액·분류별 합계·건수·내역(최신 입금일 순). M00 멤버 행이 없어도 동작한다. */
+  function otherIncomeSummary() {
+    const pays = state.payments.filter(isOtherIncomePayment).slice()
+      .sort((a, b) => (String(b.paidAt) + String(b.id || '')).localeCompare(String(a.paidAt) + String(a.id || '')));
+    const total = pays.reduce((s, p) => s + won(p.amount), 0);
+    const categoryTotals = { '공연비': 0, '기타수입': 0 };
+    const logs = pays.map((p) => {
+      const category = otherIncomeCategoryOf(p);
+      const amount = won(p.amount);
+      categoryTotals[category] += amount;
+      return { id: p.id, date: p.paidAt, amount, category, memo: cleanOtherIncomeMemo(p.memo) };
+    });
+    return { total, count: pays.length, logs, categoryTotals };
+  }
+
   /** 선택한 귀속 월의 정기회비 배분 + 같은 달 특별모임 납부 합계 (헤더 금액) */
   function duesMonthTotal(memberId, period) {
     const regular = allocatedFor(memberId, period);
@@ -1742,7 +1777,7 @@ export function createStore(options = {}) {
     setRole, currentMember, isTreasurer, canAccess, assertTreasurer,
     regularDues, duesForPeriod, duesRules, duesChangeLog, changeDues, year,
     members, memberById, membersForPeriod, isSystemMember, isRegularTarget, isExemptForPeriod, addMember, updateMember, leaveMember, approveMember, reactivateMember,
-    exemptionOf, exemptionLabel, exemptionBadgeLabels, exemptionPeriods, exemptionCell, parseExemptionCell, setMemberExemption, addExemptionPeriods, memberPaymentSummary,
+    exemptionOf, exemptionLabel, exemptionBadgeLabels, exemptionPeriods, exemptionCell, parseExemptionCell, setMemberExemption, addExemptionPeriods, memberPaymentSummary, isOtherIncomePayment, otherIncomeSummary, otherIncomeCategoryOf, cleanOtherIncomeMemo,
     memberRoleTokens, memberRoleLabel, normalizeChangeLogs, sanitizeMemberChangeLogs,
     rejectMember, reapplyMember, rejections, duesMonthTotal, memberPaymentsForMonth,
     events, eventById, addEvent, updateEvent, removeEvent,

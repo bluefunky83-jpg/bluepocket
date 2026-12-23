@@ -1,6 +1,6 @@
 {
-  "version": "v0.4.11",
-  "build": "2026-12-22",
-  "stage": "treasurer-only live build (v0.4.11: 6th feedback — member dues card modal, cold-start current month, swipe month nav, expense card accordion/right actions, dues all-income totals, office-only member logs + targeted migration, durable outbox with opId/rev, receipt replacement contract, atomic/recoverable expense save)",
+  "version": "v0.4.12",
+  "build": "2026-12-23",
+  "stage": "treasurer-only live build (v0.4.12: 회원명단 하단 기타입금 통합 조회·기본 펼침 회원 목록 아코디언·기타입금 공연비/기타수입 분류·합계·필터 모달)",
   "targetLaunch": "treasurer-only"
 }
