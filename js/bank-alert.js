@@ -1,26 +1,73 @@
 /**
- * 입출금통장(8719) 알림 파서.
+ * 통장·체크카드 알림 파서 (v0.4.13).
  *
- * - 알림 원문(문자열 또는 {title, text, body} 객체)에서 8719 통장 알림만 골라 읽는다.
- * - 화살표 왼쪽이 8719 통장이면 출금, 오른쪽이 8719 통장이면 입금이다.
+ * - 입출금통장(8719) 알림: 화살표 왼쪽이 통장이면 출금, 오른쪽이 통장이면 입금이다.
+ * - 체크카드 알림: `카드 결제 16,780원` + `체크카드(5371) | 사용처 잔액 111,913원` 형태를 출금(지출)으로 읽는다.
+ * - 계좌 식별번호(뒤 4자리)와 체크카드 번호 뒤 4자리 목록은 설정에서 바꿀 수 있다(기본 8719 / 5371).
  * - 금액·날짜·잔액·상대방을 뽑고, 중복 확인용 키(해시)를 만든다.
  * - 실제 계좌번호·이름·금액은 코드에 넣지 않는다.
  */
 
-export const BANK_ACCOUNT_LABEL = '입출금통장(8719)';
+/** 기본 계좌 식별번호(뒤 4자리) */
+export const BANK_ACCOUNT_LAST4 = '8719';
+/** 기본 체크카드 번호 뒤 4자리 목록 */
+export const DEFAULT_CARD_LAST4 = ['5371'];
+/** 호환용 기본 라벨 */
+export const BANK_ACCOUNT_LABEL = `입출금통장(${BANK_ACCOUNT_LAST4})`;
 
 /** 입금자 이름 대신 설명으로 오는 기타수입(이자·결제 당첨금·캐시백 등) 키워드 */
 export const OTHER_INCOME_KEYWORDS = ['이자', '당첨금', '캐시백', '리워드', '포인트 적립', '포인트적립'];
 
-/** 알림 원문에 기타수입 키워드가 들어 있는지 */
-export function isOtherIncomeText(text) {
-  const s = normalizeText(text);
-  if (!s) return false;
-  return OTHER_INCOME_KEYWORDS.some((k) => s.includes(k));
+/** 계좌 뒤 4자리 정규화: 숫자 4자리만 인정, 비면 기본 8719 */
+export function normalizeAccountLast4(v) {
+  const d = String(v == null ? '' : v).replace(/[^0-9]/g, '');
+  if (d.length === 4) return d;
+  if (d.length > 4) return d.slice(-4);
+  return BANK_ACCOUNT_LAST4;
+}
+
+/** 표시용 통장 라벨 */
+export function accountLabel(last4) {
+  return `입출금통장(${normalizeAccountLast4(last4)})`;
+}
+
+/**
+ * 체크카드 번호 입력 문자열을 뒤 4자리 목록으로 정규화한다.
+ * 쉼표·공백·줄바꿈·세미콜론·슬래시·파이프로 구분, 중복 제거, 순서 유지.
+ * 4자리 미만 조각은 invalid로 돌려준다.
+ * @param {string|string[]} raw
+ * @returns {{list: string[], invalid: string[]}}
+ */
+export function parseCardLast4Input(raw) {
+  const src = Array.isArray(raw) ? raw.join(',') : String(raw == null ? '' : raw);
+  const tokens = src.split(/[\s,;/|·]+/).map((s) => s.trim()).filter(Boolean);
+  const list = [];
+  const invalid = [];
+  tokens.forEach((t) => {
+    const d = t.replace(/[^0-9]/g, '');
+    if (d.length < 4) { invalid.push(t); return; }
+    const last4 = d.slice(-4);
+    if (!list.includes(last4)) list.push(last4);
+  });
+  return { list, invalid };
+}
+
+/** 배열·문자열을 카드 뒤 4자리 목록으로 정규화. undefined/null이면 기본 목록. */
+export function normalizeCardLast4List(v) {
+  if (v == null) return DEFAULT_CARD_LAST4.slice();
+  return parseCardLast4Input(v).list;
+}
+
+/** 저장·표시용 문자열 */
+export function formatCardLast4List(v) {
+  return normalizeCardLast4List(v).join(', ');
 }
 
 const ARROW_RE = /(?:→|->|⇒|➔|➡)/;
-const ARROW_GLOBAL = /(?:→|->|⇒|➔|➡)/g;
+const ARROW_GLOBAL = /(?:→|->|⇒|➔|➡)/;
+const CARD_TAG_RE = /((?:체크|신용|직불|선불)?카드)\s*\(\s*(\d{4})\s*\)/;
+/** 거래가 아닌 카드/은행 안내 알림 표지 */
+const NON_TX_RE = /(?:^|\n)\s*(?:\(광고\)|\[광고\]|광고\s*[-:])|신용정보\s*변동\s*안내|결제\s*리워드|리워드\s*\d*\s*건이\s*생겼|리워드가\s*생겼|캐시백을\s*확인해\s*보세요/;
 
 function inputToText(input) {
   if (input == null) return '';
@@ -85,9 +132,22 @@ export function extractAlertDate(text, opts = {}) {
   return opts.fallbackDate || defaultKstDate(opts.now);
 }
 
-function cleanCounterparty(raw) {
+/** 알림 원문에 기타수입 키워드가 들어 있는지 */
+export function isOtherIncomeText(text) {
+  const s = normalizeText(text);
+  if (!s) return false;
+  return OTHER_INCOME_KEYWORDS.some((k) => s.includes(k));
+}
+
+/** 알림 원문에 거래가 아닌 광고·안내 문구가 들어 있는지 */
+export function isNonTransactionText(text) {
+  const s = normalizeText(text);
+  return !!s && NON_TX_RE.test(s);
+}
+
+function cleanCounterparty(raw, label) {
   let s = String(raw || '').trim();
-  s = s.replace(BANK_ACCOUNT_LABEL, ' ');
+  s = s.replace(label, ' ');
   // 한 줄 알림에서 화살표 뒤에 금액·잔액·날짜가 이어 붙은 경우를 잘라 낸다.
   s = s.split(/\s*(?:입금|출금|잔액|거래\s*금액|잔여\s*잔액)\b/)[0];
   s = s.split(/\s+(?:20\d{2}[-./]\d{1,2}|\d{2}\.\s*\d{1,2}\.)/)[0];
@@ -95,6 +155,29 @@ function cleanCounterparty(raw) {
   s = s.replace(/^\[[^\]]{1,12}\]\s*/, '');
   s = s.replace(/\s+/g, ' ').trim();
   return s;
+}
+
+/** 카드 알림에서 사용처(가맹점) 추출 */
+function extractCardMerchant(text, cm) {
+  const after = text.slice(cm.index + cm[0].length);
+  let seg = after.split('\n')[0] || '';
+  seg = seg.replace(/^[\s|·:：,/=\-–—]+/, '');
+  seg = seg.split(/\s*(?:잔액|잔여\s*잔액|결제\s*일시|승인\s*번호|승인\s*일시|거래\s*금액|결제\s*금액|금액)\s*[:：]?/)[0];
+  seg = seg.replace(/\s+[0-9][0-9,]*\s*원.*$/, '');
+  seg = seg.replace(/\s+(?:20\d{2}\s*[-./]\s*\d{1,2}\s*[-./]\s*\d{1,2}|\d{2}\.\s*\d{1,2}\.\s*\d{1,2}\.?|\d{1,2}:\d{2}).*$/, '');
+  seg = seg.replace(/^[\s:：·•|,=\-]+|[\s:：·•|,=\-]+$/g, '').trim();
+  if (seg) return seg;
+  // 카드 줄에 사용처가 없으면 카드 줄 앞의 제목 줄에서 '카드 결제 금액'을 떼고 쓴다.
+  const before = text.slice(0, cm.index).split('\n').map((l) => l.trim()).filter(Boolean);
+  for (let i = before.length - 1; i >= 0; i--) {
+    let l = before[i]
+      .replace(/카드\s*(?:결제|승인)\s*[:：]?\s*[0-9][0-9,]*\s*원/g, '')
+      .replace(/[0-9][0-9,]*\s*원/g, '')
+      .trim();
+    l = l.replace(/^[\s:：·•|,=\-]+|[\s:：·•|,=\-]+$/g, '').trim();
+    if (l && !/^결제\s*(?:완료|승인)?$/.test(l)) return l;
+  }
+  return '';
 }
 
 /** 서로 다른 두 32비트 해시를 이어 붙인 짧은 중복 확인 키 */
@@ -110,15 +193,7 @@ export function alertHash(text) {
   return 'BA-' + h1.toString(16).padStart(8, '0') + h2.toString(16).padStart(8, '0');
 }
 
-/**
- * @param {string|object} input 알림 원문 또는 알림 객체
- * @param {{now?: Date, fallbackDate?: string}} opts
- * @returns {null | {key,type,date,amount,balance,counterparty,text,account}}
- */
-export function parseBankAlert(input, opts = {}) {
-  const text = normalizeText(inputToText(input));
-  if (!text || !text.includes(BANK_ACCOUNT_LABEL)) return null;
-
+function parseAccountAlertText(text, acctLabel, opts) {
   // 화살표가 있는 줄에서만 입출금 방향을 판단한다.
   const lines = text.split('\n');
   let line = lines.find((l) => ARROW_RE.test(l)) || '';
@@ -132,11 +207,11 @@ export function parseBankAlert(input, opts = {}) {
   if (!mArrow) return null;
   const left = mArrow[1].trim();
   const right = mArrow[2].trim();
-  const leftHas = left.includes(BANK_ACCOUNT_LABEL);
-  const rightHas = right.includes(BANK_ACCOUNT_LABEL);
+  const leftHas = left.includes(acctLabel);
+  const rightHas = right.includes(acctLabel);
   if (leftHas === rightHas) return null;
   const type = leftHas ? 'withdraw' : 'deposit';
-  const counterparty = cleanCounterparty(leftHas ? right : left);
+  const counterparty = cleanCounterparty(leftHas ? right : left, acctLabel);
   if (!counterparty) return null;
 
   const withoutBalance = text.replace(/잔액\s*[:：]?\s*[0-9][0-9,]*\s*원/g, '');
@@ -150,7 +225,7 @@ export function parseBankAlert(input, opts = {}) {
   const date = extractAlertDate(text, opts);
 
   const otherIncome = type === 'deposit' && isOtherIncomeText(text);
-  const signature = `${date}|${type}|${counterparty.replace(/\s+/g, '')}|${amount}|${balance == null ? '' : balance}`;
+  const signature = `${date}|${type}|${acctLabel}|${counterparty.replace(/\s+/g, '')}|${amount}|${balance == null ? '' : balance}`;
   return {
     key: alertHash(signature),
     type,
@@ -159,9 +234,69 @@ export function parseBankAlert(input, opts = {}) {
     balance,
     counterparty,
     text,
-    account: BANK_ACCOUNT_LABEL,
+    account: acctLabel,
     otherIncome,
+    cardLast4: '',
+    cardLabel: '',
+    source: 'account',
   };
+}
+
+function parseCardAlertText(text, cards, opts) {
+  if (!cards.length) return null;
+  const cm = text.match(CARD_TAG_RE);
+  if (!cm) return null;
+  const cardLast4 = cm[2];
+  if (!cards.includes(cardLast4)) return null;
+  const cardLabel = `${cm[1]}(${cardLast4})`;
+
+  const withoutBalance = text.replace(/잔액\s*[:：]?\s*[0-9][0-9,]*\s*원/g, '');
+  let amountMatch = text.match(/카드\s*결제\s*[:：]?\s*([0-9][0-9,]*)\s*원/)
+    || text.match(/(?:결제|승인)\s*금액\s*[:：]?\s*([0-9][0-9,]*)\s*원/);
+  if (!amountMatch) amountMatch = withoutBalance.match(/([0-9][0-9,]*)\s*원/);
+  const amount = amountMatch ? toInt(amountMatch[1]) : 0;
+  if (!(amount > 0)) return null;
+  if (!/결제|승인|사용/.test(text)) return null;
+
+  const balMatch = text.match(/잔액\s*[:：]?\s*([0-9][0-9,]*)\s*원/);
+  const balance = balMatch ? toInt(balMatch[1]) : null;
+  const counterparty = extractCardMerchant(text, cm);
+  if (!counterparty) return null;
+  const date = extractAlertDate(text, opts);
+
+  const signature = `${date}|card-withdraw|${cardLast4}|${counterparty.replace(/\s+/g, '')}|${amount}|${balance == null ? '' : balance}`;
+  return {
+    key: alertHash(signature),
+    type: 'withdraw',
+    date,
+    amount,
+    balance,
+    counterparty,
+    text,
+    account: cardLabel,
+    otherIncome: false,
+    cardLast4,
+    cardLabel,
+    source: 'card',
+  };
+}
+
+/**
+ * @param {string|object} input 알림 원문 또는 알림 객체
+ * @param {{now?: Date, fallbackDate?: string, accountLast4?: string, cardLast4?: string|string[]}} opts
+ * @returns {null | {key,type,date,amount,balance,counterparty,text,account,otherIncome,cardLast4,cardLabel,source}}
+ */
+export function parseBankAlert(input, opts = {}) {
+  const text = normalizeText(inputToText(input));
+  if (!text) return null;
+  if (isNonTransactionText(text)) return null;
+
+  const acctLast4 = normalizeAccountLast4(opts.accountLast4);
+  const acctLabel = accountLabel(acctLast4);
+  if (text.includes(acctLabel)) {
+    return parseAccountAlertText(text, acctLabel, opts);
+  }
+  return parseCardAlertText(text, normalizeCardLast4List(opts.cardLast4), opts);
 }
 
 function normName(s) {
@@ -187,6 +322,6 @@ export function matchMember(counterparty, members) {
 /** 화면 표시용 한 줄 요약 */
 export function describeBankAlert(alert) {
   if (!alert) return '';
-  const kind = alert.type === 'deposit' ? (alert.otherIncome ? '기타수입' : '입금') : '출금';
+  const kind = alert.type === 'deposit' ? (alert.otherIncome ? '기타수입' : '입금') : (alert.cardLast4 ? '카드지출' : '출금');
   return `${alert.date} ${kind} ${Number(alert.amount || 0).toLocaleString('ko-KR')}원 · ${alert.counterparty}`;
 }

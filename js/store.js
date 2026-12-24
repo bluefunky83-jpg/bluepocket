@@ -1282,6 +1282,10 @@ export function createStore(options = {}) {
       memberId: String(a.memberId || ''), recordId: String(a.recordId || ''),
       recordedAt: String(a.recordedAt || ''),
       otherIncome: !!a.otherIncome,
+      /* v0.4.13: 카드 알림(출금)이면 카드 뒤 4자리와 라벨을 함께 보존한다. */
+      cardLast4: String(a.cardLast4 || ''),
+      cardLabel: String(a.cardLabel || ''),
+      account: String(a.account || ''),
     };
   }
 
@@ -1358,10 +1362,11 @@ export function createStore(options = {}) {
         }
       }
     } else {
+      const cardLabel = a.cardLast4 ? (a.cardLabel || `체크카드(${a.cardLast4})`) : '';
       expense = addExpense({
         date: a.date, vendor: a.counterparty,
-        memo: '8719 자동 등록 · 용도 미입력',
-        menus: [{ name: '8719 출금', qty: 1, unitPrice: a.amount, options: [] }],
+        memo: cardLabel ? `${cardLabel} 자동 등록 · 용도 미입력` : '8719 자동 등록 · 용도 미입력',
+        menus: [{ name: cardLabel ? '카드 결제' : '8719 출금', qty: 1, unitPrice: a.amount, options: [] }],
         deliveryFee: 0, discount: 0, source: 'bank-alert', needsDetails: true,
       });
       a.status = 'recorded'; a.recordId = expense.id;

@@ -1,5 +1,5 @@
-import { parseBankAlert, matchMember, alertHash } from '../js/bank-alert.js';
-import { parseReceiptJson, extractReceiptWithGemini } from '../js/receipt-ocr.js';
+import { parseBankAlert, matchMember, alertHash, parseCardLast4Input, normalizeCardLast4List, normalizeAccountLast4, accountLabel, isNonTransactionText } from '../js/bank-alert.js';
+import { parseReceiptJson, extractReceiptWithGemini, DEFAULT_OCR_MODELS, DEFAULT_OCR_MODEL } from '../js/receipt-ocr.js';
 import { createStore, emptyState, clone, expenseCategoryLabel, normalizeExpenseCategory, hasItemDiscountModel, menuSubtotal, menuDiscount, memberRoleTokens, roleTokenKind, serializeMemberRole, memberRoleLabel, ROLE_POSITIONS, ROLE_PARTS, rolePositionTokens, migrateMemberChangeLogs, sanitizeMemberChangeLogs } from '../js/store.js';
 import { mapServerState, normalizeServerPayment, mergeChangeLogs } from '../js/sync.js';
 import { backupJsonText, parseBackupJson, buildCsvZip } from '../js/treasurer-backup.js';
@@ -637,8 +637,102 @@ sNoM00.state.payments.push({ id: 'P9', memberId: 'M777', kind: 'other', paidAt: 
 const sumNoM00 = sNoM00.otherIncomeSummary();
 ok('v0.4.12 M00 멤버 행이 없어도 기타입금 요약 11원·2건', sumNoM00.total === 11 && sumNoM00.count === 2 && sNoM00.memberById('M00') === null, sumNoM00);
 
+/* 15. v0.4.13 — 체크카드 알림 파싱·계좌/카드 식별번호 설정·Gemini OCR 모델 */
+const cardObj = { title: '카드 결제 16,780원', text: '체크카드(5371) | 완도농협하나로마트 잔액 111,913원' };
+const cardAlert = parseBankAlert(cardObj, { now: new Date('2026-12-24T16:50:00+09:00') });
+ok('v0.4.13 카드 알림: 제목/본문 객체에서 출금 16,780원·사용처·잔액 파싱',
+  cardAlert && cardAlert.type === 'withdraw' && cardAlert.amount === 16780 && cardAlert.balance === 111913
+  && cardAlert.counterparty === '완도농협하나로마트' && cardAlert.cardLast4 === '5371' && cardAlert.account === '체크카드(5371)'
+  && cardAlert.date === '2026-12-24' && /^BA-[0-9a-f]{16}$/.test(cardAlert.key), cardAlert);
+const cardOneLine = parseBankAlert('카드 결제 16,780원 체크카드(5371) | 완도농협하나로마트 잔액 111,913원', { now: new Date('2026-12-24T16:50:00+09:00') });
+ok('v0.4.13 카드 알림: 한 줄로 붙어 온 원문도 같은 금액·사용처·잔액으로 파싱',
+  cardOneLine && cardOneLine.amount === 16780 && cardOneLine.counterparty === '완도농협하나로마트' && cardOneLine.balance === 111913, cardOneLine);
+const cardNoBal = parseBankAlert('카드 결제 8,900원\n체크카드(5371) | 장보고마트');
+ok('v0.4.13 카드 알림: 잔액이 없는 원문도 지출로 파싱(잔액 null)',
+  cardNoBal && cardNoBal.type === 'withdraw' && cardNoBal.amount === 8900 && cardNoBal.counterparty === '장보고마트' && cardNoBal.balance === null, cardNoBal);
+ok('v0.4.13 비거래 알림 무시: (광고) 체크카드 안내',
+  parseBankAlert('(광고)이제 삼성월렛으로 교통카드까지\n카카오뱅크 체크카드를 삼성월렛에 등록하고 편리하게 후불교통 서비스를 이용해 보세요 * 문의 : 1599-3333') === null);
+ok('v0.4.13 비거래 알림 무시: 결제 리워드 1건이 생겼어요',
+  parseBankAlert('결제 리워드 1건이 생겼어요\n지금 받을 캐시백을 확인해보세요 * 알림 해지 : 로그인 > 혜택 > 결제하고 랜덤 현금 받기 > 알림 해지') === null);
+ok('v0.4.13 비거래 알림 무시: 신용정보 변동 안내',
+  parseBankAlert('신용정보 변동 안내\n신*혜님 대출 잔액 정보에 변화가 생겼어요. 신용 점수도 얼마나 달라졌는지 확인해보세요.') === null);
+ok('v0.4.13 카드 목록에 없는 번호(9999) 알림은 무시',
+  parseBankAlert('카드 결제 5,000원\n체크카드(9999) | 어디 잔액 10,000원') === null);
+const cardSecond = parseBankAlert('카드 결제 5,000원\n체크카드(1234) | 어디 잔액 10,000원', { cardLast4: ['5371', '1234'] });
+ok('v0.4.13 체크카드 여러 개 등록 시 두 번째 카드(1234)도 파싱',
+  cardSecond && cardSecond.cardLast4 === '1234' && cardSecond.amount === 5000 && cardSecond.counterparty === '어디', cardSecond);
+ok('v0.4.13 체크카드 목록을 비우면 카드 알림은 처리하지 않음',
+  parseBankAlert(cardObj, { cardLast4: [] }) === null);
+const parsedCards = parseCardLast4Input(' 5371, 1234\n1234  53 체크카드(7777) ');
+ok('v0.4.13 카드 번호 정규화: 쉼표·줄바꿈·공백 구분, 중복 제거, 4자리 미만은 invalid',
+  JSON.stringify(parsedCards.list) === JSON.stringify(['5371', '1234', '7777']) && JSON.stringify(parsedCards.invalid) === JSON.stringify(['53']), parsedCards);
+ok('v0.4.13 카드 번호 정규화: 기본값/빈 문자열/문자열',
+  JSON.stringify(normalizeCardLast4List(undefined)) === JSON.stringify(['5371'])
+  && JSON.stringify(normalizeCardLast4List('5371 5371, 1234')) === JSON.stringify(['5371', '1234'])
+  && JSON.stringify(normalizeCardLast4List('')) === JSON.stringify([])
+  && normalizeAccountLast4('') === '8719' && normalizeAccountLast4('1234') === '1234' && accountLabel('1234') === '입출금통장(1234)');
+const acctChanged = parseBankAlert('입출금통장(1234) → 편의점\n출금 20,000원\n잔액 108,693원\n2026-12-21', { accountLast4: '1234' });
+ok('v0.4.13 계좌 식별번호를 1234로 바꾸면 입출금통장(1234) 알림을 파싱',
+  acctChanged && acctChanged.type === 'withdraw' && acctChanged.amount === 20000 && acctChanged.account === '입출금통장(1234)', acctChanged);
+ok('v0.4.13 계좌 식별번호를 1234로 바꾸면 기존 입출금통장(8719) 알림은 무시',
+  parseBankAlert('입출금통장(8719) → 편의점\n출금 20,000원\n잔액 108,693원\n2026-12-21', { accountLast4: '1234' }) === null);
+ok('v0.4.13 비거래 표지 함수: 광고·리워드·신용정보 변동 안내만 참',
+  isNonTransactionText('(광고) 삼성월렛') && isNonTransactionText('결제 리워드 1건이 생겼어요') && isNonTransactionText('신용정보 변동 안내') && !isNonTransactionText('캐시백 → 입출금통장(8719)'));
+
+/* v0.4.13 store: 카드 알림 → 지출 자동 등록 + 기존 통장 출금 표기는 유지 */
+const sCard = newStore();
+const cardApplied = sCard.applyBankAlert(parseBankAlert(cardObj, { now: new Date('2026-12-24T16:50:00+09:00') }));
+const cardExp = cardApplied.expense;
+ok('v0.4.13 store: 카드 알림 → 지출 기록(사용처·16,780원) 생성 + cardLast4 보존',
+  cardApplied.status === 'withdraw' && cardExp && cardExp.vendor === '완도농협하나로마트' && sCard.expenseTotal(cardExp) === 16780
+  && cardApplied.alert.cardLast4 === '5371' && /체크카드\(5371\) 자동 등록/.test(cardExp.memo) && cardExp.menus[0].name === '카드 결제'
+  && cardExp.source === 'bank-alert' && cardExp.needsDetails === true, cardExp && { memo: cardExp.memo, total: sCard.expenseTotal(cardExp) });
+ok('v0.4.13 store: 같은 카드 알림 두 번째는 duplicate',
+  sCard.applyBankAlert(parseBankAlert(cardObj, { now: new Date('2026-12-24T16:50:00+09:00') })).status === 'duplicate');
+const sAcctWd = newStore();
+const acctWdApplied = sAcctWd.applyBankAlert(parseBankAlert('입출금통장(8719) → 편의점\n출금 20,000원\n잔액 108,693원\n2026-12-21', { now: new Date('2026-12-24T16:50:00+09:00') }));
+ok('v0.4.13 store: 기존 통장 출금은 그대로 8719 지출로 등록',
+  acctWdApplied.status === 'withdraw' && acctWdApplied.expense.vendor === '편의점'
+  && acctWdApplied.expense.memo === '8719 자동 등록 · 용도 미입력' && acctWdApplied.expense.menus[0].name === '8719 출금'
+  && acctWdApplied.alert.cardLast4 === '', acctWdApplied.expense.memo);
+ok('v0.4.13 OCR 기본 모델: 종료된 2.5/2.0 계열이 아니고 3.5 flash가 첫 순서',
+  DEFAULT_OCR_MODEL === 'gemini-3.5-flash' && DEFAULT_OCR_MODELS.includes('gemini-3.5-flash')
+  && DEFAULT_OCR_MODELS.every((m) => !/^gemini-(1\.5|2\.0|2\.5)-/.test(m)) && DEFAULT_OCR_MODELS.includes('gemini-3.5-flash-lite'), DEFAULT_OCR_MODELS);
+
+async function testOcrV0413() {
+  const okBody = JSON.stringify({ candidates: [{ content: { parts: [{ text: '{"vendor":"목업가게","total":4000,"date":"2026-12-24"}' }] } }] });
+  /* 503(과부하) → 다음 모델로 폴백 */
+  let calls = [];
+  const mock503 = async (url) => {
+    calls.push(url.split('/models/')[1].split(':')[0]);
+    if (calls.length === 1) return { ok: false, status: 503, text: async () => 'high demand' };
+    return { ok: true, status: 200, text: async () => okBody };
+  };
+  const got503 = await extractReceiptWithGemini({ apiKey: 'k-test', dataUrl: 'data:image/jpeg;base64,AAAA', models: ['gemini-3.5-flash', 'gemini-3.5-flash-lite'], fetchImpl: mock503 });
+  ok('v0.4.13 OCR: 503이면 다음 모델로 자동 폴백', calls.length === 2 && got503.model === 'gemini-3.5-flash-lite' && got503.total === 4000, calls);
+  /* 401은 키 오류이므로 폴백하지 않음 */
+  let calls401 = [];
+  const mock401 = async (url) => { calls401.push(url); return { ok: false, status: 401, text: async () => 'API key invalid' }; };
+  let err401 = null;
+  try { await extractReceiptWithGemini({ apiKey: 'k-test', dataUrl: 'data:image/jpeg;base64,AAAA', models: ['gemini-3.5-flash', 'gemini-3.5-flash-lite'], fetchImpl: mock401 }); }
+  catch (e) { err401 = e; }
+  ok('v0.4.13 OCR: 401 키 오류는 재시도 없이 안내', calls401.length === 1 && /API 키/.test(err401 && err401.message), err401 && err401.message);
+  /* 모든 모델 404 → 마지막 오류 메시지 */
+  let calls404 = [];
+  const mock404 = async (url) => { calls404.push(url); return { ok: false, status: 404, text: async () => 'no longer available' }; };
+  let err404 = null;
+  try { await extractReceiptWithGemini({ apiKey: 'k-test', dataUrl: 'data:image/jpeg;base64,AAAA', models: ['gemini-3.5-flash', 'gemini-3.5-flash-lite'], fetchImpl: mock404 }); }
+  catch (e) { err404 = e; }
+  ok('v0.4.13 OCR: 모든 모델이 404면 마지막 모델 오류 안내', calls404.length === 2 && err404 && err404.status === 404 && /사용할 수 없습니다/.test(err404.message), err404 && err404.message);
+  /* thought part 제외 */
+  const mockThought = async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ text: '생각중', thought: true }, { text: '{"vendor":"가게","total":1000}' }] } }] }) });
+  const gotThought = await extractReceiptWithGemini({ apiKey: 'k-test', dataUrl: 'data:image/jpeg;base64,AAAA', models: ['gemini-3.5-flash'], fetchImpl: mockThought });
+  ok('v0.4.13 OCR: thought 파트는 빼고 본문 JSON만 해석', gotThought.vendor === '가게' && gotThought.total === 1000, gotThought);
+}
+
 (async () => {
   await testFetch();
+  await testOcrV0413();
   const out = document.getElementById('out');
   const summary = document.getElementById('summary');
   out.textContent = results.map((r) => `${r.ok ? 'PASS' : 'FAIL'} ${r.name}${r.detail ? ' — ' + r.detail : ''}`).join('\n');

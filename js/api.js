@@ -16,7 +16,11 @@ export const DEFAULT_CONFIG = {
   treasurerToken: '',
   /** 영수증 OCR용 Gemini API 키 — 이 기기 localStorage에만 저장한다. */
   geminiApiKey: '',
-  geminiModel: 'gemini-2.5-flash',
+  geminiModel: 'gemini-3.5-flash',
+  /** 입출금통장 알림 식별번호(뒤 4자리, 기본 8719) */
+  bankAccountLast4: '8719',
+  /** 체크카드 알림 식별번호 목록(뒤 4자리, 1개 이상. 기본 ['5371']) */
+  cardLast4List: ['5371'],
   clientId: '',
   gasAccountEmail: '',
   firebase: { apiKey: '', authDomain: '', projectId: '', appId: '', messagingSenderId: '' },
@@ -65,11 +69,45 @@ export function validateAppsScriptUrl(raw) {
     : { ok: false, url: s, message: 'Apps Script 주소 형식이 맞지 않습니다. https://script.google.com/macros/s/.../exec 형태인지 확인해 주세요.' };
 }
 
+/* v0.4.13: 종료된 예전 Gemini 모델을 저장하고 있으면 현재 기본 모델로 올린다. */
+const LEGACY_GEMINI_MODELS = [
+  'gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.5-pro',
+  'gemini-2.0-flash', 'gemini-2.0-flash-lite',
+  'gemini-1.5-flash', 'gemini-1.5-pro', 'gemini-pro',
+];
+
+/* v0.4.13: 계좌·체크카드 뒤 4자리 설정 정규화(설정 화면·파서와 같은 규칙) */
+function normalizeAccountLast4Value(v) {
+  const d = String(v == null ? '' : v).replace(/[^0-9]/g, '');
+  if (d.length === 4) return d;
+  if (d.length > 4) return d.slice(-4);
+  return DEFAULT_CONFIG.bankAccountLast4;
+}
+function normalizeCardListValue(v) {
+  if (Array.isArray(v)) {
+    const out = [];
+    v.forEach((x) => { const d = String(x == null ? '' : x).replace(/[^0-9]/g, ''); if (d.length >= 4) { const s = d.slice(-4); if (!out.includes(s)) out.push(s); } });
+    return out;
+  }
+  if (v == null) return DEFAULT_CONFIG.cardLast4List.slice();
+  const out = [];
+  String(v).split(/[\s,;/|·]+/).map((s) => s.trim()).filter(Boolean).forEach((t) => {
+    const d = t.replace(/[^0-9]/g, '');
+    if (d.length >= 4) { const s = d.slice(-4); if (!out.includes(s)) out.push(s); }
+  });
+  return out;
+}
+
 export function mergeConfig(patch) {
   const base = JSON.parse(JSON.stringify(DEFAULT_CONFIG));
   const next = Object.assign(base, patch || {});
   next.appsScriptUrl = normalizeAppsScriptUrl(next.appsScriptUrl);
   next.firebase = Object.assign({}, DEFAULT_CONFIG.firebase, (patch && patch.firebase) || {});
+  if (!next.geminiModel || LEGACY_GEMINI_MODELS.includes(String(next.geminiModel).trim())) {
+    next.geminiModel = DEFAULT_CONFIG.geminiModel;
+  }
+  next.bankAccountLast4 = normalizeAccountLast4Value(next.bankAccountLast4);
+  next.cardLast4List = normalizeCardListValue(patch && patch.cardLast4List != null ? patch.cardLast4List : next.cardLast4List);
   next.mode = isConnectedValues(next) ? 'connected' : 'demo';
   return next;
 }

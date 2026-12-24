@@ -1,12 +1,12 @@
 /**
- * 블루포켓 v0.4.12 — 총무 1인 전용 화면.
+ * 블루포켓 v0.4.13 — 총무 1인 전용 화면.
  *
  * - 로그인 없이 바로 총무 대시보드로 들어간다(설정에서 기존 로그인·전체 메뉴 모드로 전환 가능).
  * - 하단 메뉴는 홈·회원명단·회비·지출·설정 5개.
  * - 회원명단: 멤버 추가·비활성화, 가입일, 기간 면제, 멤버별 납부 총액·로그.
  * - 회비: 정기회비 규칙(적용 시작월별 금액)·변경 로그, 특별 행사 관리.
  * - 연결 설정(localStorage)에 Apps Script 주소와 총무 토큰을 넣으면 구글 시트와 양방향 동기화한다.
- * - 입출금통장(8719) 알림은 네이티브 브리지 또는 수동 붙여넣기로 받아 회비/지출에 자동 반영한다.
+ * - 통장·체크카드 알림은 네이티브 브리지 또는 수동 붙여넣기로 받아 회비/지출에 자동 반영한다.
  * - 영수증 사진은 Gemini API로 읽고, Apps Script를 통해 비공개 드라이브 폴더에 올린다.
  */
 
@@ -18,8 +18,8 @@ import {
 } from './store.js';
 import { bootConfig, isConnected, setConfig, clearConfig, ApiClient, validateAppsScriptUrl, normalizeAppsScriptUrl } from './api.js';
 import { mapServerState } from './sync.js';
-import { parseBankAlert, matchMember, describeBankAlert } from './bank-alert.js';
-import { extractReceiptWithGemini } from './receipt-ocr.js';
+import { parseBankAlert, matchMember, describeBankAlert, normalizeAccountLast4, parseCardLast4Input, formatCardLast4List, accountLabel } from './bank-alert.js';
+import { extractReceiptWithGemini, DEFAULT_OCR_MODELS, DEFAULT_OCR_MODEL } from './receipt-ocr.js';
 import { backupJsonText, parseBackupJson, buildCsvZip } from './treasurer-backup.js';
 import { buildOriginalWorkbook } from './xlsx.js';
 
@@ -1258,8 +1258,17 @@ async function refreshFromServer({ quiet = false } = {}) {
 }
 
 /* ------------------------------------------------------------------ */
-/* 8719 알림 처리                                                     */
+/* 통장·체크카드 알림 처리 (v0.4.13)                                  */
 /* ------------------------------------------------------------------ */
+
+/** 설정에 저장된 계좌·체크카드 식별번호를 파서 옵션으로 넘긴다. */
+function bankAlertOpts(extra = {}) {
+  const cfg = (typeof CONN !== 'undefined' && CONN) || bootConfig();
+  return Object.assign({
+    accountLast4: normalizeAccountLast4(cfg.bankAccountLast4),
+    cardLast4: cfg.cardLast4List,
+  }, extra);
+}
 
 async function applyParsedAlert(parsed) {
   let res;
@@ -1286,7 +1295,9 @@ async function applyParsedAlert(parsed) {
   } else if (res.status === 'unmatched-deposit') {
     toast(`미확인 입금 ${money(res.alert.amount)}으로 저장했습니다`);
   } else if (res.status === 'withdraw') {
-    toast(`출금 ${money(res.alert.amount)}을 지출에 등록했습니다`);
+    toast(res.alert && res.alert.cardLast4
+      ? `카드 결제 ${money(res.alert.amount)}을 지출에 등록했습니다`
+      : `출금 ${money(res.alert.amount)}을 지출에 등록했습니다`);
   }
   render();
   return res;
@@ -1294,8 +1305,8 @@ async function applyParsedAlert(parsed) {
 
 /** 네이티브 브리지 또는 수동 입력 원문 하나를 받아 반영한다. */
 async function processBankAlertInput(input, opts = {}) {
-  const parsed = parseBankAlert(input, opts);
-  if (!parsed) return { status: 'ignored', reason: 'not-8719-or-format' };
+  const parsed = parseBankAlert(input, Object.assign(bankAlertOpts(), opts));
+  if (!parsed) return { status: 'ignored', reason: 'not-bank-or-card-or-format' };
   return applyParsedAlert(parsed);
 }
 
@@ -1344,6 +1355,13 @@ function drainNativeQueue() {
     if (!Array.isArray(arr) || !arr.length) return;
     arr.forEach((item) => processBankAlertInput(item && (item.text || item.body) ? item : item));
   } catch (e) {}
+}
+
+/** 안드로이드 앱 임시 촬영 캐시(cacheDir/capture)를 비운다. 갤러리에는 아무것도 저장되지 않는다. */
+function clearNativeCaptureCache() {
+  const bridge = nativeBridge();
+  if (!bridge || typeof bridge.clearCaptureCache !== 'function') return;
+  try { bridge.clearCaptureCache(); } catch (e) {}
 }
 
 /* ------------------------------------------------------------------ */
@@ -2220,8 +2238,27 @@ function saveOcrFromForm() {
   const fd = new FormData(form);
   const next = setConfig({
     geminiApiKey: String(fd.get('geminiApiKey') || '').replace(/\s+/g, ''),
-    geminiModel: String(fd.get('geminiModel') || 'gemini-2.5-flash').trim(),
+    geminiModel: String(fd.get('geminiModel') || DEFAULT_OCR_MODEL).trim(),
   });
+  CONN = next;
+  return next;
+}
+
+/** v0.4.13: 계좌 식별번호(뒤 4자리)·체크카드 뒤 4자리 목록을 저장한다. */
+function saveBankSettingsFromForm() {
+  const form = document.querySelector('form[data-form="settings-bank"]');
+  if (!form) return CONN;
+  const fd = new FormData(form);
+  const acctRaw = String(fd.get('bankAccountLast4') || '').trim();
+  const acctDigits = acctRaw.replace(/[^0-9]/g, '');
+  if (acctRaw && acctDigits.length !== 4) throw new Error('계좌 식별번호는 숫자 4자리로 입력해 주세요');
+  const accountLast4 = acctDigits.length === 4 ? acctDigits : '8719';
+  const cardRaw = String(fd.get('cardLast4List') || '');
+  const parsed = parseCardLast4Input(cardRaw);
+  if (parsed.invalid.length) {
+    throw new Error(`체크카드 번호 뒤 4자리를 숫자로 입력해 주세요: ${parsed.invalid.slice(0, 3).join(', ')}`);
+  }
+  const next = setConfig({ bankAccountLast4: accountLast4, cardLast4List: parsed.list });
   CONN = next;
   return next;
 }
@@ -2287,11 +2324,15 @@ function renderSettings() {
   const s = store.settings.get();
   const n = ui.native;
   const unmatched = unmatchedAlerts().length;
-  const modelOpts = ['gemini-2.5-flash', 'gemini-2.0-flash'];
-  const currentModel = cfg.geminiModel || 'gemini-2.5-flash';
+  const modelOpts = DEFAULT_OCR_MODELS;
+  const currentModel = cfg.geminiModel || DEFAULT_OCR_MODEL;
   const modelList = Array.from(new Set([...modelOpts, currentModel]));
   const ocrState = cfg.geminiApiKey ? `키 설정됨 · ${currentModel}` : '키 없음';
+  const acctLast4 = normalizeAccountLast4(cfg.bankAccountLast4);
+  const acctLabel = accountLabel(acctLast4);
+  const cardList = Array.isArray(cfg.cardLast4List) ? cfg.cardLast4List : [];
   const bankState = n.available ? (n.notificationAccess ? '알림 접근 허용 · 자동 반영' : '알림 접근 권한 필요') : '웹 수동 입력';
+  const cardState = cardList.length ? `체크카드 ${cardList.length}개` : '체크카드 없음';
   const legacy = serverIsLegacy();
   const accOpen = (k) => (ui.acc[k] ? 'open' : '');
 
@@ -2367,10 +2408,24 @@ function renderSettings() {
 
       <details class="acc" data-acc="bank" ${accOpen('bank')}>
         <summary>
-          <span class="acc-sum-main"><span class="acc-sum-title">입출금통장(8719) 알림</span><span class="acc-sum-state">${esc(bankState)}${unmatched ? ` · 미확인 입금 ${unmatched}건` : ''}</span></span>
+          <span class="acc-sum-main"><span class="acc-sum-title">통장·체크카드 알림</span><span class="acc-sum-state">${esc(acctLabel)} · ${esc(cardState)} · ${esc(bankState)}${unmatched ? ` · 미확인 입금 ${unmatched}건` : ''}</span></span>
           ${ic(I.chevD, 'acc-chev')}
         </summary>
         <div class="acc-inner">
+          <form data-form="settings-bank">
+            <div class="field">
+              <label for="bank-account-last4">계좌 식별번호 (뒤 4자리)</label>
+              <input type="text" id="bank-account-last4" name="bankAccountLast4" value="${esc(acctLast4)}" inputmode="numeric" maxlength="4" placeholder="8719" autocomplete="off">
+              <span class="hint">알림에 찍히는 입출금통장 번호 뒤 4자리입니다. 화면에는 <b>${esc(acctLabel)}</b>으로 보입니다.</span>
+            </div>
+            <div class="field">
+              <label for="bank-card-last4">체크카드 번호 뒤 4자리 (1개 이상)</label>
+              <textarea id="bank-card-last4" name="cardLast4List" rows="2" inputmode="numeric" placeholder="5371, 1234">${esc(formatCardLast4List(cardList))}</textarea>
+              <span class="hint">쉼표·공백·줄바꿈으로 구분해 1개 이상 등록할 수 있습니다. 예: <b>5371, 1234</b> · 중복·공백은 자동으로 정리됩니다. 비우면 체크카드 알림은 처리하지 않습니다.</span>
+            </div>
+            <button type="submit" class="btn btn-primary btn-sm">${ic(I.check)}알림 설정 저장</button>
+          </form>
+          <div class="divider"></div>
           ${n.available ? `
             <div class="kv"><dt>알림 접근 권한</dt><dd>${n.notificationAccess ? '<span class="badge badge-pos">허용</span>' : '<span class="badge badge-warn">필요</span>'}</dd></div>
             <div class="kv"><dt>배터리 최적화 제외</dt><dd>${n.batteryOptimizationIgnored ? '<span class="badge badge-pos">제외됨</span>' : '<span class="badge badge-muted">권장</span>'}</dd></div>
@@ -2386,12 +2441,12 @@ function renderSettings() {
               </div>
               <button type="submit" class="btn btn-ghost btn-sm">주소 저장 · 다시 열기</button>
             </form>
-          ` : `<p class="hint" style="margin-bottom:8px">안드로이드 앱(APK)을 설치하면 알림 접근 권한을 켠 뒤 8719 통장 알림이 자동으로 들어옵니다. 아래에 붙여넣어 시험할 수도 있습니다.</p>`}
+          ` : `<p class="hint" style="margin-bottom:8px">안드로이드 앱(APK)을 설치하면 알림 접근 권한을 켠 뒤 통장·체크카드 알림이 자동으로 들어옵니다. 아래에 붙여넣어 시험할 수도 있습니다.</p>`}
           <div class="divider"></div>
           <div class="field" style="margin-bottom:6px">
             <label for="bank-alert-text">알림 텍스트 수동 붙여넣기 / 테스트</label>
             <textarea id="bank-alert-text" rows="4" placeholder="입출금통장(8719) → 사용처&#10;출금 20,000원&#10;잔액 200,000원&#10;26. 12. 20.">${esc(ui.bankText)}</textarea>
-            <span class="hint">입출금통장(8719)이 들어간 알림만 처리합니다. 다른 통장 알림은 무시됩니다.</span>
+            <span class="hint">${esc(acctLabel)} 입출금 또는 체크카드(${cardList.length ? cardList.join(', ') : '없음'}) 결제 알림만 처리합니다. 다른 통장·다른 카드·광고 알림은 무시됩니다.</span>
           </div>
           <div id="bank-preview">${renderBankPreview()}</div>
           <div class="btn-row" style="margin-top:8px">
@@ -2449,7 +2504,7 @@ function renderSettings() {
         : `<button type="button" class="link-btn" data-action="enable-legacy-mode">전체 메뉴 모드 켜기</button>`}
     </div>
 
-    <p class="version-foot">블루포켓 v0.4.11 · 총무 1인 전용</p>
+    <p class="version-foot">블루포켓 v0.4.13 · 총무 1인 전용</p>
   `;
 }
 
@@ -2483,8 +2538,8 @@ function updateBankPreview() {
   ui.bankText = ta ? ta.value : '';
   ui.bankPreview = null; ui.bankPreviewError = '';
   if (ui.bankText.trim()) {
-    const p = parseBankAlert(ui.bankText, { now: new Date() });
-    if (!p) ui.bankPreviewError = '입출금통장(8719) 알림이 아니거나 화살표·금액을 읽지 못했습니다.';
+    const p = parseBankAlert(ui.bankText, bankAlertOpts({ now: new Date() }));
+    if (!p) ui.bankPreviewError = '설정된 통장·체크카드 알림이 아니거나 화살표·금액을 읽지 못했습니다.';
     else ui.bankPreview = p;
   }
   const box = document.getElementById('bank-preview');
@@ -3084,6 +3139,8 @@ async function onReceiptFile(file) {
   try {
     if (status) status.textContent = '영수증 사진을 줄이는 중…';
     const pr = await prepareReceiptImage(file);
+    /* 사진을 메모리·미리보기로 읽어 들였으니 앱 임시 촬영 캐시는 바로 비운다(갤러리에는 저장되지 않음). */
+    clearNativeCaptureCache();
     const previewUrl = URL.createObjectURL(pr.blob);
     /* v0.4.11 Q20: 새 업로드·같은 작업 재시도·의도적 교체를 receiptOpId와 baseFileId로 구분한다. */
     const existingReceipt = sheetCtx.existingReceipt || null;
@@ -3101,7 +3158,7 @@ async function onReceiptFile(file) {
       return;
     }
     if (status) status.textContent = 'Gemini로 영수증을 읽는 중…';
-    const models = Array.from(new Set([cfg.geminiModel || 'gemini-2.5-flash', 'gemini-2.5-flash', 'gemini-2.0-flash']));
+    const models = Array.from(new Set([cfg.geminiModel || DEFAULT_OCR_MODEL, ...DEFAULT_OCR_MODELS].filter(Boolean)));
     const res = await extractReceiptWithGemini({ apiKey: cfg.geminiApiKey, dataUrl: pr.dataUrl, models });
     sheetCtx.pendingReceipt.ocr = res;
     const form = sheetBody.querySelector('form[data-form="expense"]');
@@ -3568,7 +3625,7 @@ document.addEventListener('click', async (e) => {
   }
   if (act === 'bank-apply-manual') {
     updateBankPreview();
-    if (!ui.bankPreview) { toast(ui.bankPreviewError || '8719 알림을 읽지 못했습니다', true); return; }
+    if (!ui.bankPreview) { toast(ui.bankPreviewError || '통장·카드 알림을 읽지 못했습니다', true); return; }
     const res = await processBankAlertInput(ui.bankText);
     if (res && res.status !== 'ignored') {
       ui.bankText = ''; ui.bankPreview = null; ui.bankPreviewError = '';
@@ -3676,6 +3733,7 @@ document.addEventListener('change', async (e) => {
   if (el && el.matches('[data-receipt-input]')) {
     const file = el.files && el.files[0];
     if (file) await onReceiptFile(file);
+    el.value = '';
     return;
   }
   if (el && el.matches('[data-backup-input]')) {
@@ -3720,6 +3778,12 @@ document.addEventListener('submit', async (e) => {
     if (kind === 'settings-ocr') {
       saveOcrFromForm();
       toast('OCR 설정을 저장했습니다.');
+      render();
+      return;
+    }
+    if (kind === 'settings-bank') {
+      saveBankSettingsFromForm();
+      toast('알림 설정을 저장했습니다.');
       render();
       return;
     }
@@ -4123,6 +4187,8 @@ window.__bp = {
   refreshFromServer,
   processBankAlertInput,
   parseBankAlert,
+  bankAlertOpts,
+  saveBankSettingsFromForm,
   applyParsedAlert,
   serializeExpense,
   readOutbox,

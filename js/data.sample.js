@@ -23,7 +23,7 @@ export const SAMPLE_DATA = {
     year: YEAR,
     dataMode: 'sample',
     schemaVersion: 2,
-    buildVersion: 'v0.4.12',
+    buildVersion: 'v0.4.13',
     buildDate: '2026-12-23',
     /** 총무 인수인계로 바뀌는 저장 위치 포인터(검수 빌드는 가상 값) */
     version: '1',

@@ -863,7 +863,13 @@ code {
   position: absolute; left: 10px; top: 50%; transform: translateY(-50%);
   width: 16px; height: 16px; color: var(--muted); pointer-events: none;
 }
-.date-wrap input[type="date"] { padding-left: 34px; }
+.date-wrap input[type="date"] { padding-left: 34px; padding-right: 12px; position: relative; }
+/* v0.4.13: 달력 아이콘이 왼쪽 커스텀 아이콘과 오른쪽 브라우저 기본 아이콘으로 두 개 보이지 않게
+   기본 표시자를 투명하게 덮어 필드 전체를 탭하면 달력이 열리게 한다. */
+.date-wrap input[type="date"]::-webkit-calendar-picker-indicator {
+  position: absolute; inset: 0; width: auto; height: auto; margin: 0; padding: 0;
+  opacity: 0; cursor: pointer;
+}
 
 .menu-top, .opt-top { display: flex; align-items: center; gap: 6px; }
 .menu-top input, .opt-top input { flex: 1; min-width: 0; }

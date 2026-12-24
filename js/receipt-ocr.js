@@ -5,7 +5,16 @@
  * 이 파일은 키·실제 영수증 내용을 담지 않는다.
  */
 
-export const DEFAULT_OCR_MODELS = ['gemini-2.5-flash', 'gemini-2.0-flash'];
+/* v0.4.13: 2026-12 기준 사용 가능한 Gemini 모델. 자세한 기준은 설정 > 영수증 OCR. */
+export const DEFAULT_OCR_MODELS = [
+  'gemini-3.5-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-3.6-flash',
+];
+export const DEFAULT_OCR_MODEL = DEFAULT_OCR_MODELS[0];
+/** 모델이 종료(404)되거나 일시적으로 바쁠 때 다음 모델을 시도하는 상태 코드 */
+const FALLBACK_STATUSES = [400, 404, 429, 500, 502, 503, 504];
 
 const PROMPT = [
   '이미지에 있는 한국 영수증을 읽고 아래 JSON만 출력하세요. 설명 문장이나 코드 블록은 쓰지 마세요.',
@@ -99,11 +108,16 @@ function dataUrlParts(dataUrl) {
 }
 
 function friendlyError(status, body) {
-  if (status === 400 || status === 401 || status === 403) return 'Gemini API 키를 확인해 주세요';
+  if (status === 401 || status === 403) return 'Gemini API 키를 확인해 주세요';
+  if (status === 400) {
+    const detail = String(body || '').trim();
+    if (/API_KEY|API key/i.test(detail)) return 'Gemini API 키를 확인해 주세요';
+    return 'Gemini 요청을 처리하지 못했습니다. 잠시 뒤 다시 시도해 주세요';
+  }
   if (status === 429) return 'Gemini API 사용 한도에 걸렸습니다. 잠시 뒤 다시 시도해 주세요';
   if (status === 404) return '선택한 Gemini 모델을 사용할 수 없습니다';
-  const detail = String(body || '').slice(0, 120);
-  return detail ? `Gemini 호출에 실패했습니다 (${status})` : `Gemini 호출에 실패했습니다 (${status})`;
+  if (status >= 500) return 'Gemini 서버가 잠시 바쁩니다. 잠시 뒤 다시 시도해 주세요';
+  return `Gemini 호출에 실패했습니다 (${status})`;
 }
 
 /**
@@ -115,10 +129,11 @@ export async function extractReceiptWithGemini(opts = {}) {
   const { mime, base64 } = dataUrlParts(opts.dataUrl);
   const fetchImpl = opts.fetchImpl || fetch;
   const models = opts.models || (opts.model ? [opts.model] : DEFAULT_OCR_MODELS);
-  const unique = Array.from(new Set(models.filter(Boolean)));
+  const unique = Array.from(new Set(models.map((m) => String(m || '').trim()).filter(Boolean)));
   let lastErr = null;
 
-  for (const model of unique) {
+  for (let i = 0; i < unique.length; i++) {
+    const model = unique[i];
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
     const body = {
       contents: [{
@@ -141,14 +156,17 @@ export async function extractReceiptWithGemini(opts = {}) {
     if (!res.ok) {
       lastErr = new Error(friendlyError(res.status, text));
       lastErr.status = res.status;
-      // 모델이 없거나 그 모델에서 한도에 걸린 경우에만 다음 모델을 시도한다.
-      if (res.status === 404 || res.status === 429 || res.status === 400) continue;
+      lastErr.model = model;
+      // 모델이 없거나(404) 한도(429)·일시 장애(5xx)면 다음 모델을 시도한다.
+      if (FALLBACK_STATUSES.includes(res.status) && i < unique.length - 1) continue;
       throw lastErr;
     }
     let payload;
     try { payload = JSON.parse(text); } catch (e) { throw new Error('Gemini 응답을 읽지 못했습니다'); }
     const answer = (payload.candidates && payload.candidates[0] && payload.candidates[0].content
-      && payload.candidates[0].content.parts || []).map((p) => p.text || '').join('\n');
+      && payload.candidates[0].content.parts || [])
+      .filter((p) => p && p.thought !== true)
+      .map((p) => p.text || '').join('\n');
     if (!answer.trim()) throw new Error('영수증에서 글자를 찾지 못했습니다. 사진을 다시 찍어 주세요');
     const parsed = parseReceiptJson(answer);
     return Object.assign(parsed, { model, raw: answer });

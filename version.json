@@ -1,6 +1,6 @@
 {
-  "version": "v0.4.12",
-  "build": "2026-12-23",
-  "stage": "treasurer-only live build (v0.4.12: 회원명단 하단 기타입금 통합 조회·기본 펼침 회원 목록 아코디언·기타입금 공연비/기타수입 분류·합계·필터 모달)",
+  "version": "v0.4.13",
+  "build": "2026-12-24",
+  "stage": "treasurer-only live build (v0.4.13: 계좌·체크카드 알림 식별번호 설정·체크카드 결제 알림 파싱·영수증 카메라 촬영·Gemini OCR 모델 갱신/폴백)",
   "targetLaunch": "treasurer-only"
 }

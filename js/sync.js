@@ -95,7 +95,13 @@ export function mapServerState(data, prev) {
   base.notices = data.notices || [];
   base.rejections = data.rejections || [];
   base.handovers = data.handovers || [];
-  base.bankAlerts = data.bankAlerts || [];
+  /* v0.4.13: 서버는 은행알림 표준 열만 저장하므로, 카드 알림 원문에서 카드 뒤 4자리를 다시 채워 둔다. */
+  base.bankAlerts = (data.bankAlerts || []).map((a) => {
+    if (!a || a.cardLast4 || !a.text) return a;
+    const m = /((?:체크|신용|직불|선불)?카드)\s*\(\s*(\d{4})\s*\)/.exec(String(a.text));
+    if (!m) return a;
+    return Object.assign({}, a, { cardLast4: m[2], cardLabel: `${m[1]}(${m[2]})` });
+  });
   if (data.viewer) base.viewer = data.viewer;
   return base;
 }
